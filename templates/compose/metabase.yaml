@@ -6,7 +6,7 @@
 # port: 3000
 services:
   metabase:
-    image: metabase/metabase:latest
+    image: metabase/metabase:v0.66.1.x
     volumes:
       - /dev/urandom:/dev/random:ro
     environment:

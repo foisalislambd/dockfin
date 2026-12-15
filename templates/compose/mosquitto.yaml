@@ -6,7 +6,7 @@
 # port: 1883
 services:
   mosquitto:
-    image: eclipse-mosquitto
+    image: eclipse-mosquitto:2.1.4-alpine
     environment:
       - SERVICE_URL_MOSQUITTO
       - MQTT_USERNAME=${SERVICE_USER_MOSQUITTO}

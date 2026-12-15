@@ -29,6 +29,7 @@ import { useAuth } from '../lib/auth'
 import { Btn } from '../components/ui/Button'
 import { Header } from '../components/ui/Header'
 import { DangerConfirmModal } from '../components/DangerConfirmModal'
+import { StepUpPrompt } from '../components/StepUpPrompt'
 
 type TopTab = 'configuration' | 'backup' | 'email' | 'oauth' | 'scheduled' | 'profile'
 type ConfigSub = 'general' | 'advanced' | 'updates' | 'registries'
@@ -496,6 +497,7 @@ export function SettingsPage() {
 
   return (
     <div className="space-y-6">
+      <StepUpPrompt />
       <Header title="Settings" />
       {settings.isError ? (
         <p className="panel-card border-error-200 p-4 text-sm text-error-500" role="alert">

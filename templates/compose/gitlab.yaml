@@ -6,7 +6,7 @@
 # port: 80
 services:
   gitlab:
-    image: "gitlab/gitlab-ce:latest"
+    image: "gitlab/gitlab-ce:19.6.4-ce.0"
     environment:
       - SERVICE_URL_GITLAB
       - TZ=${TZ:-UTC}

@@ -6,7 +6,7 @@
 # port: 8384
 services:
   syncthing:
-    image: lscr.io/linuxserver/syncthing:latest
+    image: lscr.io/linuxserver/syncthing:v2.2.0-ls240
     environment:
       - SERVICE_URL_SYNCTHING
       - PUID=1000

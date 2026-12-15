@@ -6,7 +6,7 @@
 # port: 3001
 services:
   anything-llm:
-    image: mintplexlabs/anythingllm
+    image: mintplexlabs/anythingllm:1.21.0
     environment:
       - SERVICE_URL_ANYTHINGLLM
       - STORAGE_DIR=/app/server/storage

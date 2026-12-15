@@ -6,7 +6,7 @@
 
 services:
   runner:
-    image: myoung34/github-runner:latest
+    image: myoung34/github-runner:2.339.0
     environment:
       - REPO_URL=${REPO_URL}
       - RUNNER_NAME_PREFIX=${RUNNER_NAME_PREFIX:-dockfin-runner}

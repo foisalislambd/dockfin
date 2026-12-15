@@ -18,6 +18,7 @@ import { Header } from '../components/ui/Header'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
 import { SecretManagersPanel } from './SecretManagersPanel'
+import { StepUpPrompt } from '../components/StepUpPrompt'
 
 const TABS = [
   { id: 'private-keys', label: 'Private Keys', icon: KeyRound },
@@ -74,6 +75,7 @@ export function SecurityPage({ initialTab }: { initialTab?: TabId }) {
 
   return (
     <div className="space-y-6">
+      <StepUpPrompt />
       <Header title="Security" />
       <ResourceTabs tabs={[...TABS]} active={tab} onChange={changeTab} />
       {tab === 'private-keys' && (

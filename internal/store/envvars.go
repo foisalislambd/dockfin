@@ -43,6 +43,22 @@ type SharedEnvVar struct {
 	CreatedAt time.Time  `json:"created_at"`
 }
 
+// envVarAAD binds an environment variable ciphertext to its resource,
+// key, and preview/production slot so rows cannot be swapped. Team is
+// deliberately excluded: team transfer moves rows to another team with
+// the resource identity unchanged (transfer_move.go). Shared env vars
+// and the application webhook secret are NOT AAD-bound: transfer copies
+// shared ciphertexts to a new scope/team and bundle export/import
+// re-encrypts webhook secrets outside this file, so binding either
+// here alone would break those paths.
+func envVarAAD(resourceType string, resourceID uuid.UUID, key string, isPreview bool) string {
+	slot := "production"
+	if isPreview {
+		slot = "preview"
+	}
+	return "envvar:" + resourceType + ":" + resourceID.String() + ":" + slot + ":" + key
+}
+
 func (s *Store) ListEnvVars(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, reveal bool) ([]EnvVar, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT id, team_id, resource_type, resource_id, key, value_enc, is_preview, is_runtime, is_buildtime, is_literal, is_multiline, is_shown_once,
@@ -63,7 +79,7 @@ func (s *Store) ListEnvVars(ctx context.Context, teamID uuid.UUID, resourceType 
 			&v.IsPreview, &v.IsRuntime, &v.IsBuildtime, &v.IsLiteral, &v.IsMultiline, &v.IsLocked, &v.IsBuildSecret, &v.Comment, &v.CreatedAt); err != nil {
 			return nil, err
 		}
-		plain, err := s.decryptString(enc)
+		plain, err := s.decryptStringAAD(enc, envVarAAD(v.ResourceType, v.ResourceID, v.Key, v.IsPreview))
 		if err != nil {
 			return nil, err
 		}
@@ -93,7 +109,7 @@ func (s *Store) GetEnvVar(ctx context.Context, teamID, id uuid.UUID) (*EnvVar, e
 	if err != nil {
 		return nil, err
 	}
-	plain, err := s.decryptString(enc)
+	plain, err := s.decryptStringAAD(enc, envVarAAD(v.ResourceType, v.ResourceID, v.Key, v.IsPreview))
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +155,7 @@ func (s *Store) UpsertEnvVar(ctx context.Context, teamID uuid.UUID, resourceType
 		return nil, ErrEnvLocked
 	}
 
-	enc, err := s.encryptString(in.Value)
+	enc, err := s.encryptStringAAD(in.Value, envVarAAD(resourceType, resourceID, in.Key, in.IsPreview))
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +191,7 @@ func (s *Store) UpsertEnvVar(ctx context.Context, teamID uuid.UUID, resourceType
 	if err != nil {
 		return nil, err
 	}
-	plain, derr := s.decryptString(encOut)
+	plain, derr := s.decryptStringAAD(encOut, envVarAAD(v.ResourceType, v.ResourceID, v.Key, v.IsPreview))
 	if derr != nil {
 		return nil, derr
 	}
@@ -211,7 +227,7 @@ func (s *Store) SetEnvVarLocked(ctx context.Context, teamID, id uuid.UUID, locke
 	if err != nil {
 		return nil, err
 	}
-	plain, derr := s.decryptString(enc)
+	plain, derr := s.decryptStringAAD(enc, envVarAAD(v.ResourceType, v.ResourceID, v.Key, v.IsPreview))
 	if derr != nil {
 		return nil, derr
 	}

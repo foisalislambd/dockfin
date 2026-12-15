@@ -6,7 +6,7 @@
 
 services:
   wordpress:
-    image: wordpress:latest
+    image: wordpress:7.2.0-php8.3-apache
     volumes:
       - wordpress-files:/var/www/html
     environment:

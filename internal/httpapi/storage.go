@@ -74,8 +74,27 @@ func (a *API) handleCreateS3Storage(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	st, err := a.Store.CreateS3Storage(r.Context(), currentTeamID(r), body.Name, body.Endpoint, body.Bucket, body.Region, akEnc, skEnc, pathStyle)
+	teamID := currentTeamID(r)
+	st, err := a.Store.CreateS3Storage(r.Context(), teamID, body.Name, body.Endpoint, body.Bucket, body.Region, akEnc, skEnc, pathStyle)
 	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	// Re-seal the credentials AAD-bound to this row now that its id
+	// exists, so ciphertexts cannot be swapped between storages/fields.
+	// The row is not referenced by any backup yet, so nothing can read
+	// the unbound form in between; on failure remove the row rather
+	// than leave unbound credentials behind.
+	akBound, err := a.Store.EncryptStringAAD(body.AccessKey, store.S3StorageAccessKeyAAD(st.ID))
+	if err == nil {
+		var skBound string
+		skBound, err = a.Store.EncryptStringAAD(body.SecretKey, store.S3StorageSecretKeyAAD(st.ID))
+		if err == nil {
+			err = a.Store.UpdateS3StorageSecrets(r.Context(), teamID, st.ID, akBound, skBound)
+		}
+	}
+	if err != nil {
+		_ = a.Store.DeleteS3Storage(r.Context(), teamID, st.ID)
 		mapStoreErr(w, err)
 		return
 	}

@@ -6,7 +6,7 @@
 # port: 51821
 services:
   wg-easy:
-    image: ghcr.io/wg-easy/wg-easy:latest
+    image: ghcr.io/wg-easy/wg-easy:14
     environment:
       - SERVICE_URL_WIREGUARDEASY
       - WG_HOST=${SERVICE_FQDN_WIREGUARDEASY}

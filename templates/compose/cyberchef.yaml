@@ -6,7 +6,7 @@
 # port: 80
 services:
   cyberchef:
-    image: ghcr.io/gchq/cyberchef:latest
+    image: ghcr.io/gchq/cyberchef:11.7.0
     platform: linux/amd64
     environment:
       - SERVICE_URL_CYBERCHEF

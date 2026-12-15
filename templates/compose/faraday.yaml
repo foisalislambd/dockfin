@@ -6,7 +6,7 @@
 # port: 5985
 services:
   postgresql:
-    image: postgres:latest
+    image: postgres:19.0-trixie
     volumes:
       - faraday-db:/var/lib/postgresql/data
     environment:
@@ -21,7 +21,7 @@ services:
       timeout: 10s
       retries: 15
   redis:
-    image: redis:alpine
+    image: redis:8.12.2-alpine3.23
     command: '--save 60 1 --loglevel warning'
     volumes:
       - redis:/data
@@ -34,7 +34,7 @@ services:
       retries: 15
 
   faraday:
-    image: faradaysec/faraday:latest
+    image: faradaysec/faraday:5.26.0
     entrypoint: /entrypoint.sh
     environment:
       - SERVICE_URL_FARADAY

@@ -6,7 +6,7 @@
 # port: 80
 services:
   seafile:
-    image: seafileltd/seafile-mc:12.0-latest
+    image: seafileltd/seafile-mc:12.0.14
     volumes:
       - seafile-data:/shared
     environment:
@@ -56,7 +56,7 @@ services:
       retries: 5
 
   memcached:
-    image: memcached:latest
+    image: memcached:1.6-trixie
     entrypoint: memcached -m 256
     healthcheck:
       test:

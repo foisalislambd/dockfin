@@ -6,7 +6,7 @@
 
 services:
   heimdall:
-    image: lscr.io/linuxserver/heimdall:latest
+    image: lscr.io/linuxserver/heimdall:v2.8.5-ls377
     environment:
       - SERVICE_URL_HEIMDALL
       - PUID=1000

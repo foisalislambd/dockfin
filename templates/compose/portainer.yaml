@@ -6,7 +6,7 @@
 # port: 9000
 services:
   portainer:
-    image: portainer/portainer-ce:alpine
+    image: portainer/portainer-ce:2.45.5-alpine
     environment:
       - SERVICE_URL_PORTAINER
     volumes:

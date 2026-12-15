@@ -78,7 +78,33 @@ function errorMessageFromBody(body: unknown, fallback: string): string {
   return fallback
 }
 
+// Step-up re-auth: when the API answers 403 step_up_required, the mounted
+// StepUpPrompt asks for password/TOTP and the original request retries
+// once. Without a mounted prompt the error surfaces as-is.
+let stepUpHandler: (() => Promise<boolean>) | null = null
+export function setStepUpHandler(handler: (() => Promise<boolean>) | null) {
+  stepUpHandler = handler
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  try {
+    return await requestOnce<T>(path, init)
+  } catch (e) {
+    if (
+      e instanceof ApiError &&
+      e.code === 'step_up_required' &&
+      stepUpHandler &&
+      !path.startsWith('/api/v1/auth/step-up')
+    ) {
+      if (await stepUpHandler()) {
+        return requestOnce<T>(path, init)
+      }
+    }
+    throw e
+  }
+}
+
+async function requestOnce<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type') && init?.body) {
     headers.set('Content-Type', 'application/json')
@@ -245,6 +271,11 @@ export const api = {
     request<{ providers: Array<{ provider: string; name?: string }> }>(
       '/api/v1/auth/oauth/providers',
     ),
+  stepUp: (body: { password?: string; code?: string }) =>
+    request<{ status: string; step_up_window_seconds: number }>('/api/v1/auth/step-up', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   totpStatus: () => request<{ enabled: boolean }>('/api/v1/auth/2fa/status'),
   totpSetup: () =>
     request<{ secret: string; otpauth_url: string }>('/api/v1/auth/2fa/setup', { method: 'POST' }),

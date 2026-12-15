@@ -6,7 +6,7 @@
 # port: 80
 services:
   filebrowser:
-    image: filebrowser/filebrowser:latest
+    image: filebrowser/filebrowser:v2.63.23
     environment:
       - SERVICE_URL_FILEBROWSER
     volumes:

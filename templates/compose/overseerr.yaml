@@ -6,7 +6,7 @@
 # port: 5055
 services:
   overseerr:
-    image: sctx/overseerr:latest
+    image: sctx/overseerr:1.35.0
     environment:
       - SERVICE_URL_OVERSEERR
       - PUID=1000

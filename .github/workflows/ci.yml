@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
         env:
           POSTGRES_USER: dockfin
           POSTGRES_PASSWORD: dockfin
@@ -32,10 +32,10 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.26.x"
       - name: Install script checks
@@ -82,10 +82,10 @@ jobs:
       run:
         working-directory: apps/web
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -100,7 +100,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
         env:
           POSTGRES_USER: dockfin
           POSTGRES_PASSWORD: dockfin
@@ -113,13 +113,13 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.26.x"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -150,3 +150,93 @@ jobs:
           PLAYWRIGHT_BASE_URL: http://127.0.0.1:8000
           CI: "1"
         run: npx playwright test
+
+  # Build the production image and boot it the way the installer does
+  # (hardened flags, no docker.sock) against a real Postgres, then assert
+  # the panel process dropped to uid 10001 with no capabilities and that
+  # /health answers. serve auto-migrates, so no separate migrate step.
+  image-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+        env:
+          POSTGRES_USER: dockfin
+          POSTGRES_PASSWORD: dockfin
+          POSTGRES_DB: dockfin
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dockfin"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build production image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.api
+          load: true
+          push: false
+          tags: dockfin:ci-smoke
+          build-args: |
+            VERSION=ci-smoke
+          cache-from: type=gha,scope=ci-image
+          cache-to: type=gha,mode=max,scope=ci-image,ignore-error=true
+      - name: Run panel container (installer hardening, no docker.sock)
+        run: |
+          docker run -d --name dockfin-smoke \
+            --network host \
+            --cap-drop ALL \
+            --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+            --cap-add SETGID --cap-add SETUID \
+            --security-opt no-new-privileges:true \
+            --read-only --tmpfs /tmp:rw,nosuid,nodev,size=2g \
+            -e DOCKFIN_ENV=production \
+            -e DOCKFIN_DATABASE_URL='postgres://dockfin:dockfin@localhost:5432/dockfin?sslmode=disable' \
+            -e DOCKFIN_MASTER_KEY='ci-image-smoke-master-key-0123456789' \
+            -e DOCKFIN_PUBLIC_URL='http://127.0.0.1:8000' \
+            -e DOCKFIN_BOOTSTRAP_SELF=0 \
+            dockfin:ci-smoke
+      - name: Wait for /health
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8000/health; then
+              echo
+              exit 0
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' dockfin-smoke)" != "true" ]; then
+              echo "panel container exited early" >&2
+              docker logs dockfin-smoke >&2 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "panel did not become healthy in 120s" >&2
+          docker logs dockfin-smoke >&2 || true
+          exit 1
+      - name: Assert non-root, capless panel process
+        run: |
+          status="$(docker exec dockfin-smoke cat /proc/1/status)"
+          echo "$status" | grep -E '^(Uid|Gid|CapEff|CapBnd|NoNewPrivs):'
+          uid="$(echo "$status" | awk '/^Uid:/{print $2}')"
+          gid="$(echo "$status" | awk '/^Gid:/{print $2}')"
+          capeff="$(echo "$status" | awk '/^CapEff:/{print $2}')"
+          nonew="$(echo "$status" | awk '/^NoNewPrivs:/{print $2}')"
+          [ "$uid" = "10001" ] || { echo "panel uid is $uid, want 10001" >&2; exit 1; }
+          [ "$gid" = "10001" ] || { echo "panel gid is $gid, want 10001" >&2; exit 1; }
+          [ "$capeff" = "0000000000000000" ] || { echo "panel CapEff is $capeff, want 0" >&2; exit 1; }
+          [ "$nonew" = "1" ] || { echo "panel NoNewPrivs is $nonew, want 1" >&2; exit 1; }
+          curl -fsS http://127.0.0.1:8000/api/v1/version | grep -q 'ci-smoke'
+      - name: Container logs on failure
+        if: failure()
+        run: docker logs dockfin-smoke || true
+      - name: Cleanup
+        if: always()
+        run: docker rm -f dockfin-smoke || true

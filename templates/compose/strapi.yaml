@@ -64,7 +64,7 @@ services:
       postgresql:
         condition: service_healthy
   postgresql:
-    image: "elestio/postgres:latest"
+    image: "elestio/postgres:18.7-bookworm"
     environment:
       - "POSTGRES_DB=${POSTGRESQL_DATABASE:-strapi}"
       - POSTGRES_USER=$SERVICE_USER_POSTGRESQL

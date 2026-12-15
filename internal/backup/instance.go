@@ -126,7 +126,11 @@ func DumpInstanceLocal(dataDir, container, user, password, dbName, filename stri
 		_ = os.Remove(absPath)
 		return "", 0, fmt.Errorf("pg_dump produced an empty dump")
 	}
-	return absPath, fi.Size(), nil
+	size, err = encryptLocalInPlace(absPath, aadInstanceBackup)
+	if err != nil {
+		return "", 0, err
+	}
+	return absPath, size, nil
 }
 
 // RestoreInstanceLocal loads a SQL dump produced by DumpInstanceLocal into the instance Postgres.
@@ -150,6 +154,15 @@ func RestoreInstanceLocal(dataDir, container, user, password, dbName, filename s
 	if _, err := os.Stat(absPath); err != nil {
 		return fmt.Errorf("dump not found: %w", err)
 	}
+	// Decrypt+authenticate fully BEFORE terminating connections or
+	// resetting the schema: a wrong key must leave the live database
+	// untouched. Legacy plaintext dumps pass through unchanged.
+	plainPath, cleanup, err := decryptLocalForRestore(absPath, aadInstanceBackup)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	absPath = plainPath
 	term := exec.Command("docker", "exec", "-e", "PGPASSWORD="+password, container,
 		"psql", "-U", user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c",
 		fmt.Sprintf(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid();`, pqLiteral(dbName)))

@@ -6,7 +6,7 @@
 # port: 3000
 services:
   web-check:
-    image: lissy93/web-check
+    image: lissy93/web-check:2.4.7
     environment:
       - SERVICE_URL_WEBCHECK
     healthcheck:

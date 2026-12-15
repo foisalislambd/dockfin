@@ -16,13 +16,22 @@ import (
 )
 
 type PrepareOpts struct {
-	ServiceID   string
-	Network     string            // optional Docker network to attach (external)
-	BaseURL     string            // e.g. http://app.example.com — used for SERVICE_URL_*
-	FQDN        string            // hostname for Traefik labels (derived from BaseURL if empty)
-	RouterName  string            // Traefik router name (defaults to ServiceID or "svc")
-	Port        string            // container port for Traefik (default: from SERVICE_URL_*_PORT or "80")
-	ExistingEnv map[string]string // reuse passwords/users when re-preparing
+	ServiceID string
+	// Network is the shared destination/proxy (ingress) network. Only the
+	// proxy-facing service joins it; every other tenant's exposed
+	// containers live there too, so nothing internal may join it.
+	Network string
+	// InternalNetwork is the per-environment internal network
+	// (proxy.EnvironmentNetworkName). ALL stack services join it so
+	// same-environment apps/databases can reach this stack's internal
+	// containers while other environments/tenants cannot. It must be
+	// created on the host before compose up (external network).
+	InternalNetwork string
+	BaseURL         string            // e.g. http://app.example.com — used for SERVICE_URL_*
+	FQDN            string            // hostname for Traefik labels (derived from BaseURL if empty)
+	RouterName      string            // Traefik router name (defaults to ServiceID or "svc")
+	Port            string            // container port for Traefik (default: from SERVICE_URL_*_PORT or "80")
+	ExistingEnv     map[string]string // reuse passwords/users when re-preparing
 	// KeepPublishedPorts leaves host port mappings intact. Default false: Dockfin
 	// strips published ports so Traefik owns 80/443 and stacks avoid port conflicts.
 	KeepPublishedPorts bool
@@ -108,8 +117,8 @@ func PrepareCompose(raw string, opts PrepareOpts) (string, map[string]string, er
 	// named $SERVICE_USER_APP-data is declared under its final name.
 	expandMagicInDoc(doc, env)
 	ensureNamedVolumes(doc)
-	if opts.Network != "" {
-		ensureExternalNetwork(doc, opts.Network, opts.ProxyService)
+	if opts.Network != "" || opts.InternalNetwork != "" {
+		ensureStackNetworks(doc, opts.Network, opts.InternalNetwork, opts.ProxyService)
 	}
 	persistMagicSecrets(doc, env, CoolifyEnvForUI(raw, env))
 	injectCompatEnv(doc, env)
@@ -248,6 +257,17 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 			continue
 		}
 		delete(svc, "container_name")
+		// network_mode: container:<name> / ns:<path> joins another
+		// container's network namespace by host-global name — a tenant
+		// could sit inside a victim app/database/panel container's
+		// network. host and service:<same-stack> stay (shipped templates
+		// legitimately use them; service: only names this project).
+		if mode, _ := svc["network_mode"].(string); mode != "" {
+			m := strings.ToLower(strings.TrimSpace(mode))
+			if strings.HasPrefix(m, "container:") || strings.HasPrefix(m, "ns:") {
+				return fmt.Errorf("compose service %q network_mode %q is not supported", name, mode)
+			}
+		}
 		if ext, ok := svc["extends"].(map[string]any); ok {
 			if _, hasFile := ext["file"]; hasFile {
 				return fmt.Errorf("compose service %q extends a file, which is not supported", name)
@@ -278,10 +298,16 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 		delete(entry, "external")
 		// A fixed network name is kept when it is stack-local intent
 		// (appwrite's "runtimes", which its executor looks up by name),
-		// but never when it aliases the managed proxy network, the
-		// project default network, or an external network.
+		// but never when it aliases a Dockfin-managed network: the
+		// shared proxy/ingress network, any per-environment internal
+		// network (dockfin-env-<uuid> — fixing that name would join
+		// another tenant's environment), a compose stack project
+		// network, the project default network, or an external network.
 		if name, _ := entry["name"].(string); external || key == "default" ||
-			name == "default" || (opts.Network != "" && name == opts.Network) {
+			name == "default" || proxy.IsManagedNetworkName(name) ||
+			proxy.IsManagedNetworkName(key) ||
+			(opts.Network != "" && name == opts.Network) ||
+			(opts.InternalNetwork != "" && name == opts.InternalNetwork) {
 			delete(entry, "name")
 		}
 		networks[key] = entry
@@ -1168,12 +1194,24 @@ func namedVolumeFromMount(item any) string {
 	return ""
 }
 
-// ensureExternalNetwork attaches only the Traefik-facing service to the shared
-// proxy network. All services stay on the Compose project default network so
-// short names like "postgresql" resolve inside the stack only — not to another
+// ensureStackNetworks wires the two Dockfin-managed networks into a stack:
+//
+//   - internalNetwork (per-environment): EVERY service joins, so
+//     same-environment apps/databases can reach this stack's internal
+//     containers and vice versa, while other environments cannot.
+//   - network (shared destination/proxy ingress): ONLY the Traefik-facing
+//     service joins. Other tenants' exposed containers live there, so an
+//     internal service (database, cache, worker) on it would be reachable
+//     cross-tenant.
+//
+// All services also stay on the Compose project default network so short
+// names like "postgresql" resolve inside the stack only — not to another
 // project's DB on the shared dockfin network (which caused Planka 404s).
-func ensureExternalNetwork(doc map[string]any, network, proxyService string) {
-	if network == "" {
+// Any other Dockfin-managed network a tenant referenced by name (another
+// environment's dockfin-env-<uuid>, a stack project network, ...) is
+// stripped from every service: joining it would defeat isolation.
+func ensureStackNetworks(doc map[string]any, network, internalNetwork, proxyService string) {
+	if network == "" && internalNetwork == "" {
 		return
 	}
 	services, _ := doc["services"].(map[string]any)
@@ -1182,6 +1220,10 @@ func ensureExternalNetwork(doc map[string]any, network, proxyService string) {
 	}
 
 	proxySvc := resolveTargetService(services, proxyService)
+	allowed := func(n string) bool {
+		return n == "default" || n == network || n == internalNetwork ||
+			!proxy.IsManagedNetworkName(n)
+	}
 
 	for name, svcAny := range services {
 		svc, ok := svcAny.(map[string]any)
@@ -1194,27 +1236,52 @@ func ensureExternalNetwork(doc map[string]any, network, proxyService string) {
 		// Map form carries aliases / ipv4_address / interface_name;
 		// flattening it to a list silently dropped them.
 		if nets, ok := svc["networks"].(map[string]any); ok {
+			for n := range nets {
+				if !allowed(n) {
+					delete(nets, n)
+				}
+			}
 			if _, has := nets["default"]; !has {
 				nets["default"] = nil
 			}
-			if name == proxySvc {
-				if _, has := nets[network]; !has {
-					nets[network] = nil
+			if internalNetwork != "" {
+				if _, has := nets[internalNetwork]; !has {
+					nets[internalNetwork] = nil
 				}
-			} else {
-				delete(nets, network)
+			}
+			if network != "" {
+				if name == proxySvc {
+					if _, has := nets[network]; !has {
+						nets[network] = nil
+					}
+				} else {
+					delete(nets, network)
+				}
 			}
 			svc["networks"] = nets
 			services[name] = svc
 			continue
 		}
 		nets := normalizeNetworkList(svc["networks"])
+		kept := nets[:0]
+		for _, n := range nets {
+			if ns, ok := n.(string); ok && !allowed(ns) {
+				continue
+			}
+			kept = append(kept, n)
+		}
+		nets = kept
 		// Always keep the project-local default network for inter-service DNS.
 		nets = ensureNetworkName(nets, "default")
-		if name == proxySvc {
-			nets = ensureNetworkName(nets, network)
-		} else {
-			nets = removeNetworkName(nets, network)
+		if internalNetwork != "" {
+			nets = ensureNetworkName(nets, internalNetwork)
+		}
+		if network != "" {
+			if name == proxySvc {
+				nets = ensureNetworkName(nets, network)
+			} else {
+				nets = removeNetworkName(nets, network)
+			}
 		}
 		svc["networks"] = nets
 		services[name] = svc
@@ -1228,7 +1295,12 @@ func ensureExternalNetwork(doc map[string]any, network, proxyService string) {
 	if _, ok := netSection["default"]; !ok {
 		netSection["default"] = map[string]any{}
 	}
-	netSection[network] = map[string]any{"external": true}
+	if network != "" {
+		netSection[network] = map[string]any{"external": true}
+	}
+	if internalNetwork != "" {
+		netSection[internalNetwork] = map[string]any{"external": true}
+	}
 	doc["networks"] = netSection
 }
 
@@ -1472,10 +1544,17 @@ func injectProxyLabels(doc map[string]any, opts PrepareOpts) {
 		labels[fmt.Sprintf("traefik.http.routers.%s.entrypoints", router)] = "http"
 	}
 	// A network_mode service is not attached to the proxy network;
-	// pointing Traefik at it would make the router unroutable.
-	if opts.Network != "" {
+	// pointing Traefik at it would make the router unroutable. Prefer the
+	// shared ingress network; when the stack is environment-only (no
+	// shared network), point Traefik at the environment network — the
+	// proxy joins it via EnsureProxyJoinedResourceNetworks.
+	labelNetwork := opts.Network
+	if labelNetwork == "" {
+		labelNetwork = opts.InternalNetwork
+	}
+	if labelNetwork != "" {
 		if _, hasMode := svc["network_mode"]; !hasMode {
-			labels["traefik.docker.network"] = opts.Network
+			labels["traefik.docker.network"] = labelNetwork
 		}
 	}
 	if users := strings.TrimSpace(opts.BasicAuthUsers); users != "" {

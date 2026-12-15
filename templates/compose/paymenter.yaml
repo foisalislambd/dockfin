@@ -60,7 +60,7 @@ services:
       timeout: 20s
       retries: 10
   redis:
-    image: 'redis:alpine'
+    image: 'redis:8.12.2-alpine3.23'
     healthcheck:
       test:
         - CMD-SHELL

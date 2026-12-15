@@ -6,7 +6,7 @@
 # port: 8080
 services:
   dozzle:
-    image: amir20/dozzle:latest
+    image: amir20/dozzle:v11.6.3
     environment:
       - SERVICE_URL_DOZZLE
       - DOZZLE_AUTH_PROVIDER=simple

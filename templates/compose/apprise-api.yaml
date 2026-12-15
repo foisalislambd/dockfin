@@ -6,7 +6,7 @@
 # port: 8000
 services:
   apprise-api:
-    image: linuxserver/apprise-api:latest
+    image: linuxserver/apprise-api:v2.4.0-ls275
     environment:
       - SERVICE_URL_APPRISE
       - PUID=1000

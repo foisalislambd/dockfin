@@ -1,0 +1,43 @@
+# Template images that could not be pinned to a verified version
+# tag by scripts/pin-template-images.py. One ref per line with the
+# reason after '#'. The catalog test fails on unpinned images that
+# are not listed here, and on stale entries listed here. Rerun the
+# script to retry resolution (registries gain version tags over
+# time); do not add entries by hand without a reason.
+bytemark/smtp:latest  # no digest for bytemark/smtp:latest on Docker Hub
+cockpithq/cockpit:core-latest  # no version tag shares digest of cockpithq/cockpit:core-latest and no recent stable version tag exists (0 same-digest tags)
+eqalpha/keydb:latest  # no version tag shares digest of eqalpha/keydb:latest and no recent stable version tag exists (0 same-digest tags)
+excalidraw/excalidraw:latest  # no version tag shares digest of excalidraw/excalidraw:latest and no recent stable version tag exists (0 same-digest tags)
+ghcr.io/azimuttapp/azimutt:main  # no version tag among top 0 candidates shares digest of ghcr.io/azimuttapp/azimutt:main (2 tags)
+ghcr.io/basecamp/fizzy:main  # no version tag among top 120 candidates shares digest of ghcr.io/basecamp/fizzy:main (3336 tags)
+ghcr.io/basecamp/once-campfire:${TAG:-main}  # no version tag among top 120 candidates shares digest of ghcr.io/basecamp/once-campfire:main (1121 tags)
+ghcr.io/browserless/chrome:latest  # no version tag among top 120 candidates shares digest of ghcr.io/browserless/chrome:latest (168 tags)
+ghcr.io/browserless/chromium  # no version tag among top 120 candidates shares digest of ghcr.io/browserless/chromium:latest (168 tags)
+ghcr.io/capsoftware/cap-web:latest  # no version tag among top 0 candidates shares digest of ghcr.io/capsoftware/cap-web:latest (5 tags)
+ghcr.io/ente-io/server:latest  # HTTP Error 403: Forbidden
+ghcr.io/ente-io/web  # HTTP Error 403: Forbidden
+ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-release}  # no version tag among top 120 candidates shares digest of ghcr.io/immich-app/immich-machine-learning:release (11000 tags)
+ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-release}  # no version tag among top 120 candidates shares digest of ghcr.io/immich-app/immich-server:release (11000 tags)
+ghcr.io/librespeed/speedtest:latest  # no version tag among top 47 candidates shares digest of ghcr.io/librespeed/speedtest:latest (72 tags)
+ghcr.io/marckohlbrugge/sessy:main  # no version tag among top 120 candidates shares digest of ghcr.io/marckohlbrugge/sessy:main (406 tags)
+ghcr.io/maybe-finance/maybe:latest  # no version tag among top 120 candidates shares digest of ghcr.io/maybe-finance/maybe:latest (1023 tags)
+ghcr.io/neondatabase/wsproxy:latest  # no version tag among top 0 candidates shares digest of ghcr.io/neondatabase/wsproxy:latest (1 tags)
+ghcr.io/nodebb/nodebb:latest  # no version tag among top 120 candidates shares digest of ghcr.io/nodebb/nodebb:latest (1856 tags)
+ghcr.io/open-webui/open-webui:main  # no version tag among top 120 candidates shares digest of ghcr.io/open-webui/open-webui:main (11000 tags)
+ghcr.io/teableio/teable:latest  # no version tag among top 120 candidates shares digest of ghcr.io/teableio/teable:latest (7756 tags)
+ghcr.io/windmill-labs/windmill:main  # no version tag among top 120 candidates shares digest of ghcr.io/windmill-labs/windmill:main (3462 tags)
+goksan/statusnook  # no version tag shares digest of goksan/statusnook:latest and no recent stable version tag exists (0 same-digest tags)
+kivsegrob/lite-queen:latest  # no version tag shares digest of kivsegrob/lite-queen:latest and no recent stable version tag exists (0 same-digest tags)
+lscr.io/linuxserver/bookstack:latest  # no version tag among top 120 candidates shares digest of lscr.io/linuxserver/bookstack:latest (2527 tags)
+lscr.io/linuxserver/budge:latest  # no version tag among top 120 candidates shares digest of lscr.io/linuxserver/budge:latest (731 tags)
+lscr.io/linuxserver/prowlarr:latest  # no version tag among top 120 candidates shares digest of lscr.io/linuxserver/prowlarr:latest (11000 tags)
+lscr.io/linuxserver/radarr:latest  # no version tag among top 120 candidates shares digest of lscr.io/linuxserver/radarr:latest (11000 tags)
+minio/mc  # HTTP Error 404: Not Found
+minio/mc:latest  # HTTP Error 404: Not Found
+organizr/organizr:latest  # no version tag shares digest of organizr/organizr:latest and no recent stable version tag exists (0 same-digest tags)
+pepperlabs/peppermint:latest  # no version tag shares digest of pepperlabs/peppermint:latest and no recent stable version tag exists (0 same-digest tags)
+quay.io/jupyter/base-notebook:latest  # quay.io/jupyter/base-notebook:latest not in tag list (1100 tags)
+quay.io/minio/minio:latest  # quay.io tags/list for minio/minio: HTTP 401
+tiredofit/freescout:latest  # HTTP Error 404: Not Found
+tiredofit/osticket:latest  # HTTP Error 404: Not Found
+vvveb/vvvebcms:latest  # no version tag shares digest of vvveb/vvvebcms:latest and no recent stable version tag exists (1 same-digest tags)

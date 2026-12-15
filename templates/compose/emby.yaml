@@ -6,7 +6,7 @@
 # port: 8096
 services:
   emby:
-    image: lscr.io/linuxserver/emby:latest
+    image: lscr.io/linuxserver/emby:4.10.3.0-ls312
     environment:
       - SERVICE_URL_EMBY
       - PUID=1000

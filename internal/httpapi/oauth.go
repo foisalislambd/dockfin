@@ -263,25 +263,31 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 			// a restored/pre-seeded database could have one enabled on an
 			// instance with no users yet. Hold registerMu across the
 			// count + create so this cannot race password registration.
-			registerMu.Lock()
+			releaseRegister := a.acquireRegisterLock(r)
 			usersBefore, countErr := a.Store.CountUsers(r.Context())
 			if countErr != nil {
-				registerMu.Unlock()
+				releaseRegister()
 				mapStoreErr(w, countErr)
 				return
 			}
 			if a.setupTokenRequired(usersBefore) {
-				registerMu.Unlock()
+				releaseRegister()
 				writeSetupTokenRequired(w)
 				return
 			}
 			newUser, _, createErr := a.Store.CreateUserOAuth(r.Context(), profile.Email, name)
-			registerMu.Unlock()
+			releaseRegister()
 			if createErr != nil {
 				mapStoreErr(w, createErr)
 				return
 			}
 			user = newUser
+			if !profile.EmailVerified {
+				// Fresh account from an unverified provider email: allowed
+				// (never linked to an existing account), but audit-marked.
+				a.recordAuth(r, user, user.Email, "oauth_register_unverified",
+					"Account created via "+provider+" with unverified email", http.StatusCreated)
+			}
 			autoJoinRoot = provider == "oidc" && st.OIDCAutoJoinRoot
 		default:
 			mapStoreErr(w, existErr)
@@ -539,12 +545,13 @@ func fetchOauthProfile(ctx context.Context, conf *oauth2.Config, tok *oauth2.Tok
 		profile.ID = rawOauthStr(raw, "sub")
 		profile.Email = rawOauthStr(raw, "email")
 		profile.Name = rawOauthStr(raw, "name")
-		if _, ok := raw["email_verified"]; !ok {
-			// Enterprise IdPs often omit the claim; an issued email is enough.
-			profile.EmailVerified = profile.Email != ""
-		} else {
-			profile.EmailVerified = rawOauthBool(raw, "email_verified")
-		}
+		// A missing email_verified claim is NOT verification: an IdP that
+		// omits it may let users assert arbitrary emails, so it must never
+		// link into an existing account. Only an explicit true counts.
+		// A fresh account may still be created (registration-gated) and is
+		// audit-marked as unverified, mirroring Azure multi-tenant.
+		profile.EmailVerified = rawOauthBool(raw, "email_verified")
+		profile.RegisterUnverified = profile.Email != ""
 	default: // generic OIDC-style userinfo (authentik, clerk, infomaniak, zitadel, ...)
 		profile.ID = rawOauthStr(raw, "sub")
 		profile.Email = rawOauthStr(raw, "email")

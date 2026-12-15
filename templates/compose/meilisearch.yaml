@@ -6,7 +6,7 @@
 # port: 7700
 services:
   meilisearch:
-    image: getmeili/meilisearch:latest
+    image: getmeili/meilisearch:v1.60.1
     environment:
       - SERVICE_URL_MEILISEARCH
       - MEILI_NO_ANALYTICS=${MEILI_NO_ANALYTICS:-true}

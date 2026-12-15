@@ -7,7 +7,7 @@
 # port: 8006
 services:
   windows:
-    image: dockurr/windows
+    image: dockurr/windows:6.06
     volumes:
       - windows-storage:/storage
     environment:

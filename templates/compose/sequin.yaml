@@ -6,7 +6,7 @@
 # port: 7376
 services:
   sequin:
-    image: sequin/sequin:latest
+    image: sequin/sequin:v0.14.6
     environment:
       - SERVICE_URL_SEQUIN
       - SERVER_HOST=${SERVICE_FQDN_SEQUIN}

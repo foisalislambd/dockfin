@@ -16,3 +16,15 @@ no `${VAR:?default}` interpolation mistakes or known-weak literal default
 credentials, and `PrepareCompose` accepts the template. Use
 `${VAR:-default}` for a default and a `SERVICE_PASSWORD_*` magic value
 instead of a literal password.
+
+Template images are pinned to version tags, not floating tags
+(`latest`, `main`, `stable`, ...): a floating tag can silently pull a
+new major version — or a compromised rebuild — on a fresh install.
+`scripts/pin-template-images.py` resolves each floating reference to
+the version tag pointing at the same digest (so pinning does not change
+what installs today), rewrites the templates, and records anything it
+cannot verify in `image-pin-allowlist.txt` with a reason. Run it again
+to retry allowlisted images or, with `--update`, to move existing pins
+forward; `--check` (no network) fails on unpinned images that are not
+allowlisted. The catalog test enforces the same rule, so a new template
+with a floating tag fails CI until it is pinned or allowlisted.

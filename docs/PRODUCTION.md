@@ -29,8 +29,22 @@ credentials and the session cookie travel in plain HTTP.
 
 ## Trust boundary
 
-The panel container runs as root and mounts the host Docker socket and
-SSH keys, and by default registers its own host as a server. Treat panel
+The panel process runs as an unprivileged user (uid 10001) with all
+capabilities dropped, `no-new-privileges`, and a read-only root
+filesystem. The container entrypoint starts as root only to migrate
+ownership of a pre-existing root-owned `/data` volume, then drops
+privileges before starting the panel. The host's `/root/.ssh` is **not**
+mounted: the installer (running as host root) generates the bootstrap
+key, authorizes it in the host's `/root/.ssh/authorized_keys`, and seeds
+the private key into the panel data volume, so a panel compromise cannot
+read the host's other SSH private keys.
+
+That does not make the panel safe to compromise. It still mounts the
+host Docker socket (for self-update and instance backup), and **access
+to `docker.sock` is host-root-equivalent no matter which uid holds it** —
+anyone who can talk to the socket can start a privileged container with
+the host filesystem mounted. By default the panel also registers its own
+host as a server and deploys to it over SSH as root. Treat panel
 compromise — or any account allowed to deploy to that host — as root on
 that host, for every tenant on it. There is no per-tenant Docker network
 isolation on a destination either: containers can reach each other by
@@ -38,6 +52,17 @@ IP. Keep the panel behind HTTPS, give deploy access only to people you
 would trust with the host, and see the residual-risk list in
 [SECURITY_AUDIT.md](../SECURITY_AUDIT.md) before hosting other people's
 data.
+
+**Upgrading an existing install:** re-run the installer once
+(`curl -fsSL …/install.sh | sudo bash`, or `scripts/install-dev.sh` for a
+local build). It rewrites the compose file without the `/root/.ssh`
+mount, adds the hardening above, records the Docker socket group in
+`.env`, and pre-authorizes/seeds the bootstrap key without overwriting
+the key already in your data volume. A plain `docker compose pull &&
+docker compose up -d` also gets the non-root panel (the entrypoint
+migrates `/data` ownership), but keeps your old compose mounts until you
+re-run the installer. `DOCKFIN_RUN_AS_ROOT=1` disables the privilege
+drop for debugging; do not leave it set.
 
 ## Health
 
@@ -67,7 +92,7 @@ The dashboard package version matches `VERSION.md`. OpenAPI `info.version` stays
 
 **Application and database backups** stay on the scheduler. They are not the instance backup.
 
-**Before an upgrade**, take an instance backup or a Postgres dump of the Dockfin database, and keep `DOCKFIN_MASTER_KEY`. Secrets cannot be decrypted with a different key. Keep a copy of `.env` (or at least the master key) encrypted and off-server: losing it loses every stored secret, and there is no key rotation or recovery. Backups themselves are not encrypted by Dockfin — encrypt them before they leave the host.
+**Before an upgrade**, take an instance backup or a Postgres dump of the Dockfin database, and keep `DOCKFIN_MASTER_KEY`. Secrets and backups cannot be decrypted with a different key. Keep a copy of `.env` (or at least the master key) encrypted and off-server: losing it loses every stored secret and every encrypted backup, and there is no recovery.
 
 Manual control-plane backup from an `install.sh` host (the database is not published on a host port; go through Compose):
 
@@ -87,6 +112,34 @@ sudo docker compose up -d
 ```
 
 The restored database only decrypts with the original `DOCKFIN_MASTER_KEY` from the backed-up `.env`. Application/database data on target servers lives under `/data/dockfin/{applications,databases,services}` on those hosts and is covered by their own scheduled backups, not by this dump.
+
+### Backup encryption and master-key rotation
+
+Instance, database, and app/service volume backups are encrypted at rest
+with a key derived from `DOCKFIN_MASTER_KEY` (AES-256-GCM, chunked
+streaming format with a `DFBK` header; the key never leaves the control
+plane). S3 replicas only ever receive ciphertext — upload of a plaintext
+backup is refused. Backups created before encryption existed (no `DFBK`
+header) still restore, but they are plaintext: re-run those backups so
+fresh encrypted copies replace them, and delete plaintext copies already
+in S3 or elsewhere. A backup restored with the wrong master key fails
+before anything is restored; the live database is untouched.
+
+To rotate the master key:
+
+1. Generate a new key (48+ random characters).
+2. Set `DOCKFIN_MASTER_KEY=<new>` and `DOCKFIN_MASTER_KEY_OLD=<old>`
+   (comma-separate multiple old keys if rotating again) and restart.
+   New secrets and backups use the new key; old ciphertexts still
+   decrypt. Stored secrets re-encrypt lazily as they are read/written.
+3. Take fresh instance + database backups (they will be sealed under
+   the new key). Old backups remain readable only while the old key is
+   configured — keep it until those backups age out of retention, or
+   restore-and-re-backup anything you must keep longer.
+4. Once no legacy/old-key ciphertexts remain (secrets migrated, old
+   backups expired), remove `DOCKFIN_MASTER_KEY_OLD` and restart.
+   Keep the old key in your off-server `.env` backup until then.
+
 
 ## Deleting a resource
 

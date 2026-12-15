@@ -10,8 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dockfin/dockfin/internal/proxy"
 	"github.com/dockfin/dockfin/internal/sshx"
 	"github.com/dockfin/dockfin/internal/store"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -144,15 +146,19 @@ func validPortMapping(part string) bool {
 	return true
 }
 
-func networkAliasArgs(app *store.Application, network string) []string {
-	if app == nil || network == "" {
+// networkAliases returns the validated custom DNS aliases for an app.
+// Aliases are applied on the environment network only (see
+// dockerRunBaseArgs / swarmNetworkArgs) so alias DNS is not visible to
+// other tenants on the shared ingress network.
+func networkAliases(app *store.Application) []string {
+	if app == nil {
 		return nil
 	}
 	raw := strings.TrimSpace(app.CustomNetworkAliases)
 	if raw == "" {
 		return nil
 	}
-	var args []string
+	var aliases []string
 	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == ' ' || r == ';'
 	}) {
@@ -160,14 +166,26 @@ func networkAliasArgs(app *store.Application, network string) []string {
 		if part == "" || !validNetworkAlias(part) {
 			continue
 		}
-		args = append(args, "--network-alias", part)
+		aliases = append(aliases, part)
+	}
+	return aliases
+}
+
+func networkAliasArgs(app *store.Application, network string) []string {
+	if network == "" {
+		return nil
+	}
+	var args []string
+	for _, alias := range networkAliases(app) {
+		args = append(args, "--network-alias", alias)
 	}
 	return args
 }
 
-// validNetworkAlias: an alias is a DNS name on the shared proxy network.
-// Reserved names would hijack the panel/proxy/maintenance DNS for every
-// other container on that network.
+// validNetworkAlias: an alias is a DNS name on the environment network.
+// Reserved names would still hijack panel/proxy/maintenance DNS for
+// same-environment containers resolving through the shared network, so
+// they stay blocked.
 func validNetworkAlias(alias string) bool {
 	switch alias {
 	case "dockfin", "dockfin-proxy", "dockfin-maintenance", "dockfin-buildkit",
@@ -186,15 +204,169 @@ func validNetworkAlias(alias string) bool {
 	return true
 }
 
+// appEnvironmentNetwork returns the per-environment internal network for
+// an application, or "" when it has no environment id (legacy / test
+// fixtures): callers then keep the old shared-network-only wiring instead
+// of grouping unrelated apps on a nil-uuid network.
+//
+// Preview deployments deliberately share the production environment
+// network (same isolation unit as the app's databases/services), so a
+// preview can reach the production database by container name. That is a
+// known residual: per-preview networks would need preview-scoped
+// database discovery, which does not exist today.
+func appEnvironmentNetwork(app *store.Application) string {
+	if app == nil || app.EnvironmentID == uuid.Nil {
+		return ""
+	}
+	return proxy.EnvironmentNetworkName(app.EnvironmentID.String())
+}
+
+// appExposedViaProxy reports whether the deploy gets proxy routing
+// labels (FQDN set — preview FQDN for previews — and a proxy type other
+// than "none"). Only exposed containers join the shared ingress network;
+// everything else stays on the environment network alone.
+func appExposedViaProxy(req Request) bool {
+	if req.App == nil {
+		return false
+	}
+	fqdn := req.App.FQDN
+	if req.PullRequestID > 0 {
+		fqdn = req.PreviewFQDN
+	}
+	if strings.TrimSpace(fqdn) == "" {
+		return false
+	}
+	proxyType := ""
+	if req.Server != nil {
+		proxyType = req.Server.ProxyType
+	}
+	return !strings.EqualFold(strings.TrimSpace(proxyType), "none")
+}
+
+// primaryRunNetwork is the network a single-container app is created on:
+// the environment network when there is one (aliases and same-environment
+// discovery live there), else the shared destination network (legacy).
+// docker run accepts one --network at create; exposed apps additionally
+// join the shared network afterwards via sharedNetworkConnectArgs.
+func primaryRunNetwork(req Request) string {
+	if envNet := appEnvironmentNetwork(req.App); envNet != "" {
+		return envNet
+	}
+	if req.Destination != nil {
+		return req.Destination.Network
+	}
+	return ""
+}
+
+// sharedNetworkConnectArgs returns the `docker network connect` argv that
+// attaches an exposed app container to the shared ingress network after
+// creation on its environment network, or nil when no connect is needed
+// (not exposed, no environment network so the container was created on
+// the shared network already, or shared == environment network).
+//
+// The shared network is where the proxy already lives: Traefik routes via
+// traefik.docker.network=<shared> (see proxyLabelArgsReqE) and Caddy only
+// routes containers sharing CADDY_INGRESS_NETWORKS, so exposed apps must
+// be on shared for either proxy. Routing via the environment network
+// instead would depend on the proxy-join reconnect having run first.
+func sharedNetworkConnectArgs(req Request, container string) []string {
+	envNet := appEnvironmentNetwork(req.App)
+	if envNet == "" || container == "" || !appExposedViaProxy(req) {
+		return nil
+	}
+	if req.Destination == nil {
+		return nil
+	}
+	shared := strings.TrimSpace(req.Destination.Network)
+	if shared == "" || shared == envNet {
+		return nil
+	}
+	return []string{"docker", "network", "connect", shared, container}
+}
+
+// connectSharedNetwork attaches an exposed app container to the shared
+// ingress network. A failure is returned, never swallowed: leaving the
+// container environment-only would silently make the site unreachable
+// through the proxy while the deploy reports success.
+func (p *Pipeline) connectSharedNetwork(client *ssh.Client, req Request, container string) error {
+	args := sharedNetworkConnectArgs(req, container)
+	if args == nil {
+		return nil
+	}
+	_, errOut, err := sshx.RunArgs(client, args...)
+	if err != nil {
+		if strings.Contains(errOut, "already exists") {
+			return nil // already attached (idempotent re-run)
+		}
+		return fmt.Errorf("connect %s to shared network %s: %v %s",
+			container, req.Destination.Network, err, strings.TrimSpace(errOut))
+	}
+	p.log("run", fmt.Sprintf("Connected %s to shared ingress network %q", container, req.Destination.Network))
+	return nil
+}
+
+// ensureAppEnvironmentNetwork creates the app's environment network on
+// the target host (overlay attachable for swarm destinations) before any
+// container/compose stack references it as external. No-op when the app
+// has no environment id.
+func (p *Pipeline) ensureAppEnvironmentNetwork(client *ssh.Client, app *store.Application, dest *store.Destination) error {
+	envNet := appEnvironmentNetwork(app)
+	if envNet == "" {
+		return nil
+	}
+	swarm := dest != nil && strings.EqualFold(strings.TrimSpace(dest.Kind), "swarm")
+	p.log("prepare", fmt.Sprintf("Ensuring environment network %q", envNet))
+	if _, err := proxy.EnsureEnvironmentNetwork(client, app.EnvironmentID.String(), swarm); err != nil {
+		return fmt.Errorf("environment network: %w", err)
+	}
+	return nil
+}
+
+// swarmNetworkArgs returns the --network argv for `docker service
+// create`, which (unlike docker run) accepts several networks at create:
+// environment overlay first (custom aliases attach there via the
+// extended name=/alias= syntax), plus the shared overlay for exposed
+// apps so the proxy can route to them. Without an environment network it
+// falls back to the shared network alone (legacy).
+func swarmNetworkArgs(req Request) []string {
+	envNet := appEnvironmentNetwork(req.App)
+	shared := ""
+	if req.Destination != nil {
+		shared = strings.TrimSpace(req.Destination.Network)
+	}
+	if envNet == "" {
+		if shared == "" {
+			return nil
+		}
+		return []string{"--network", shared}
+	}
+	spec := envNet
+	if aliases := networkAliases(req.App); len(aliases) > 0 {
+		parts := []string{"name=" + envNet}
+		for _, alias := range aliases {
+			parts = append(parts, "alias="+alias)
+		}
+		spec = strings.Join(parts, ",")
+	}
+	args := []string{"--network", spec}
+	if appExposedViaProxy(req) && shared != "" && shared != envNet {
+		args = append(args, "--network", shared)
+	}
+	return args
+}
+
 func (p *Pipeline) dockerRunBaseArgs(ctx context.Context, client *ssh.Client, req Request) ([]string, error) {
 	if req.Destination == nil || req.Destination.Network == "" {
 		return nil, fmt.Errorf("destination network is required")
 	}
+	network := primaryRunNetwork(req)
 	args := []string{
 		"--restart", restartPolicy(req.App),
-		"--network", req.Destination.Network,
+		"--network", network,
 	}
-	args = append(args, networkAliasArgs(req.App, req.Destination.Network)...)
+	// Aliases resolve on the primary (environment) network only, so they
+	// stop being cross-tenant visible on the shared ingress network.
+	args = append(args, networkAliasArgs(req.App, network)...)
 	args = append(args, portsMappingArgs(req.App)...)
 	args = append(args, p.limitArgs(req.App)...)
 	args = append(args, p.gpuArgs(req.App)...)
@@ -421,15 +593,19 @@ func (p *Pipeline) runSwarmService(ctx context.Context, client *ssh.Client, req 
 		replicas = req.App.SwarmReplicas
 	}
 	p.log("run", fmt.Sprintf("Deploying swarm service %s (replicas=%d)", name, replicas))
+	// Environment overlay must exist before service create references it.
+	if err := p.ensureAppEnvironmentNetwork(client, req.App, req.Destination); err != nil {
+		return err
+	}
 	_, _, _ = sshx.RunArgs(client, "docker", "service", "rm", name)
 
 	args := []string{
 		"docker", "service", "create",
 		"--name", name,
 		"--replicas", strconv.Itoa(replicas),
-		"--network", req.Destination.Network,
-		"--with-registry-auth",
 	}
+	args = append(args, swarmNetworkArgs(req)...)
+	args = append(args, "--with-registry-auth")
 	if req.App != nil {
 		for _, c := range strings.FieldsFunc(req.App.SwarmPlacementConstraints, func(r rune) bool {
 			return r == ',' || r == '\n' || r == ';'

@@ -37,3 +37,7 @@ We will not pursue legal action against good-faith security research that:
 - Keep SSH private keys encrypted at rest (Dockfin encrypts key material in Postgres)
 - Prefer host-key fingerprints after first validate (TOFU)
 - Rotate webhook secrets periodically
+- Backups are encrypted with a master-key-derived key; keep an encrypted
+  off-server copy of `DOCKFIN_MASTER_KEY` or backups are unrecoverable.
+  Rotate it with `DOCKFIN_MASTER_KEY_OLD` set during the transition
+  (see docs/PRODUCTION.md, "Backup encryption and master-key rotation")

@@ -6,7 +6,7 @@
 # port: 80
 services:
   soju:
-    image: codeberg.org/emersion/soju:latest
+    image: codeberg.org/emersion/soju:v0.11.1
     volumes:
       - soju-db:/db
       - soju-uploads:/uploads
@@ -27,7 +27,7 @@ services:
           - gamja-backend
 
   gamja:
-    image: codeberg.org/emersion/gamja:latest
+    image: codeberg.org/emersion/gamja:v1.0.0-beta.11
     environment:
       - SERVICE_FQDN_GAMJA
     depends_on:

@@ -6,7 +6,7 @@
 # port: 3000
 services:
   lowcoder:
-    image: lowcoderorg/lowcoder-ce
+    image: lowcoderorg/lowcoder-ce:3.0.1
     environment:
       - SERVICE_URL_LOWCODER
       - LOWCODER_EMAIL_SIGNUP_ENABLED=${LOWCODER_EMAIL_SIGNUP_ENABLED:-true}

@@ -13,10 +13,15 @@ import (
 )
 
 type Config struct {
-	Env              string
-	HTTPAddr         string
-	DatabaseURL      string
-	MasterKey        string
+	Env         string
+	HTTPAddr    string
+	DatabaseURL string
+	MasterKey   string
+	// MasterKeyOld holds decrypt-only previous master keys,
+	// comma-separated (DOCKFIN_MASTER_KEY_OLD), for key rotation:
+	// deploy with the new MasterKey plus the old key(s) here, let
+	// secrets/backups re-encrypt or expire, then drop the old key(s).
+	MasterKeyOld     string
 	CORSOrigins      []string
 	PublicURL        string
 	DataDir          string
@@ -88,6 +93,7 @@ func Load() (*Config, error) {
 		// A typo must not silently fall back to per-replica limits.
 		return nil, fmt.Errorf("DOCKFIN_RATE_LIMIT_STORE must be memory or postgres")
 	}
+	cfg.MasterKeyOld = strings.TrimSpace(os.Getenv("DOCKFIN_MASTER_KEY_OLD"))
 	cfg.MetricsToken = strings.TrimSpace(os.Getenv("DOCKFIN_METRICS_TOKEN"))
 	cfg.SetupToken = strings.TrimSpace(os.Getenv("DOCKFIN_SETUP_TOKEN"))
 	cfg.AuditRetentionDays = parseNonNegInt(getenv("DOCKFIN_AUDIT_RETENTION_DAYS", "90"), 90, 36_500)
@@ -144,6 +150,14 @@ func Load() (*Config, error) {
 	}
 	if len(cfg.MasterKey) < 32 {
 		return nil, fmt.Errorf("DOCKFIN_MASTER_KEY must be at least 32 characters")
+	}
+	for _, old := range cfg.OldMasterKeys() {
+		if len(old) < 32 {
+			return nil, fmt.Errorf("DOCKFIN_MASTER_KEY_OLD entries must be at least 32 characters")
+		}
+		if !cfg.IsDev() && isInsecureMasterKey(old) {
+			return nil, fmt.Errorf("DOCKFIN_MASTER_KEY_OLD contains a documented example value; set unique secrets in production")
+		}
 	}
 	if !cfg.IsDev() {
 		if isInsecureMasterKey(cfg.MasterKey) {
@@ -306,3 +320,15 @@ func parseBool(v string, def bool) bool {
 }
 
 func (c *Config) IsDev() bool { return c.Env == "development" }
+
+// OldMasterKeys splits MasterKeyOld into its non-empty, trimmed
+// decrypt-only keys.
+func (c *Config) OldMasterKeys() []string {
+	var olds []string
+	for _, k := range strings.Split(c.MasterKeyOld, ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			olds = append(olds, k)
+		}
+	}
+	return olds
+}

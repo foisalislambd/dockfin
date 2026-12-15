@@ -6,7 +6,7 @@
 # port: 5230
 services:
   memos:
-    image: neosmemo/memos:stable
+    image: neosmemo/memos:26.11.3
     volumes:
       - memos/:/var/opt/memos
     environment:

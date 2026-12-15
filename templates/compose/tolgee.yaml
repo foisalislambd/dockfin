@@ -6,7 +6,7 @@
 # port: 8080
 services:
   tolgee:
-    image: tolgee/tolgee
+    image: tolgee/tolgee:v3.261.0
     environment:
       - SERVICE_URL_TOLGEE
       - TOLGEE_AUTHENTICATION_ENABLED=true

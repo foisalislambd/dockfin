@@ -1,0 +1,123 @@
+package proxy
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/dockfin/dockfin/internal/sshx"
+	"golang.org/x/crypto/ssh"
+)
+
+// Tenant network isolation model (residual round R2):
+//
+//   - The destination/proxy network (default "dockfin") is the SHARED
+//     ingress network. Only the proxy, the panel, the maintenance
+//     container and proxy-exposed containers belong on it.
+//   - Each environment additionally gets its own internal network,
+//     EnvironmentNetworkName(envID). Every resource of that environment
+//     (apps, databases, all compose-stack services) joins it, so
+//     same-environment service discovery (app -> database by container
+//     name / alias) keeps working while other environments/tenants have
+//     no network path to it at all.
+//   - Databases and non-exposed compose services must join ONLY the
+//     environment network (plus their compose project default network),
+//     never the shared ingress network.
+//   - The proxy joins an environment network only when a Traefik-enabled
+//     container lives there (EnsureProxyJoinedResourceNetworks), which is
+//     what lets an exposed container be reachable without the shared
+//     network on Traefik destinations. Caddy destinations keep exposed
+//     containers on the shared network because caddy-docker-proxy routes
+//     only containers sharing its CADDY_INGRESS_NETWORKS list, which is
+//     fixed at proxy start.
+
+var envNetworkRE = regexp.MustCompile(`^dockfin-env-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+var uuidRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// EnvironmentNetworkName returns the per-environment internal Docker
+// network name for an environment UUID, or "" when the id is not a UUID
+// (callers must treat "" as "no internal network", never invent a name
+// from unvalidated input: the name ends up in docker argv and compose).
+func EnvironmentNetworkName(environmentID string) string {
+	id := strings.ToLower(strings.TrimSpace(environmentID))
+	if !uuidRE.MatchString(id) {
+		return ""
+	}
+	return "dockfin-env-" + id
+}
+
+// IsEnvironmentNetwork reports whether name is a Dockfin per-environment
+// internal network.
+func IsEnvironmentNetwork(name string) bool {
+	return envNetworkRE.MatchString(strings.ToLower(strings.TrimSpace(name)))
+}
+
+// IsManagedNetworkName reports whether name is a host-global network name
+// Dockfin itself manages (shared ingress, per-environment, compose stack
+// projects, proxy infra). Tenant compose must never be able to claim or
+// join one of these by fixing a network `name:` — that would put the
+// tenant's containers on another tenant's (or the panel's) network.
+func IsManagedNetworkName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch n {
+	case "dockfin", "coolify", "bridge", "host", "none", "ingress", "docker_gwbridge":
+		return true
+	}
+	return IsEnvironmentNetwork(n) ||
+		strings.HasPrefix(n, "dockfin-env-") ||
+		strings.HasPrefix(n, "dockfin-svc-") ||
+		strings.HasPrefix(n, "dockfin-proxy") ||
+		strings.HasPrefix(n, "dockfin-maintenance")
+}
+
+// EnsureEnvironmentNetwork creates the environment's internal network on
+// the target host if missing. Swarm destinations need an overlay
+// attachable network so `docker service create --network` and compose
+// external networks can use it across nodes; plain destinations get a
+// normal bridge network. The network is deliberately NOT --internal:
+// same-environment containers still need outbound internet (package
+// registries, APIs); isolation here is about inbound reachability from
+// other tenants, which a dedicated bridge already removes.
+func EnsureEnvironmentNetwork(client *ssh.Client, environmentID string, swarm bool) (string, error) {
+	name := EnvironmentNetworkName(environmentID)
+	if name == "" {
+		return "", fmt.Errorf("invalid environment id %q", environmentID)
+	}
+	if client == nil {
+		return "", fmt.Errorf("ssh client is nil")
+	}
+	if _, _, err := sshx.RunArgs(client, "docker", "network", "inspect", name); err == nil {
+		return name, nil
+	}
+	var err error
+	if swarm {
+		_, _, err = sshx.RunArgs(client, "docker", "network", "create", "-d", "overlay", "--attachable", name)
+		if err != nil {
+			// Lost a create race with a concurrent deploy: fine if it exists now.
+			if _, _, ierr := sshx.RunArgs(client, "docker", "network", "inspect", name); ierr == nil {
+				return name, nil
+			}
+			return "", fmt.Errorf("create environment network %s: %w", name, err)
+		}
+		return name, nil
+	}
+	if err := sshx.EnsureNetwork(client, name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// RemoveEnvironmentNetwork best-effort removes an environment network
+// (environment deletion / move). It disconnects the proxy first and
+// never touches any other network. Errors are ignored: a network with
+// containers still attached simply stays until they are gone, and a
+// later cleanup can retry.
+func RemoveEnvironmentNetwork(client *ssh.Client, environmentID string) {
+	name := EnvironmentNetworkName(environmentID)
+	if name == "" || client == nil {
+		return
+	}
+	_, _, _ = sshx.RunArgs(client, "docker", "network", "disconnect", "-f", name, TraefikContainer)
+	_, _, _ = sshx.RunArgs(client, "docker", "network", "rm", name)
+}

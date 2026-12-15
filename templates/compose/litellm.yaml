@@ -6,7 +6,7 @@
 # port: 4000
 services:
   litellm:
-    image: "ghcr.io/berriai/litellm-database:main-stable"
+    image: "ghcr.io/berriai/litellm-database:v1.110.4"
     depends_on:
       postgres:
         condition: service_healthy

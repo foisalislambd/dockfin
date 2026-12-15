@@ -6,7 +6,7 @@
 # port: 5800
 services:
   firefox:
-    image: jlesage/firefox
+    image: jlesage/firefox:v26.11.3
     environment:
       - SERVICE_URL_FIREFOX
     volumes:

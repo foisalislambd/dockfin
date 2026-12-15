@@ -6,7 +6,7 @@
 # port: 4200
 services:
   prefect:
-    image: "prefecthq/prefect:3-latest"
+    image: "prefecthq/prefect:3.9.8-python3.12"
     depends_on:
       postgresql:
         condition: service_healthy

@@ -59,7 +59,7 @@ services:
       timeout: 20s
       retries: 10
   teable-db-migrate:
-    image: ghcr.io/teableio/teable-db-migrate:latest
+    image: ghcr.io/teableio/teable-db-migrate:0.5.0-alpha-1.10.0-build.1267
     restart: no
     environment:
       - TZ=${TIMEZONE}

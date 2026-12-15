@@ -25,7 +25,7 @@ services:
     volumes:
       - 'pterodactyl-db:/var/lib/mysql'
   redis:
-    image: 'redis:alpine'
+    image: 'redis:8.12.2-alpine3.23'
     healthcheck:
       test:
         - CMD-SHELL

@@ -6,7 +6,7 @@
 
 services:
   babybuddy:
-    image: lscr.io/linuxserver/babybuddy:latest
+    image: lscr.io/linuxserver/babybuddy:v2.11.0-ls264
     environment:
       - SERVICE_URL_BABYBUDDY
       - PUID=1000

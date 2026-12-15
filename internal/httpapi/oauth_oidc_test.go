@@ -24,8 +24,11 @@ func TestOIDCUserinfoMissingEmailVerified(t *testing.T) {
 	if p.ID != "abc" || p.Email != "u@example.com" {
 		t.Fatalf("%+v", p)
 	}
-	if !p.EmailVerified {
-		t.Fatal("OIDC should treat missing email_verified as true when email is present")
+	if p.EmailVerified {
+		t.Fatal("OIDC missing email_verified must NOT be treated as verified (linking takeover)")
+	}
+	if !p.RegisterUnverified {
+		t.Fatal("OIDC unverified email may still create a fresh account")
 	}
 }
 

@@ -6,7 +6,7 @@
 # port: 3000
 services:
   nitropage:
-    image: nitropage/nitropage
+    image: nitropage/nitropage:0.70.3
     environment:
       - SERVICE_URL_NITROPAGE
       - NP_AUTH_SALT=${SERVICE_BASE64_SALT}

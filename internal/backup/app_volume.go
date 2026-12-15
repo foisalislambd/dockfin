@@ -70,7 +70,7 @@ func TarHostPaths(client *ssh.Client, outPath string, paths []string) error {
 	if err != nil {
 		return fmt.Errorf("tar: %v %s", err, errOut)
 	}
-	return nil
+	return encryptRemoteInPlace(client, outPath, aadVolumeBackup)
 }
 
 // TarNamedDockerVolume archives a named Docker volume via a temporary alpine container.
@@ -118,7 +118,7 @@ func TarNamedDockerVolume(client *ssh.Client, volumeName, outPath string) error 
 	if err != nil {
 		return fmt.Errorf("volume tar: %v %s", err, errOut)
 	}
-	return nil
+	return encryptRemoteInPlace(client, outPath, aadVolumeBackup)
 }
 
 func untarHostPathsCmd(archivePath string) string {
@@ -139,7 +139,12 @@ func UntarHostPaths(client *ssh.Client, archivePath string) error {
 	if !underBackupsDir(filepathDir(archivePath)) || !safeDumpLeaf(filepathBase(archivePath)) {
 		return fmt.Errorf("invalid archive path")
 	}
-	cmd := untarHostPathsCmd(archivePath)
+	plainPath, cleanup, err := decryptRemoteForRestore(client, archivePath, aadVolumeBackup)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	cmd := untarHostPathsCmd(plainPath)
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
 		return fmt.Errorf("untar: %v %s", err, errOut)

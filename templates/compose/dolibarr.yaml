@@ -6,7 +6,7 @@
 # port: 80
 services:
   dolibarr:
-    image: dolibarr/dolibarr:latest
+    image: dolibarr/dolibarr:24.0.4-php8.5
     environment:
       - SERVICE_URL_DOLIBARR
       - WWW_USER_ID=${WWW_USER_ID:-1000}
@@ -31,7 +31,7 @@ services:
       retries: 15
 
   mariadb:
-    image: mariadb:latest
+    image: mariadb:13.1.2-resolute
     environment:
       - MYSQL_DATABASE=${MYSQL_DATABASE:-dolibarr-db}
       - MYSQL_USER=${SERVICE_USER_MYSQL}

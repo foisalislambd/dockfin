@@ -6,7 +6,7 @@
 # port: 30000
 services:
   foundryvtt:
-    image: felddy/foundryvtt:release
+    image: felddy/foundryvtt:14.371.0
     expose:
     - 30000
     environment:

@@ -20,6 +20,41 @@ import (
 // guarantee, but the shipped control plane is a single process.
 var registerMu sync.Mutex
 
+// acquireRegisterLock takes registerMu plus, when a database is
+// available, a Postgres session advisory lock on a dedicated connection
+// so the first-account bootstrap / registration-lock rule also holds
+// across replicas. The returned release func must be called exactly
+// once. If the advisory lock cannot be taken, the process lock alone is
+// used (single-replica behavior, logged).
+func (a *API) acquireRegisterLock(r *http.Request) func() {
+	registerMu.Lock()
+	release := func() { registerMu.Unlock() }
+	if a == nil || a.Store == nil || a.Store.Pool == nil {
+		return release
+	}
+	conn, err := a.Store.Pool.Acquire(r.Context())
+	if err != nil {
+		if a.Logger != nil {
+			a.Logger.Warn("register advisory lock acquire failed", "error", err.Error())
+		}
+		return release
+	}
+	if _, err := conn.Exec(r.Context(),
+		`SELECT pg_advisory_lock(hashtextextended('dockfin:register', 0))`); err != nil {
+		conn.Release()
+		if a.Logger != nil {
+			a.Logger.Warn("register advisory lock failed", "error", err.Error())
+		}
+		return release
+	}
+	return func() {
+		_, _ = conn.Exec(r.Context(),
+			`SELECT pg_advisory_unlock(hashtextextended('dockfin:register', 0))`)
+		conn.Release()
+		registerMu.Unlock()
+	}
+}
+
 const maxPasswordBytes = 1024
 
 // setupTokenRequired reports whether creating the first account must
@@ -74,6 +109,9 @@ func (a *API) issueSession(w http.ResponseWriter, r *http.Request, user *store.U
 		return "", nil, err
 	}
 	setSessionCookie(w, r, a.Cfg, token, expires)
+	// Session issuance follows a strong authentication (password, TOTP,
+	// passkey, or OAuth), so the step-up window starts now.
+	markStrongAuth(token)
 	return token, teams, nil
 }
 
@@ -108,15 +146,15 @@ func (a *API) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// registrations. Without this, two concurrent first registrations both
 	// see an empty instance and both get accounts (and the install-server
 	// bootstrap) before registration is locked.
-	registerMu.Lock()
+	releaseRegister := a.acquireRegisterLock(r)
 	enabled, err := a.Store.RegistrationEnabled(r.Context())
 	if err != nil {
-		registerMu.Unlock()
+		releaseRegister()
 		mapStoreErr(w, err)
 		return
 	}
 	if !enabled {
-		registerMu.Unlock()
+		releaseRegister()
 		writeError(w, http.StatusForbidden, "registration disabled")
 		return
 	}
@@ -124,7 +162,7 @@ func (a *API) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// and open registration is locked until an admin re-enables it.
 	usersBefore, countErr := a.Store.CountUsers(r.Context())
 	if countErr != nil {
-		registerMu.Unlock()
+		releaseRegister()
 		mapStoreErr(w, countErr)
 		return
 	}
@@ -134,13 +172,13 @@ func (a *API) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// scanner beating the owner to a fresh panel must not claim it.
 	if a.setupTokenRequired(usersBefore) &&
 		!secureTokenEqual(a.Cfg.SetupToken, strings.TrimSpace(body.SetupToken)) {
-		registerMu.Unlock()
+		releaseRegister()
 		writeSetupTokenRequired(w)
 		return
 	}
 	user, team, err := a.Store.CreateUserWithPersonalTeam(r.Context(), body.Email, body.Name, hash)
 	if err != nil {
-		registerMu.Unlock()
+		releaseRegister()
 		mapStoreErr(w, err)
 		return
 	}
@@ -154,7 +192,7 @@ func (a *API) handleRegister(w http.ResponseWriter, r *http.Request) {
 			registrationLocked = true
 		}
 	}
-	registerMu.Unlock()
+	releaseRegister()
 	a.recordAuth(r, user, user.Email, "register", "Registered an account", http.StatusCreated)
 	token, err := crypto.RandomToken(32)
 	if err != nil {
@@ -167,6 +205,7 @@ func (a *API) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setSessionCookie(w, r, a.Cfg, token, expires)
+	markStrongAuth(token)
 
 	// Session token travels only in the HttpOnly cookie, never JSON.
 	resp := map[string]any{"user": user, "team": team}
@@ -214,7 +253,8 @@ func (a *API) handleRegistrationStatus(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := a.rateLimitIP(r)
-	if !globalLoginLimiter.allow(ip) {
+	throttle := a.loginThrottle()
+	if !throttle.allow(r.Context(), ip) {
 		writeError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
@@ -230,7 +270,7 @@ func (a *API) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Per-account bucket in addition to per-IP: rotating source IPs must
 	// not give unlimited guesses against one account.
 	acct := accountLimitKey(body.Email)
-	if !globalLoginLimiter.allowLimit(acct, loginAccountMax) {
+	if !throttle.allowLimit(r.Context(), acct, loginAccountMax) {
 		writeError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
@@ -239,8 +279,8 @@ func (a *API) handleLogin(w http.ResponseWriter, r *http.Request) {
 		// Burn similar CPU as a real verify to reduce user-enumeration timing signal.
 		// An empty hash means an OAuth-only account — password login must be rejected.
 		_, _ = crypto.HashPassword("dockfin-login-timing-pad")
-		globalLoginLimiter.fail(ip)
-		globalLoginLimiter.fail(acct)
+		throttle.fail(r.Context(), ip)
+		throttle.fail(r.Context(), acct)
 		if user != nil && hash == "" {
 			a.recordAuth(r, user, user.Email, "login_failed", "Password login rejected", http.StatusUnauthorized)
 		} else {
@@ -250,15 +290,15 @@ func (a *API) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !crypto.VerifyPassword(hash, body.Password) {
-		globalLoginLimiter.fail(ip)
-		globalLoginLimiter.fail(acct)
+		throttle.fail(r.Context(), ip)
+		throttle.fail(r.Context(), acct)
 		a.recordAuth(r, user, user.Email, "login_failed", "Sign-in failed", http.StatusUnauthorized)
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 	// Clear only this account's bucket; the shared IP bucket must survive
 	// a success or it could be reset at will (see loginLimiter.clear).
-	globalLoginLimiter.clear(acct)
+	throttle.clear(r.Context(), acct)
 
 	hasTOTP, err := a.Store.UserHasTOTP(r.Context(), user.ID)
 	if err != nil {
@@ -294,6 +334,7 @@ func (a *API) handleLogout(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[tok] = true
+		globalStepUp.forget(tok)
 		if err := a.Store.DeleteSession(r.Context(), tok); err != nil && a.Logger != nil {
 			a.Logger.Warn("logout session delete failed", "error", err.Error())
 		}
@@ -328,7 +369,7 @@ func (a *API) handleMe(w http.ResponseWriter, r *http.Request) {
 	if current == nil && len(teams) > 0 {
 		current = &teams[0]
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"user": user, "team": current, "teams": teams, "is_instance_admin": a.isInstanceAdmin(r)})
+	writeJSON(w, http.StatusOK, map[string]any{"user": user, "team": current, "teams": teams, "is_instance_admin": a.isInstanceAdmin(r), "strong_auth_fresh": strongAuthFresh(r)})
 }
 
 func (a *API) handleSwitchTeam(w http.ResponseWriter, r *http.Request) {

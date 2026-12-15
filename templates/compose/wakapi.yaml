@@ -6,7 +6,7 @@
 # port: 3000
 services:
   wakapi:
-    image: ghcr.io/muety/wakapi:latest
+    image: ghcr.io/muety/wakapi:2.19.1
     environment:
       - SERVICE_URL_WAKAPI
       - TZ=${TIMEZONE:-Europe/Berlin}

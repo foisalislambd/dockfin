@@ -6,7 +6,7 @@
 # port: 3000
 services:
   chatwoot:
-    image: chatwoot/chatwoot:latest
+    image: chatwoot/chatwoot:v4.20.3-ce
     depends_on:
       - postgres
       - redis
@@ -49,7 +49,7 @@ services:
       retries: 10
 
   sidekiq:
-    image: chatwoot/chatwoot:latest
+    image: chatwoot/chatwoot:v4.20.3-ce
     depends_on:
       - postgres
       - redis
@@ -104,7 +104,7 @@ services:
       retries: 5
 
   redis:
-    image: redis:alpine
+    image: redis:8.12.2-alpine3.23
     restart: always
     command: ["sh", "-c", "redis-server --requirepass \"$SERVICE_PASSWORD_REDIS\""]
     volumes:

@@ -1,10 +1,8 @@
 package crypto
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
@@ -17,17 +15,23 @@ import (
 
 // Box encrypts/decrypts secrets with AES-256-GCM using a master key.
 //
-// The wire format is base64(nonce || ciphertext || tag) with a fresh
-// 96-bit random nonce per message. There is no plaintext fallback:
-// Decrypt rejects anything that is not a well-formed, authenticated
-// ciphertext produced under the same master key.
+// New ciphertexts use the v2 envelope (envelope.go): HKDF-derived key,
+// "v2:" prefix, optional AAD binding, decrypt-only old keys for master
+// key rotation. Legacy ciphertexts (base64 nonce||ct under
+// SHA-256(masterKey)) still decrypt and migrate on next write. There is
+// no plaintext fallback.
 //
-// The AES key is SHA-256(masterKey). That is sound only because the
-// master key is required to be a high-entropy secret of at least 32
-// bytes (config.Load enforces length and rejects known placeholders;
-// install.sh generates 48 random base64 characters). It is not a
-// password KDF: a human-chosen passphrase must never be used directly.
+// Key derivation assumes the master key is a high-entropy secret of at
+// least 32 bytes (config.Load enforces length and rejects known
+// placeholders; install.sh generates 48 random base64 characters). It
+// is not a password KDF: a human-chosen passphrase must never be used
+// directly.
 type Box struct {
+	cur  keySet
+	olds []keySet // decrypt-only, for master-key rotation
+	// gcm is the legacy-format AEAD of the current key, kept for the
+	// stream key-wrap fallback path. New code uses cur/olds via
+	// envelope.go.
 	gcm cipher.AEAD
 }
 
@@ -35,46 +39,19 @@ type Box struct {
 const MinMasterKeyLen = 32
 
 func NewBox(masterKey string) (*Box, error) {
-	if len(masterKey) < MinMasterKeyLen {
-		return nil, fmt.Errorf("master key must be at least %d characters", MinMasterKeyLen)
-	}
-	sum := sha256.Sum256([]byte(masterKey))
-	block, err := aes.NewCipher(sum[:])
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	return &Box{gcm: gcm}, nil
+	return NewBoxWithOldKeys(masterKey)
 }
 
+// Encrypt seals plaintext in v2 envelope format (see envelope.go).
 func (b *Box) Encrypt(plaintext []byte) (string, error) {
-	nonce := make([]byte, b.gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", err
-	}
-	out := b.gcm.Seal(nonce, nonce, plaintext, nil)
-	return base64.RawStdEncoding.EncodeToString(out), nil
+	return b.EncryptAAD(plaintext, "")
 }
 
+// Decrypt opens v2 and legacy ciphertexts (current or old keys).
+// It never returns partial plaintext and does not distinguish tampering
+// from a wrong master key beyond wrapping ErrWrongKey.
 func (b *Box) Decrypt(ciphertext string) ([]byte, error) {
-	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimSpace(ciphertext))
-	if err != nil {
-		return nil, fmt.Errorf("ciphertext is not valid base64")
-	}
-	ns := b.gcm.NonceSize()
-	if len(raw) < ns+b.gcm.Overhead() {
-		return nil, fmt.Errorf("ciphertext too short")
-	}
-	plain, err := b.gcm.Open(nil, raw[:ns], raw[ns:], nil)
-	if err != nil {
-		// Do not distinguish tampering from a wrong master key, and
-		// never return partial plaintext.
-		return nil, fmt.Errorf("ciphertext authentication failed")
-	}
-	return plain, nil
+	return b.DecryptAAD(ciphertext, "")
 }
 
 func (b *Box) EncryptString(s string) (string, error) { return b.Encrypt([]byte(s)) }

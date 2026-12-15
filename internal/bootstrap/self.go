@@ -23,6 +23,18 @@ const (
 	DefaultSSHPort    = 22
 	DefaultServerName = "localhost"
 	keyFileName       = "id_ed25519"
+
+	// AuthorizedKeysFileEnv, when set, is the authorized_keys file
+	// AuthorizePublicKey appends to instead of ~<sshUser>/.ssh/authorized_keys.
+	//
+	// The installers set it to /data/ssh/authorized_keys and pre-authorize
+	// the seeded bootstrap key in the host's /root/.ssh/authorized_keys
+	// themselves (they run as host root). That way the panel container no
+	// longer needs the host's /root/.ssh bind-mounted — a panel compromise
+	// cannot read the host's other SSH private keys. The panel-side file is
+	// the dedupe record of what was authorized; the host file is the one
+	// sshd actually reads, written by the installer.
+	AuthorizedKeysFileEnv = "DOCKFIN_AUTHORIZED_KEYS_FILE"
 )
 
 // DetectPublicIP discovers the VPS public IPv4 via external services, then local interfaces.
@@ -161,16 +173,40 @@ func AuthorizePublicKey(sshUser, publicAuthorized string) error {
 		!strings.HasPrefix(first, "ecdsa-") && !strings.HasPrefix(first, "sk-") {
 		return fmt.Errorf("public key options are not allowed")
 	}
-	home, err := homeDirFor(sshUser)
+	authPath, err := authorizedKeysPath(sshUser)
 	if err != nil {
 		return err
 	}
-	sshDir := filepath.Join(home, ".ssh")
+	return appendAuthorizedKey(authPath, publicAuthorized)
+}
+
+// authorizedKeysPath resolves where AuthorizePublicKey writes: the explicit
+// DOCKFIN_AUTHORIZED_KEYS_FILE when set (installer-managed installs, panel
+// has no host .ssh mount), otherwise the SSH user's ~/.ssh/authorized_keys
+// (legacy installs that still bind-mount the host directory).
+func authorizedKeysPath(sshUser string) (string, error) {
+	if p := strings.TrimSpace(os.Getenv(AuthorizedKeysFileEnv)); p != "" {
+		if !filepath.IsAbs(p) {
+			return "", fmt.Errorf("%s must be an absolute path", AuthorizedKeysFileEnv)
+		}
+		return filepath.Clean(p), nil
+	}
+	home, err := homeDirFor(sshUser)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".ssh", "authorized_keys"), nil
+}
+
+func appendAuthorizedKey(authPath, publicAuthorized string) error {
+	sshDir := filepath.Dir(authPath)
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
-		return err
+		return fmt.Errorf("create %s: %w (panel has no host .ssh mount; re-run the installer or set %s)", sshDir, err, AuthorizedKeysFileEnv)
 	}
 	_ = os.Chmod(sshDir, 0o700) // #nosec G302 -- .ssh directory, not a file: sshd requires 0700
-	authPath := filepath.Join(sshDir, "authorized_keys")
+	if fi, err := os.Lstat(authPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("authorized_keys path is a symbolic link")
+	}
 	existing, _ := os.ReadFile(authPath)
 	line := strings.TrimSpace(publicAuthorized)
 	want := keyMaterial(line)
@@ -182,7 +218,7 @@ func AuthorizePublicKey(sshUser, publicAuthorized string) error {
 	}
 	f, err := os.OpenFile(authPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		return fmt.Errorf("open %s: %w (panel has no host .ssh mount; re-run the installer or set %s)", authPath, err, AuthorizedKeysFileEnv)
 	}
 	defer f.Close()
 	if len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {

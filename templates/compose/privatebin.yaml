@@ -6,7 +6,7 @@
 # port: 8080
 services:
   privatebin:
-    image: privatebin/nginx-fpm-alpine
+    image: privatebin/nginx-fpm-alpine:2.1.1-alpine3.25
     environment:
       - SERVICE_URL_PRIVATEBIN
     volumes:

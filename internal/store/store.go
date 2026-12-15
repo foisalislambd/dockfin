@@ -47,6 +47,71 @@ func (s *Store) decryptString(enc string) (string, error) {
 	return s.Box.DecryptString(enc)
 }
 
+// encryptStringAAD seals plain bound to aad (e.g. "envvar:...") so a
+// database writer cannot swap ciphertexts between fields/resources.
+// Same nil-box fail-closed rule as encryptString.
+func (s *Store) encryptStringAAD(plain, aad string) (string, error) {
+	if s.Box == nil {
+		return "", errors.New("store: encryption box not configured")
+	}
+	return s.Box.EncryptStringAAD(plain, aad)
+}
+
+// decryptStringAAD opens a ciphertext sealed with aad. Legacy
+// (pre-v2) ciphertexts carry no AAD and decrypt via the crypto layer;
+// v2 ciphertexts written before AAD wiring (empty AAD) are accepted as
+// a transitional fallback so existing rows keep reading until their
+// next write re-seals them bound. An AAD-bound ciphertext swapped into
+// another field fails both attempts.
+func (s *Store) decryptStringAAD(enc, aad string) (string, error) {
+	if s.Box == nil {
+		return "", errors.New("store: encryption box not configured")
+	}
+	plain, err := s.Box.DecryptStringAAD(enc, aad)
+	if err != nil && aad != "" {
+		if plain2, err2 := s.Box.DecryptStringAAD(enc, ""); err2 == nil {
+			return plain2, nil
+		}
+	}
+	return plain, err
+}
+
+// EncryptStringAAD / DecryptStringAAD expose the AAD helpers to
+// httpapi/scheduler call sites that own one side of a field.
+func (s *Store) EncryptStringAAD(plain, aad string) (string, error) {
+	return s.encryptStringAAD(plain, aad)
+}
+
+func (s *Store) DecryptStringAAD(enc, aad string) (string, error) {
+	return s.decryptStringAAD(enc, aad)
+}
+
+// S3 storage credential AAD contexts. Encrypt (httpapi create) and
+// decrypt (scheduler S3 replica) must agree on these strings.
+func S3StorageAccessKeyAAD(id uuid.UUID) string {
+	return "s3-storage:" + id.String() + ":access-key"
+}
+
+func S3StorageSecretKeyAAD(id uuid.UUID) string {
+	return "s3-storage:" + id.String() + ":secret-key"
+}
+
+// UpdateS3StorageSecrets replaces a storage's encrypted credentials.
+// Used at create time to re-seal them AAD-bound once the row id exists.
+func (s *Store) UpdateS3StorageSecrets(ctx context.Context, teamID, id uuid.UUID, accessKeyEnc, secretKeyEnc string) error {
+	tag, err := s.Pool.Exec(ctx, `
+		UPDATE s3_storages SET access_key_enc=$3, secret_key_enc=$4
+		WHERE id=$1 AND team_id=$2
+	`, id, teamID, accessKeyEnc, secretKeyEnc)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // rowQuerier is satisfied by *pgxpool.Pool and pgx.Tx.
 type rowQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row

@@ -226,6 +226,7 @@ POST /api/v1/auth/passkeys/register/begin auth
 POST /api/v1/auth/passkeys/register/finish auth
 POST /api/v1/auth/register public
 POST /api/v1/auth/reset-password public
+POST /api/v1/auth/step-up auth
 POST /api/v1/auth/switch-team auth
 POST /api/v1/cloud-init-scripts/ admin
 POST /api/v1/cloud-tokens/ admin
