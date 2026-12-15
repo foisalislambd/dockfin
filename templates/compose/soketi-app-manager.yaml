@@ -6,7 +6,7 @@
 # port: 8080
 services:
   soketi-app-manager:
-    image: ghcr.io/rahulhaque/soketi-app-manager-filament-alpine:latest
+    image: ghcr.io/rahulhaque/soketi-app-manager-filament-alpine:1.1.8
     environment:
       - SERVICE_FQDN_SOKETIAPPMANAGER
       - AUTORUN_ENABLED=true

@@ -6,7 +6,7 @@
 # port: 3000
 services:
   docmost:
-    image: "docmost/docmost:latest"
+    image: "docmost/docmost:0.98.1"
     depends_on:
       postgresql:
         condition: service_healthy

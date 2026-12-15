@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     environment:
       POSTGRES_USER: dockfin
       POSTGRES_PASSWORD: dockfin
@@ -16,7 +16,7 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     ports:
       - "127.0.0.1:6379:6379"
     profiles: ["redis"]
@@ -33,6 +33,28 @@ services:
       DOCKFIN_HTTP_ADDR: ":8000"
       DOCKFIN_WEB_DIR: /app/web
       DOCKFIN_DIR: /host/dockfin
+      # No host /root/.ssh mount: bootstrap key record lives in the data
+      # volume; the installer pre-authorizes it on the host. With this
+      # manual compose, add /data/ssh/id_ed25519.pub to the host's
+      # /root/.ssh/authorized_keys yourself (see docs/PRODUCTION.md).
+      DOCKFIN_AUTHORIZED_KEYS_FILE: /data/ssh/authorized_keys
+    # Panel drops to uid 10001 in its entrypoint; these caps exist only for
+    # that root ownership-migration phase and are dropped before exec.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=2g
+    group_add:
+      - "${DOCKFIN_DOCKER_GID:-999}"
     ports:
       - "8000:8000"
     depends_on:

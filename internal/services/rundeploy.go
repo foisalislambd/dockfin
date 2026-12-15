@@ -92,6 +92,14 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 	if proxy.FQDNUsesUnusableMagicIP(composeYAML) {
 		needPrepare = true
 	}
+	// Tenant isolation: stored compose prepared before per-environment
+	// networks existed joins only the shared ingress network. Force a
+	// re-prepare so the next deploy migrates the stack onto its
+	// environment network (internal services leave the shared network).
+	envNet := serviceEnvironmentNetwork(svc)
+	if composeNeedsEnvNetworkReprepare(composeYAML, envNet) {
+		needPrepare = true
+	}
 
 	if needPrepare {
 		existing := ExtractMagicEnv(composeYAML)
@@ -108,6 +116,7 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 		if p.Dest != nil {
 			opts.Network = p.Dest.Network
 		}
+		opts.InternalNetwork = envNet
 		if domains, err := p.Store.ListServiceDomains(ctx, teamID, id); err == nil && len(domains) > 0 {
 			published := PublishedServiceDomains(domains)
 			if len(published) > 0 {
@@ -208,6 +217,18 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 			}
 		} else {
 			emit("network", "Network already exists")
+		}
+	}
+
+	if envNet != "" {
+		// The prepared compose declares the environment network external,
+		// so it must exist before compose up. Swarm destinations need an
+		// overlay attachable network; EnsureEnvironmentNetwork picks.
+		emit("network", fmt.Sprintf("Ensuring environment network %q…", envNet))
+		swarm := p.Dest != nil && strings.EqualFold(strings.TrimSpace(p.Dest.Kind), "swarm")
+		if _, err := proxy.EnsureEnvironmentNetwork(p.Client, svc.EnvironmentID.String(), swarm); err != nil {
+			_ = p.Store.UpdateServiceStatus(ctx, id, "exited")
+			return fmt.Errorf("environment network: %w", err)
 		}
 	}
 
@@ -366,6 +387,24 @@ func waitServiceHTTPReady(client *ssh.Client, fqdn string, emit func(stage, line
 		return
 	}
 	emit("ready", fmt.Sprintf("Still waiting on %s (last HTTP %s). Try the URL shortly.", public, last))
+}
+
+// serviceEnvironmentNetwork returns the per-environment internal network
+// for a service, or "" when the service has no environment id (legacy /
+// test fixtures): callers then keep the old shared-network-only wiring
+// instead of grouping unrelated resources on a nil-uuid network.
+func serviceEnvironmentNetwork(svc *store.Service) string {
+	if svc == nil || svc.EnvironmentID == uuid.Nil {
+		return ""
+	}
+	return proxy.EnvironmentNetworkName(svc.EnvironmentID.String())
+}
+
+// composeNeedsEnvNetworkReprepare reports whether stored prepared compose
+// predates per-environment network isolation and must be re-prepared
+// before deploy. Empty compose already forces prepare elsewhere.
+func composeNeedsEnvNetworkReprepare(composeYAML, envNet string) bool {
+	return envNet != "" && composeYAML != "" && !strings.Contains(composeYAML, envNet)
 }
 
 func looksLikeUnpreparedCompose(raw, prepared string) bool {

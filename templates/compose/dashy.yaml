@@ -6,7 +6,7 @@
 # port: 8080
 services:
   dashy:
-    image: lissy93/dashy
+    image: lissy93/dashy:4.10.4
     environment:
       - SERVICE_URL_DASHY
       - PUID=1000

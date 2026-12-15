@@ -31,6 +31,185 @@ func requireSessionAuth(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// --- Step-up re-authentication ---
+//
+// A bare session cookie must not be enough to mint API tokens, enrol a
+// passkey, change TOTP, or mutate instance settings: a hijacked session
+// would otherwise become permanent. Sensitive actions require a strong
+// authentication (password, TOTP, passkey, or OAuth sign-in) within
+// stepUpWindow. API tokens can never step up (they have no session).
+//
+// State is keyed by the session-token hash and held in-process: after a
+// restart or on another replica the entry is simply absent, which fails
+// safe (the user is asked to re-authenticate once). Persisting
+// sessions.last_strong_auth_at in the store is the multi-replica upgrade;
+// see the residual report for the exact store proposal.
+const stepUpWindow = 10 * time.Minute
+
+type stepUpStore struct {
+	mu     sync.Mutex
+	strong map[string]time.Time // session token hash -> last strong auth
+	now    func() time.Time
+}
+
+var globalStepUp = &stepUpStore{strong: map[string]time.Time{}, now: time.Now}
+
+func (s *stepUpStore) mark(token string) {
+	if token == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.strong) > 10000 {
+		cut := s.now().Add(-stepUpWindow)
+		for k, t := range s.strong {
+			if t.Before(cut) {
+				delete(s.strong, k)
+			}
+		}
+	}
+	s.strong[store.HashToken(token)] = s.now()
+}
+
+func (s *stepUpStore) fresh(token string) bool {
+	if token == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.strong[store.HashToken(token)]
+	if !ok {
+		return false
+	}
+	if s.now().Sub(t) > stepUpWindow {
+		delete(s.strong, store.HashToken(token))
+		return false
+	}
+	return true
+}
+
+func (s *stepUpStore) forget(token string) {
+	if token == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.strong, store.HashToken(token))
+}
+
+// requestSessionToken returns the browser session token (cookie first,
+// then Bearer) for step-up bookkeeping.
+func requestSessionToken(r *http.Request) string {
+	if tok := cookieSessionToken(r); tok != "" {
+		return tok
+	}
+	return bearerAuthToken(r)
+}
+
+// markStrongAuth records a fresh strong authentication for a session
+// token. Called at session issuance (password/TOTP/passkey/OAuth login,
+// registration) and after a successful step-up.
+func markStrongAuth(token string) { globalStepUp.mark(token) }
+
+// strongAuthFresh reports whether this request's session authenticated
+// strongly within stepUpWindow. API-token requests are never fresh.
+func strongAuthFresh(r *http.Request) bool {
+	sess, _ := r.Context().Value(ctxSession).(*store.Session)
+	if sess == nil || sess.ID == uuid.Nil {
+		return false
+	}
+	return globalStepUp.fresh(requestSessionToken(r))
+}
+
+func writeStepUpRequired(w http.ResponseWriter) {
+	writeJSON(w, http.StatusForbidden, map[string]string{
+		"error": "recent authentication required",
+		"code":  "step_up_required",
+	})
+}
+
+// requireStepUp gates a sensitive handler on recent strong auth. The
+// dashboard detects code=step_up_required, prompts for password/TOTP via
+// POST /auth/step-up, and retries the original request once.
+func requireStepUp(w http.ResponseWriter, r *http.Request) bool {
+	if !requireSessionAuth(w, r) {
+		return false
+	}
+	if !strongAuthFresh(r) {
+		writeStepUpRequired(w)
+		return false
+	}
+	return true
+}
+
+// requireStepUpMiddleware is the route-level form for handlers outside
+// the auth files (API-token minting, passkey register/delete, instance
+// settings mutations). Wire it in api.go after requireSession.
+func (a *API) requireStepUpMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !requireStepUp(w, r) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// handleStepUp re-authenticates the current session with password or a
+// TOTP code, refreshing the step-up window. Throttled like a login.
+// OAuth-only accounts with neither password nor TOTP cannot step up this
+// way; signing in again (fresh session) is their path, and the response
+// code says so explicitly instead of a generic failure.
+func (a *API) handleStepUp(w http.ResponseWriter, r *http.Request) {
+	if !requireSessionAuth(w, r) {
+		return
+	}
+	user := currentUser(r)
+	key := "step-up:" + user.ID.String()
+	throttle := a.loginThrottle()
+	if !throttle.allow(r.Context(), key) {
+		writeError(w, http.StatusTooManyRequests, "too many attempts")
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+		Code     string `json:"code"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	hash, hashErr := a.Store.GetUserPasswordHash(r.Context(), user.ID)
+	secret, totpEnabled, _ := a.Store.GetUserTOTPSecret(r.Context(), user.ID)
+	hasPassword := hashErr == nil && hash != ""
+	hasTOTP := totpEnabled && secret != ""
+	if !hasPassword && !hasTOTP {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "sign in again to confirm this action",
+			"code":  "step_up_unavailable",
+		})
+		return
+	}
+	verified := false
+	if body.Password != "" && hasPassword && crypto.VerifyPassword(hash, body.Password) {
+		verified = true
+	}
+	if !verified && strings.TrimSpace(body.Code) != "" && hasTOTP &&
+		totp.Validate(strings.TrimSpace(body.Code), secret) &&
+		!a.totpCodeReplayed(r.Context(), user.ID, strings.TrimSpace(body.Code)) {
+		verified = true
+	}
+	if !verified {
+		throttle.fail(r.Context(), key)
+		a.recordAuth(r, user, user.Email, "step_up_failed", "Step-up authentication failed", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "invalid password or code")
+		return
+	}
+	throttle.clear(r.Context(), key)
+	markStrongAuth(requestSessionToken(r))
+	a.recordAuth(r, user, user.Email, "step_up", "Step-up authentication", http.StatusOK)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "step_up_window_seconds": int(stepUpWindow.Seconds())})
+}
+
 // --- TOTP brute-force / replay guards (in-process) ---
 //
 // A 6-digit code with a ±1 period window has ~3 valid values per million,
@@ -94,10 +273,46 @@ func (g *totpGuard) codeReplayed(userID uuid.UUID, code string) bool {
 	return false
 }
 
+// totpChallengeFailed records a failed 2FA attempt against the challenge
+// and reports whether it must be burned. With the Postgres rate store the
+// count is shared across replicas; otherwise the in-process guard is used.
+func (a *API) totpChallengeFailed(ctx context.Context, id uuid.UUID) bool {
+	throttle := a.loginThrottle()
+	if throttle.db() {
+		bucket := authBucketKey("totp-challenge:" + id.String())
+		if err := throttle.dbRecord(ctx, bucket); err == nil {
+			if n, err := throttle.dbCount(ctx, bucket, 5*time.Minute); err == nil {
+				return n >= maxChallengeFails
+			}
+		}
+	}
+	return globalTOTPGuard.challengeFailed(id)
+}
+
+// totpCodeReplayed reports whether this code already completed an
+// authentication for the user inside the replay window, recording it if
+// not. Shared via Postgres when the rate store is configured.
+func (a *API) totpCodeReplayed(ctx context.Context, userID uuid.UUID, code string) bool {
+	throttle := a.loginThrottle()
+	if throttle.db() {
+		sum := sha256.Sum256([]byte(userID.String() + ":" + code))
+		bucket := authBucketKey("totp-used:" + hex.EncodeToString(sum[:]))
+		if n, err := throttle.dbCount(ctx, bucket, totpReplayWindow); err == nil {
+			if n > 0 {
+				return true
+			}
+			_ = throttle.dbRecord(ctx, bucket)
+			return false
+		}
+	}
+	return globalTOTPGuard.codeReplayed(userID, code)
+}
+
 // handleLogin2FA completes a password login that required a second factor.
 func (a *API) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 	ip := a.rateLimitIP(r)
-	if !globalLoginLimiter.allow(ip) {
+	throttle := a.loginThrottle()
+	if !throttle.allow(r.Context(), ip) {
 		writeError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
@@ -131,7 +346,7 @@ func (a *API) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acct := accountLimitKey(user.Email)
-	if !globalLoginLimiter.allowLimit(acct, loginAccountMax) {
+	if !throttle.allowLimit(r.Context(), acct, loginAccountMax) {
 		writeError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
@@ -144,16 +359,16 @@ func (a *API) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		if err == nil && enabled && secret != "" && totp.Validate(code, secret) {
 			// A code stays valid for up to ~90s; do not let an observed
 			// code be replayed for a second login inside that window.
-			ok = !globalTOTPGuard.codeReplayed(user.ID, code)
+			ok = !a.totpCodeReplayed(r.Context(), user.ID, code)
 		}
 	} else if recovery != "" {
 		consumed, err := a.Store.ConsumeRecoveryCode(r.Context(), user.ID, recovery)
 		ok = err == nil && consumed
 	}
 	if !ok {
-		globalLoginLimiter.fail(ip)
-		globalLoginLimiter.fail(acct)
-		if globalTOTPGuard.challengeFailed(challengeID) {
+		throttle.fail(r.Context(), ip)
+		throttle.fail(r.Context(), acct)
+		if a.totpChallengeFailed(r.Context(), challengeID) {
 			// Distributed guessing against one challenge: burn it after
 			// a few failures instead of relying on per-IP throttling.
 			_, _ = a.Store.ConsumeAuthChallenge(r.Context(), challengeID)
@@ -168,7 +383,7 @@ func (a *API) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		a.Logger.Warn("consume auth challenge failed", "error", err.Error())
 	}
 	globalTOTPGuard.challengeDone(challengeID)
-	globalLoginLimiter.clear(acct)
+	throttle.clear(r.Context(), acct)
 
 	_, teams, err := a.issueSession(w, r, user)
 	if err != nil {
@@ -181,7 +396,7 @@ func (a *API) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 
 // handleTOTPSetup generates (and stores, pending) a new TOTP secret for the current user.
 func (a *API) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
-	if !requireSessionAuth(w, r) {
+	if !requireStepUp(w, r) {
 		return
 	}
 	user := currentUser(r)
@@ -212,7 +427,7 @@ func (a *API) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 
 // handleTOTPEnable verifies the setup code and turns on TOTP, returning one-time recovery codes.
 func (a *API) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
-	if !requireSessionAuth(w, r) {
+	if !requireStepUp(w, r) {
 		return
 	}
 	user := currentUser(r)
@@ -257,7 +472,8 @@ func (a *API) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 	// Brute-forcing the 6-digit code (or the password) to strip 2FA off an
 	// account must be throttled like a login.
 	disableKey := "totp-disable:" + user.ID.String()
-	if !globalLoginLimiter.allow(disableKey) {
+	throttle := a.loginThrottle()
+	if !throttle.allow(r.Context(), disableKey) {
 		writeError(w, http.StatusTooManyRequests, "too many attempts")
 		return
 	}
@@ -283,11 +499,12 @@ func (a *API) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !verified {
-		globalLoginLimiter.fail(disableKey)
+		throttle.fail(r.Context(), disableKey)
 		writeError(w, http.StatusUnauthorized, "password or code required")
 		return
 	}
-	globalLoginLimiter.clear(disableKey)
+	throttle.clear(r.Context(), disableKey)
+	markStrongAuth(requestSessionToken(r))
 	if err := a.Store.DisableUserTOTP(r.Context(), user.ID); err != nil {
 		mapStoreErr(w, err)
 		return
@@ -334,11 +551,12 @@ func (a *API) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 	// from rotating IPs. The route middleware only limits per IP.
 	ipKey := "forgot-ip:" + a.rateLimitIP(r)
 	emailKey := "forgot-email:" + strings.ToLower(email)
-	if !forgotPasswordLimiter.allow(ipKey) || !forgotPasswordLimiter.allow(emailKey) {
+	throttle := a.forgotThrottle()
+	if !throttle.allow(r.Context(), ipKey) || !throttle.allow(r.Context(), emailKey) {
 		return
 	}
-	forgotPasswordLimiter.fail(ipKey)
-	forgotPasswordLimiter.fail(emailKey)
+	throttle.fail(r.Context(), ipKey)
+	throttle.fail(r.Context(), emailKey)
 	user, _, err := a.Store.GetUserByEmail(r.Context(), email)
 	if err != nil {
 		a.recordAuth(r, nil, email, "password_reset_requested", "Password reset requested", http.StatusOK)
@@ -450,6 +668,17 @@ func (a *API) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		// Old sessions surviving a password reset is a security issue;
 		// at minimum make it visible in the server log.
 		a.Logger.Warn("delete sessions after password reset failed", "error", err.Error())
+	}
+	// API tokens are bearer credentials minted under the old password's
+	// authority; a reset (often after compromise) must revoke them too.
+	// Passkeys are kept: they are a separate possession factor, and
+	// deleting them on an email-only reset would lock out legitimate
+	// owners without removing an attacker's already-known password.
+	if a.Store != nil && a.Store.Pool != nil {
+		if _, err := a.Store.Pool.Exec(r.Context(),
+			`DELETE FROM api_tokens WHERE user_id = $1`, user.ID); err != nil && a.Logger != nil {
+			a.Logger.Warn("revoke api tokens after password reset failed", "error", err.Error())
+		}
 	}
 	a.recordAuth(r, user, user.Email, "password_reset", "Password reset", http.StatusOK)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})

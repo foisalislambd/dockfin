@@ -1125,7 +1125,8 @@ func (a *API) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 	ip := a.rateLimitIP(r)
-	if !globalLoginLimiter.allow(ip) {
+	throttle := a.loginThrottle()
+	if !throttle.allow(r.Context(), ip) {
 		writeError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
@@ -1177,7 +1178,7 @@ func (a *API) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 		return waUser{id: account.ID, name: account.Name, email: account.Email, creds: creds}, nil
 	}, session, req)
 	if err != nil {
-		globalLoginLimiter.fail(ip)
+		throttle.fail(r.Context(), ip)
 		writeError(w, http.StatusUnauthorized, "passkey was rejected")
 		return
 	}
@@ -1188,7 +1189,6 @@ func (a *API) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 			_ = a.Store.TouchPasskey(r.Context(), row.ID, blob)
 		}
 	}
-	globalLoginLimiter.success(ip)
 	full, err := a.Store.GetUserByID(r.Context(), account.id)
 	if err != nil {
 		mapStoreErr(w, err)

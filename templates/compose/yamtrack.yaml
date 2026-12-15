@@ -6,7 +6,7 @@
 # port: 8000
 services:
   yamtrack:
-    image: ghcr.io/fuzzygrim/yamtrack
+    image: ghcr.io/fuzzygrim/yamtrack:0.26.3
     environment:
       - SERVICE_URL_YAMTRACK
       - URLS=${SERVICE_URL_YAMTRACK}

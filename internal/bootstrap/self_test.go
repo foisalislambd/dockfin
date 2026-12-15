@@ -110,6 +110,50 @@ func TestEnsureKeyPairPermissionsAndSymlinkRefusal(t *testing.T) {
 	}
 }
 
+func TestAuthorizePublicKeyEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	_, pub, err := EnsureKeyPair(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authPath := filepath.Join(dir, "ssh", "authorized_keys")
+	t.Setenv(AuthorizedKeysFileEnv, authPath)
+	// Idempotent: second call must not duplicate the key.
+	for i := 0; i < 2; i++ {
+		if err := AuthorizePublicKey("root", pub); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := os.ReadFile(authPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(strings.TrimSpace(string(b)), "\n"); n != 0 {
+		t.Fatalf("authorized_keys has duplicate lines: %q", b)
+	}
+	if fi, err := os.Stat(authPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("authorized_keys mode %v err %v, want 600", fi.Mode().Perm(), err)
+	}
+	// Relative override is refused, never resolved against cwd.
+	t.Setenv(AuthorizedKeysFileEnv, "relative/authorized_keys")
+	if err := AuthorizePublicKey("root", pub); err == nil {
+		t.Fatal("relative DOCKFIN_AUTHORIZED_KEYS_FILE accepted")
+	}
+	// Symlinked authorized_keys is refused, not followed.
+	target := filepath.Join(dir, "elsewhere")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link_authorized_keys")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(AuthorizedKeysFileEnv, link)
+	if err := AuthorizePublicKey("root", pub); err == nil {
+		t.Fatal("symlinked authorized_keys accepted")
+	}
+}
+
 func TestResolvePublicIPRejectsLinkLocal(t *testing.T) {
 	// Override is refused, so it falls through to detection; either way the
 	// link-local/metadata address itself must never come back.

@@ -104,11 +104,12 @@ func (a *API) Router() http.Handler {
 		r.With(a.requireAuth, a.requireSession).Post("/auth/2fa/enable", a.handleTOTPEnable)
 		r.With(a.requireAuth, a.requireSession).Post("/auth/2fa/disable", a.handleTOTPDisable)
 		r.With(a.requireAuth, a.requireSession).Get("/auth/2fa/status", a.handleTOTPStatus)
+		r.With(a.requireAuth, a.requireSession).Post("/auth/step-up", a.handleStepUp)
 		r.With(a.requireAuth, a.requireSession).Get("/auth/passkeys", a.handleListPasskeys)
-		r.With(a.requireAuth, a.requireSession).Post("/auth/passkeys/register/begin", a.handlePasskeyRegisterBegin)
-		r.With(a.requireAuth, a.requireSession).Post("/auth/passkeys/register/finish", a.handlePasskeyRegisterFinish)
-		r.With(a.requireAuth, a.requireSession).Patch("/auth/passkeys/{passkeyID}", a.handleRenamePasskey)
-		r.With(a.requireAuth, a.requireSession).Delete("/auth/passkeys/{passkeyID}", a.handleDeletePasskey)
+		r.With(a.requireAuth, a.requireSession, a.requireStepUpMiddleware).Post("/auth/passkeys/register/begin", a.handlePasskeyRegisterBegin)
+		r.With(a.requireAuth, a.requireSession, a.requireStepUpMiddleware).Post("/auth/passkeys/register/finish", a.handlePasskeyRegisterFinish)
+		r.With(a.requireAuth, a.requireSession, a.requireStepUpMiddleware).Patch("/auth/passkeys/{passkeyID}", a.handleRenamePasskey)
+		r.With(a.requireAuth, a.requireSession, a.requireStepUpMiddleware).Delete("/auth/passkeys/{passkeyID}", a.handleDeletePasskey)
 
 		// Public OAuth login endpoints (no session cookie yet).
 		r.Get("/auth/oauth/providers", a.handleOauthProviders)
@@ -160,10 +161,10 @@ func (a *API) Router() http.Handler {
 				r.Get("/", a.handleListApiTokens)
 				// Minting/rolling tokens needs a browser session so a leaked
 				// write token cannot create fresh credentials for itself.
-				r.With(a.requireSession).Post("/", a.handleCreateApiToken)
-				r.With(a.requireSession).Patch("/{tokenID}", a.handlePatchApiToken)
-				r.With(a.requireSession).Post("/{tokenID}/roll", a.handleRollApiToken)
-				r.With(a.requireSession).Delete("/{tokenID}", a.handleDeleteApiToken)
+				r.With(a.requireSession, a.requireStepUpMiddleware).Post("/", a.handleCreateApiToken)
+				r.With(a.requireSession, a.requireStepUpMiddleware).Patch("/{tokenID}", a.handlePatchApiToken)
+				r.With(a.requireSession, a.requireStepUpMiddleware).Post("/{tokenID}/roll", a.handleRollApiToken)
+				r.With(a.requireSession, a.requireStepUpMiddleware).Delete("/{tokenID}", a.handleDeleteApiToken)
 			})
 
 			r.Route("/private-keys", func(r chi.Router) {
@@ -228,14 +229,14 @@ func (a *API) Router() http.Handler {
 			r.Post("/image-scans/ignores", a.handleIgnoreVuln)
 			r.Delete("/image-scans/ignores/{vulnID}", a.handleDeleteVulnIgnore)
 			r.Get("/settings/image-scanning", a.handleImageScanPolicy)
-			r.Put("/settings/image-scanning", a.handlePutImageScanPolicy)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Put("/settings/image-scanning", a.handlePutImageScanPolicy)
 			r.Post("/server-bundles", a.handleImportBundle)
 			r.Post("/git/scan", a.handleGitScan)
 			r.Get("/gitlab/system-hooks", a.handleListGitLabSystemHooks)
 			r.Post("/gitlab/system-hooks", a.handleCreateGitLabSystemHook)
 			r.Delete("/gitlab/system-hooks/{hookID}", a.handleDeleteGitLabSystemHook)
 			r.Get("/settings/passkeys", a.handlePasskeysEnabled)
-			r.Put("/settings/passkeys", a.handlePutPasskeysEnabled)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Put("/settings/passkeys", a.handlePutPasskeysEnabled)
 			r.Post("/server-imports", a.handleImportServer)
 
 			r.Route("/servers", func(r chi.Router) {
@@ -475,14 +476,14 @@ func (a *API) Router() http.Handler {
 
 			r.Post("/settings/detect-public-ip", a.handleDetectPublicIP)
 			r.Get("/settings", a.handleGetInstanceSettings)
-			r.Patch("/settings", a.handlePatchInstanceSettings)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Patch("/settings", a.handlePatchInstanceSettings)
 			r.Get("/settings/oauth", a.handleListOauthSettings)
-			r.Patch("/settings/oauth/{provider}", a.handlePatchOauthSetting)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Patch("/settings/oauth/{provider}", a.handlePatchOauthSetting)
 			r.Get("/settings/backup", a.handleGetInstanceBackup)
-			r.Post("/settings/backup/configure", a.handleConfigureInstanceBackup)
-			r.Patch("/settings/backup", a.handlePatchInstanceBackup)
-			r.Post("/settings/backup/run", a.handleRunInstanceBackup)
-			r.Post("/settings/backup/restore", a.handleRestoreInstanceBackup)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Post("/settings/backup/configure", a.handleConfigureInstanceBackup)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Patch("/settings/backup", a.handlePatchInstanceBackup)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Post("/settings/backup/run", a.handleRunInstanceBackup)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Post("/settings/backup/restore", a.handleRestoreInstanceBackup)
 			r.Get("/settings/backup/executions", a.handleListInstanceBackupExecutions)
 
 			r.Get("/scheduled-tasks", a.handleListScheduledTasks)

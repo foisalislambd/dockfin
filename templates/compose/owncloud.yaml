@@ -6,7 +6,7 @@
 # port: 8080
 services:
   owncloud:
-    image: owncloud/server:latest
+    image: owncloud/server:10.16.8-20261214
     depends_on:
       mariadb:
         condition: service_healthy
@@ -37,7 +37,7 @@ services:
       - owncloud-data:/mnt/data
 
   mariadb:
-    image: mariadb:latest
+    image: mariadb:13.1.2-resolute
     environment:
       - MYSQL_ROOT_PASSWORD=${SERVICE_PASSWORD_MARIADBROOT}
       - MYSQL_USER=${SERVICE_USER_MARIADB}

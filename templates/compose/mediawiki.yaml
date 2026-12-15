@@ -6,7 +6,7 @@
 # port: 80
 services:
   mediawiki:
-    image: mediawiki:latest
+    image: mediawiki:1.47.0
     environment:
       - SERVICE_URL_MEDIAWIKI
     volumes:

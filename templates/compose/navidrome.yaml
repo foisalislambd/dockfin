@@ -6,7 +6,7 @@
 # port: 4533
 services:
   navidrome:
-    image: deluan/navidrome:latest
+    image: deluan/navidrome:0.65.0
     restart: unless-stopped
     environment:
       - SERVICE_URL_NAVIDROME

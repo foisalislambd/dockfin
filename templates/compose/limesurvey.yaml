@@ -6,7 +6,7 @@
 # port: 80
 services:
   limesurvey:
-    image: adamzammit/limesurvey:latest
+    image: adamzammit/limesurvey:7.14.0
     environment:
       - SERVICE_URL_LIMESURVEY
       - LIMESURVEY_DB_HOST=mariadb

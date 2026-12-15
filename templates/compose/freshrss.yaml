@@ -6,7 +6,7 @@
 # port: 80
 services:
   freshrss:
-    image: freshrss/freshrss:latest
+    image: freshrss/freshrss:1.31.0
     environment:
       - SERVICE_URL_FRESHRSS
       - CRON_MIN=${CRON_MIN:-1,31}

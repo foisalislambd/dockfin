@@ -7,7 +7,7 @@
 
 services:
   observium:
-    image: mbixtech/observium:latest
+    image: mbixtech/observium:24.12.13800-focal
     platform: linux/amd64
     volumes:
       - observium_logs:/opt/observium/logs

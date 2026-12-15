@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dockfin/dockfin/internal/backup"
 	"github.com/dockfin/dockfin/internal/config"
 	"github.com/dockfin/dockfin/internal/crypto"
 	"github.com/dockfin/dockfin/internal/db"
@@ -118,9 +119,16 @@ func runServe() error {
 		return err
 	}
 
-	box, err := crypto.NewBox(cfg.MasterKey)
+	olds := cfg.OldMasterKeys()
+	box, err := crypto.NewBoxWithOldKeys(cfg.MasterKey, olds...)
 	if err != nil {
 		return err
+	}
+	// Backups are encrypted at rest under the same box (old keys stay
+	// decrypt-only so pre-rotation backups still restore).
+	backup.SetEncryptionBox(box)
+	if len(olds) > 0 {
+		logger.Warn("master-key rotation: old key(s) configured decrypt-only via DOCKFIN_MASTER_KEY_OLD; drop them once secrets and backups have migrated")
 	}
 	st := store.New(pool, box)
 	st.ResolveRemoteSecrets = func(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID) (map[string]string, error) {

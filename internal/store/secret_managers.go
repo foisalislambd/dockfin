@@ -11,6 +11,30 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// lazyReencryptIntegrationToken best-effort migrates a legacy/old-key
+// token ciphertext to the current master key (v2 envelope) after a
+// successful decrypt. This is the lazy half of master-key rotation:
+// deploy with DOCKFIN_MASTER_KEY=<new> and DOCKFIN_MASTER_KEY_OLD=<old>,
+// tokens re-seal as they are used, then the old key can be dropped.
+// Failure to update never fails the read; the old ciphertext still
+// decrypts while the old key is configured. Empty AAD on purpose: the
+// encrypt side (httpapi) and other decrypt sites use plain
+// EncryptString/DecryptString, so an AAD here would break them. AAD
+// binding for this field must switch all sites together (see report).
+func (s *Store) lazyReencryptIntegrationToken(ctx context.Context, teamID, id uuid.UUID, enc string) {
+	if s.Box == nil || !s.Box.NeedsReencrypt(enc, "") {
+		return
+	}
+	fresh, err := s.Box.ReencryptString(enc, "")
+	if err != nil {
+		return
+	}
+	_, _ = s.Pool.Exec(ctx, `
+		UPDATE integration_tokens SET token_enc=$3, updated_at=now()
+		WHERE id=$1 AND team_id=$2 AND token_enc=$4
+	`, id, teamID, fresh, enc)
+}
+
 // IntegrationToken is a team secret-manager credential. The token itself is never serialized.
 type IntegrationToken struct {
 	ID        uuid.UUID       `json:"id"`
@@ -96,6 +120,7 @@ func (s *Store) IntegrationTokenSecret(ctx context.Context, teamID, id uuid.UUID
 	if err != nil {
 		return "", "", nil, err
 	}
+	s.lazyReencryptIntegrationToken(ctx, teamID, id, enc)
 	if len(metadata) == 0 {
 		metadata = []byte(`{}`)
 	}
@@ -224,13 +249,14 @@ func (s *Store) DeleteSecretManagerLink(ctx context.Context, teamID uuid.UUID, r
 // SecretManagerMaterial decrypts the token linked to a resource.
 func (s *Store) SecretManagerMaterial(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID) (*SecretManagerMaterial, error) {
 	var enc string
+	var tokenID uuid.UUID
 	mat := &SecretManagerMaterial{}
 	err := s.Pool.QueryRow(ctx, `
-		SELECT t.provider, t.token_enc, t.metadata, l.settings
+		SELECT t.id, t.provider, t.token_enc, t.metadata, l.settings
 		FROM secret_manager_links l
 		JOIN integration_tokens t ON t.id = l.integration_token_id AND t.team_id = l.team_id
 		WHERE l.team_id=$1 AND l.resource_type=$2 AND l.resource_id=$3
-	`, teamID, resourceType, resourceID).Scan(&mat.Provider, &enc, &mat.Metadata, &mat.Settings)
+	`, teamID, resourceType, resourceID).Scan(&tokenID, &mat.Provider, &enc, &mat.Metadata, &mat.Settings)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -241,6 +267,7 @@ func (s *Store) SecretManagerMaterial(ctx context.Context, teamID uuid.UUID, res
 	if err != nil {
 		return nil, err
 	}
+	s.lazyReencryptIntegrationToken(ctx, teamID, tokenID, enc)
 	return mat, nil
 }
 

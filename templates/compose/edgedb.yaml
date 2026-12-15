@@ -7,7 +7,7 @@
 # port: 5656
 services:
   edgedb:
-    image: edgedb/edgedb
+    image: edgedb/edgedb:6.2
     environment:
       - SERVICE_URL_EDGEDB
       - EDGEDB_SERVER_ADMIN_UI=${EDGEDB_SERVER_ADMIN_UI:-enabled}

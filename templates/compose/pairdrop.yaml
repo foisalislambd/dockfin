@@ -6,7 +6,7 @@
 # port: 3000
 services:
   pairdrop:
-    image: lscr.io/linuxserver/pairdrop:latest
+    image: lscr.io/linuxserver/pairdrop:v1.11.3-ls152
     environment:
       - SERVICE_URL_PAIRDROP
       - PUID=1000

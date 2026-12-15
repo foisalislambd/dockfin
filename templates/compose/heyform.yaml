@@ -6,7 +6,7 @@
 # port: 9157
 services:
   heyform:
-    image: heyform/community-edition:latest
+    image: heyform/community-edition:v3.0.8
     volumes:
       - heyform-assets:/app/static/upload
     depends_on:
@@ -30,7 +30,7 @@ services:
       retries: 3
 
   mongo:
-    image: percona/percona-server-mongodb:latest
+    image: percona/percona-server-mongodb:8.3.18-6
     volumes:
       - heyform-mongo-data:/data/db
     healthcheck:

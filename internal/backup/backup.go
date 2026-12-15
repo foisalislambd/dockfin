@@ -71,8 +71,19 @@ func DumpRedis(client *ssh.Client, container, password, outPath string) error {
 	return nil
 }
 
-// DumpDatabase dispatches to the engine-specific dump implementation.
+// DumpDatabase dispatches to the engine-specific dump implementation,
+// then encrypts the dump at rest when an encryption box is configured.
 func DumpDatabase(client *ssh.Client, engine, container, password, outPath string) error {
+	if !DumpSupported(engine) {
+		return fmt.Errorf("backup not supported for engine %q", engine)
+	}
+	if err := dumpDatabasePlain(client, engine, container, password, outPath); err != nil {
+		return err
+	}
+	return encryptRemoteInPlace(client, outPath, aadDatabaseBackup)
+}
+
+func dumpDatabasePlain(client *ssh.Client, engine, container, password, outPath string) error {
 	switch engine {
 	case "postgresql":
 		return DumpPostgres(client, container, password, outPath)
@@ -288,8 +299,22 @@ func RestoreRedis(client *ssh.Client, container, dumpPath string) error {
 	return nil
 }
 
-// RestoreDatabase dispatches to the engine-specific restore implementation.
+// RestoreDatabase decrypts an encrypted backup to a temp file (legacy
+// plaintext backups pass through), then dispatches to the engine-specific
+// restore. Decryption fully authenticates before restore starts.
 func RestoreDatabase(client *ssh.Client, engine, container, password, dumpPath string) error {
+	if !RestoreSupported(engine) {
+		return fmt.Errorf("restore not supported for engine %q", engine)
+	}
+	plainPath, cleanup, err := decryptRemoteForRestore(client, dumpPath, aadDatabaseBackup)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	return restoreDatabasePlain(client, engine, container, password, plainPath)
+}
+
+func restoreDatabasePlain(client *ssh.Client, engine, container, password, dumpPath string) error {
 	switch engine {
 	case "postgresql":
 		return RestorePostgres(client, container, password, dumpPath)

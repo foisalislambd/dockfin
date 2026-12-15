@@ -6,7 +6,7 @@
 # port: 3001
 services:
   flowise:
-    image: flowiseai/flowise:latest
+    image: flowiseai/flowise:3.1.4
     environment:
       - SERVICE_URL_FLOWISE
       - DEBUG=${DEBUG:-false}

@@ -6,7 +6,7 @@
 # port: 80
 services:
   orangehrm:
-    image: orangehrm/orangehrm:latest
+    image: orangehrm/orangehrm:5.9.1
     platform: linux/amd64
     environment:
       - SERVICE_URL_ORANGEHRM

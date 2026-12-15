@@ -6,7 +6,7 @@
 # port: 8080
 services:
   pocketbase:
-    image: ghcr.io/coollabsio/pocketbase:latest
+    image: ghcr.io/coollabsio/pocketbase:0.43.1
     environment:
       - SERVICE_URL_POCKETBASE
     volumes:

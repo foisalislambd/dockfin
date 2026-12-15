@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -161,6 +163,13 @@ func (p *Pipeline) Run(ctx context.Context, req Request) error {
 	if err := p.ensureDestinationNetwork(deployClient, req.Destination); err != nil {
 		return err
 	}
+	// Per-environment internal network (tenant isolation): single-container
+	// apps are created on it and compose stacks declare it external, so it
+	// must exist on the deploy host before either path runs. Swarm
+	// destinations get an overlay attachable network.
+	if err := p.ensureAppEnvironmentNetwork(deployClient, req.App, req.Destination); err != nil {
+		return err
+	}
 
 	if err := p.checkCancelled(ctx, req.DeploymentID); err != nil {
 		return err
@@ -282,6 +291,9 @@ func (p *Pipeline) fanOutAdditionalDestinations(ctx context.Context, primaryClie
 		}
 		if err := p.ensureDestinationNetwork(client, dest); err != nil {
 			return fmt.Errorf("additional destination network: %w", err)
+		}
+		if err := p.ensureAppEnvironmentNetwork(client, req.App, dest); err != nil {
+			return fmt.Errorf("additional destination environment network: %w", err)
 		}
 		alt := req
 		alt.Destination = dest
@@ -562,7 +574,42 @@ func (p *Pipeline) proxyLabelArgsReqE(req Request) ([]string, error) {
 	if req.Server != nil {
 		proxyType = req.Server.ProxyType
 	}
-	return p.proxyLabelArgsE(&app, proxyType)
+	args, err := p.proxyLabelArgsE(&app, proxyType)
+	if err != nil || len(args) == 0 {
+		return args, err
+	}
+	// Tenant isolation: the container is created on its environment
+	// network and (when exposed) additionally connected to the shared
+	// ingress network. Point Traefik at the shared network explicitly:
+	// the proxy already lives there, so routing does not depend on the
+	// proxy-join reconnect having attached it to the environment network
+	// first, and it matches the compose-stack label choice. Caddy needs
+	// no label — it routes containers sharing CADDY_INGRESS_NETWORKS,
+	// which the shared-network connect satisfies.
+	if !strings.EqualFold(strings.TrimSpace(proxyType), "caddy") &&
+		!strings.EqualFold(strings.TrimSpace(proxyType), "none") &&
+		req.Destination != nil && strings.TrimSpace(req.Destination.Network) != "" {
+		args = withTraefikDockerNetwork(args, strings.TrimSpace(req.Destination.Network))
+	}
+	return args, nil
+}
+
+// withTraefikDockerNetwork sets traefik.docker.network=<network> on
+// docker-run label args ("-l", "key=value" pairs), dropping any
+// tenant-supplied value first: a custom label must not point Traefik at
+// another environment's network.
+func withTraefikDockerNetwork(args []string, network string) []string {
+	out := make([]string, 0, len(args)+2)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-l" && i+1 < len(args) {
+			if key, _, _ := strings.Cut(args[i+1], "="); strings.EqualFold(strings.TrimSpace(key), "traefik.docker.network") {
+				i++
+				continue
+			}
+		}
+		out = append(out, args[i])
+	}
+	return append(out, "-l", "traefik.docker.network="+network)
 }
 
 func (p *Pipeline) waitHealthy(client *ssh.Client, name string, app *store.Application) error {
@@ -975,7 +1022,8 @@ func (p *Pipeline) deployDockerfile(ctx context.Context, buildClient, deployClie
 	}
 
 	p.log("build", "Building image "+imageTag)
-	buildArgs := []string{"docker", "build", "-t", imageTag, "--label", "dockfin.app=" + req.App.ID.String(), "-f", dockerfilePath}
+	builder := p.ensureBuildkitBuilder(buildClient, req)
+	buildArgs := append(dockerBuildPrefix(builder), "-t", imageTag, "--label", "dockfin.app="+req.App.ID.String(), "-f", dockerfilePath)
 	if target := strings.TrimSpace(req.App.DockerfileTargetBuild); target != "" {
 		buildArgs = append(buildArgs, "--target", target)
 	}
@@ -1108,6 +1156,11 @@ func (p *Pipeline) checkCandidateAlive(client *ssh.Client, candidate string, app
 
 func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client, req Request, name, image string) error {
 	candidate := name + "-new"
+	// The candidate/final containers are created on the environment
+	// network; make sure it exists before touching the old container.
+	if err := p.ensureAppEnvironmentNetwork(client, req.App, req.Destination); err != nil {
+		return err
+	}
 	p.log("run", "Starting candidate container "+candidate)
 
 	_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
@@ -1118,7 +1171,10 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 	}
 
 	// Omit Traefik labels on the candidate so production traffic stays on the old
-	// container until health passes (avoids duplicate Host routers).
+	// container until health passes (avoids duplicate Host routers). The
+	// candidate also stays off the shared ingress network (environment
+	// network only, via dockerRunBaseArgs); only the labelled cutover
+	// container joins shared, and only when the app is proxy-exposed.
 	baseArgs, err := p.dockerRunBaseArgs(ctx, client, req)
 	if err != nil {
 		return err
@@ -1182,6 +1238,21 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 	if err != nil {
 		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
 		return fmt.Errorf("docker run (cutover): %v %s", err, errOut)
+	}
+
+	// Exposed apps must also be on the shared ingress network for the
+	// proxy (Traefik label points there; Caddy routes only shared-network
+	// containers). Connect before removing the old container: if this
+	// fails, abort loudly with the previous container still serving
+	// instead of silently leaving the new one unreachable.
+	if err := p.connectSharedNetwork(client, req, name+"-cutover"); err != nil {
+		p.log("run", "Shared network connect failed — aborting cutover: "+err.Error())
+		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", name+"-cutover")
+		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
+		if oldRunning {
+			return fmt.Errorf("%w (previous container left running)", err)
+		}
+		return err
 	}
 
 	if _, errOut, err := sshx.RunArgs(client, "docker", "rm", "-f", name); err != nil &&
@@ -1333,7 +1404,8 @@ func (p *Pipeline) deployStatic(ctx context.Context, buildClient, deployClient *
 	}
 
 	p.log("build", "Building static image "+imageTag)
-	buildArgs := []string{"docker", "build", "-t", imageTag, "--label", "dockfin.app=" + req.App.ID.String(), "-f", dfPath}
+	builder := p.ensureBuildkitBuilder(buildClient, req)
+	buildArgs := append(dockerBuildPrefix(builder), "-t", imageTag, "--label", "dockfin.app="+req.App.ID.String(), "-f", dfPath)
 	if req.ForceRebuild || (req.App != nil && req.App.IsDisableBuildCache) {
 		buildArgs = append(buildArgs, "--no-cache")
 	}
@@ -1355,6 +1427,125 @@ func (p *Pipeline) deployStatic(ctx context.Context, buildClient, deployClient *
 		return err
 	}
 	p.persistDeployedCommit(buildClient, req, workdir+"/src")
+	return nil
+}
+
+// --- Build isolation + supply-chain pins (residual hardening) ---
+//
+// Railpack and BuildKit are pinned to exact versions/digests. Updating
+// either is a deliberate code change: bump the version, update the
+// checksums from the upstream release (checksums.txt asset), and let CI
+// prove the new pin. Never reintroduce curl|bash or :latest here.
+const (
+	railpackVersion = "v0.46.1"
+	// moby/buildkit v0.35.2, multi-arch index digest (Docker Hub, 2026-12-15).
+	buildkitImage = "moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
+	// Dedicated bridge for builder containers: builds can reach the
+	// internet (package registries) but are NOT on the tenant app network,
+	// so a build cannot probe neighbouring tenants' containers/databases.
+	buildNetwork = "dockfin-build-net"
+)
+
+// railpackChecksums are the SHA256 of the upstream release tarballs
+// (railwayapp/railpack v0.46.1 checksums.txt, cross-checked against the
+// GitHub API asset digests).
+var railpackChecksums = map[string]string{
+	"x86_64":  "3430e5a918f53b8a55aa3a9ee7f8265c1438947ecc587bc7491397cf1d372a60",
+	"aarch64": "caec7d54b001862d87df480fe6b1d27991bc91910c16dfbc4cb4e65179d355ba",
+}
+
+// builderNameFor is the per-application BuildKit builder identity. Cache
+// (including --mount=type=cache volumes and layer cache) lives in this
+// builder only, so one tenant's build cannot poison or read another's.
+// PR previews get a separate builder: preview code is less trusted and
+// must not poison the production cache of the same app.
+func builderNameFor(req Request) string {
+	key := req.TeamID.String() + "/" + req.App.ID.String()
+	if req.PullRequestID > 0 {
+		key += fmt.Sprintf("/pr-%d", req.PullRequestID)
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "dockfin-bk-" + hex.EncodeToString(sum[:8])
+}
+
+// ensureBuildkitBuilder creates (idempotently) the per-app buildx builder
+// and returns its name, or "" when buildx is unavailable on the host so
+// callers can fall back to the shared docker-daemon builder with a log
+// warning. The builder container is still privileged (BuildKit in Docker
+// requires it; rootless needs host seccomp/apparmor setup we cannot assume)
+// but it is per-app, cache-isolated, resource-limited, and on the build
+// network instead of the tenant network.
+func (p *Pipeline) ensureBuildkitBuilder(client *ssh.Client, req Request) string {
+	name := builderNameFor(req)
+	script := fmt.Sprintf(`set -eu
+docker buildx version >/dev/null 2>&1 || exit 3
+docker network inspect %s >/dev/null 2>&1 || docker network create %s >/dev/null
+if ! docker buildx inspect %s >/dev/null 2>&1; then
+  docker buildx create --name %s --driver docker-container \
+    --driver-opt image=%s \
+    --driver-opt network=%s \
+    --driver-opt memory=4g \
+    --driver-opt cpu-quota=200000 \
+    --driver-opt cpu-period=100000 >/dev/null
+fi
+docker buildx inspect --bootstrap %s >/dev/null
+`, buildNetwork, buildNetwork, name, name, buildkitImage, buildNetwork, name)
+	if _, errOut, err := sshx.Run(client, script); err != nil {
+		p.log("build", "per-app BuildKit builder unavailable, falling back to shared builder: "+strings.TrimSpace(errOut))
+		return ""
+	}
+	return name
+}
+
+// dockerBuildArgs returns the argv prefix for an image build, using the
+// per-app builder when available. --load puts the result in the host
+// docker image store, matching plain `docker build` behaviour.
+func dockerBuildPrefix(builder string) []string {
+	if builder == "" {
+		return []string{"docker", "build"}
+	}
+	return []string{"docker", "buildx", "build", "--builder", builder, "--load", "--provenance=false"}
+}
+
+// railpackInstallScript downloads the pinned Railpack release tarball,
+// verifies its SHA256 (fail closed), and installs the binary. An existing
+// binary is only reused when it reports the pinned version.
+func railpackInstallScript() string {
+	return fmt.Sprintf(`set -euo pipefail
+export PATH="/usr/local/bin:/usr/bin:$HOME/.local/bin:$PATH"
+if command -v railpack >/dev/null 2>&1 && railpack --version 2>/dev/null | grep -q %s; then
+  exit 0
+fi
+arch="$(uname -m)"
+case "$arch" in
+  x86_64) want=%s ;;
+  aarch64|arm64) arch=aarch64; want=%s ;;
+  *) echo "unsupported architecture for railpack: $arch" >&2; exit 1 ;;
+esac
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+url="https://github.com/railwayapp/railpack/releases/download/%s/railpack-%s-${arch}-unknown-linux-musl.tar.gz"
+curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$tmp/railpack.tar.gz"
+echo "${want}  $tmp/railpack.tar.gz" | sha256sum -c - >/dev/null
+tar -xzf "$tmp/railpack.tar.gz" -C "$tmp"
+dest=/usr/local/bin/railpack
+if [ ! -w /usr/local/bin ]; then
+  mkdir -p "$HOME/.local/bin"
+  dest="$HOME/.local/bin/railpack"
+fi
+install -m 0755 "$tmp/railpack" "$dest"
+"$dest" --version >/dev/null
+`, shellSingleQuote(strings.TrimPrefix(railpackVersion, "v")),
+		railpackChecksums["x86_64"], railpackChecksums["aarch64"],
+		railpackVersion, railpackVersion)
+}
+
+func (p *Pipeline) ensureRailpack(client *ssh.Client) error {
+	p.log("prepare", "Ensuring pinned railpack "+railpackVersion+" on build server…")
+	_, errOut, err := sshx.Run(client, railpackInstallScript())
+	if err != nil {
+		return fmt.Errorf("install railpack %s: %v %s", railpackVersion, err, errOut)
+	}
 	return nil
 }
 
@@ -1414,9 +1605,10 @@ func (p *Pipeline) deployRailpack(ctx context.Context, buildClient, deployClient
 		}
 	}
 
-	if err := p.ensureRemoteCLI(buildClient, "railpack", "https://railpack.com/install.sh"); err != nil {
+	if err := p.ensureRailpack(buildClient); err != nil {
 		return err
 	}
+	builder := p.ensureBuildkitBuilder(buildClient, req)
 	p.log("build", "Building with railpack CLI")
 	envFlags, err := p.railpackEnvFlags(ctx, req)
 	if err != nil {
@@ -1427,18 +1619,31 @@ func (p *Pipeline) deployRailpack(ctx context.Context, buildClient, deployClient
 	if req.ForceRebuild || (req.App != nil && req.App.IsDisableBuildCache) {
 		noCache = " --no-cache"
 	}
+	// Per-app BuildKit: reuse the buildx builder container when available;
+	// otherwise a per-app standalone container with its own cache volume,
+	// resource limits, and the build network. Never the old shared
+	// dockfin-buildkit with a floating :latest image.
+	buildkitHost := "docker-container://buildx_buildkit_" + builder + "0"
+	standalone := ""
+	if builder == "" {
+		bkName := builderNameFor(req)
+		buildkitHost = "docker-container://" + bkName
+		standalone = fmt.Sprintf(`docker network inspect %s >/dev/null 2>&1 || docker network create %s >/dev/null
+if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx %s; then
+  docker rm -f %s >/dev/null 2>&1 || true
+  docker run -d --privileged --name %s --network %s --memory=4g --cpus=2 --pids-limit=1024 -v %s-cache:/var/lib/buildkit %s >/dev/null
+fi
+`, buildNetwork, buildNetwork, bkName, bkName, bkName, buildNetwork, bkName, buildkitImage)
+	}
 	buildCmd := fmt.Sprintf(
 		`set -euo pipefail
 export PATH="/usr/local/bin:/usr/bin:$HOME/.local/bin:$PATH"
-# Railpack needs a BuildKit backend (same approach as local railpack docs).
-if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx dockfin-buildkit; then
-  docker rm -f dockfin-buildkit >/dev/null 2>&1 || true
-  docker run -d --privileged --name dockfin-buildkit moby/buildkit:latest >/dev/null
-fi
-export BUILDKIT_HOST='docker-container://dockfin-buildkit'
+%s
+export BUILDKIT_HOST=%s
 cd %s
 railpack build . --name %s%s%s
 `,
+		standalone, shellSingleQuote(buildkitHost),
 		shellSingleQuote(srcDir), shellSingleQuote(imageTag), noCache, envFlags,
 	)
 	_, errOut, err = sshx.Run(buildClient, buildCmd)
@@ -1455,31 +1660,6 @@ railpack build . --name %s%s%s
 	p.persistDeployedCommit(buildClient, req, workdir+"/src")
 	return nil
 }
-func (p *Pipeline) ensureRemoteCLI(client *ssh.Client, bin, installURL string) error {
-	check := fmt.Sprintf(
-		`export PATH="/usr/local/bin:/usr/bin:$HOME/.local/bin:$PATH"; command -v %s`,
-		shellSingleQuote(bin),
-	)
-	if _, _, err := sshx.Run(client, check); err == nil {
-		return nil
-	}
-	p.log("prepare", fmt.Sprintf("Installing %s CLI on build server…", bin))
-	install := fmt.Sprintf(
-		`set -euo pipefail
-export PATH="/usr/local/bin:/usr/bin:$HOME/.local/bin:$PATH"
-curl -fsSL %s | bash -s -- -y
-export PATH="/usr/local/bin:/usr/bin:$HOME/.local/bin:$PATH"
-command -v %s >/dev/null
-`,
-		shellSingleQuote(installURL), shellSingleQuote(bin),
-	)
-	_, errOut, err := sshx.Run(client, install)
-	if err != nil {
-		return fmt.Errorf("install %s: %v %s", bin, err, errOut)
-	}
-	return nil
-}
-
 func (p *Pipeline) railpackEnvFlags(ctx context.Context, req Request) (string, error) {
 	envMap, err := p.composeExistingEnv(ctx, req)
 	if err != nil {
@@ -1812,6 +1992,10 @@ func (p *Pipeline) adaptComposeForDockfin(ctx context.Context, client *ssh.Clien
 	if req.Destination != nil {
 		opts.Network = req.Destination.Network
 	}
+	// All stack services join the environment network; only the
+	// proxy-facing service also joins shared (see services.PrepareCompose).
+	// The network itself is ensured in Run / fan-out before compose up.
+	opts.InternalNetwork = appEnvironmentNetwork(req.App)
 	if p.Store != nil {
 		envMap, err := p.composeExistingEnv(ctx, req)
 		if err != nil {

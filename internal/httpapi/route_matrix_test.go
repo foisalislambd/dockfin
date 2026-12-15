@@ -462,6 +462,11 @@ func mintSession(t *testing.T, st *store.Store, userID, teamID uuid.UUID) string
 	if err := st.CreateSession(context.Background(), userID, teamID, token, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
+	// A directly-minted session simulates a fresh login, so it carries
+	// recent strong auth like issueSession would mark it; without this
+	// step-up-gated routes would 403 before their own authz checks and
+	// the matrix would misclassify admin routes as session routes.
+	markStrongAuth(token)
 	return token
 }
 

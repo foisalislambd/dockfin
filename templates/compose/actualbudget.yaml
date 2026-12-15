@@ -6,7 +6,7 @@
 # port: 5006
 services:
   actual_server:
-    image: actualbudget/actual-server:latest
+    image: actualbudget/actual-server:26.12.0
     environment:
       - SERVICE_URL_ACTUAL
       - ACTUAL_LOGIN_METHOD=password

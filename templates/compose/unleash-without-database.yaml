@@ -6,7 +6,7 @@
 # port: 4242
 services:
   unleash:
-    image: 'unleashorg/unleash-server:latest'
+    image: 'unleashorg/unleash-server:8.4.0'
     environment:
       - SERVICE_URL_UNLEASH
       - UNLEASH_URL=${SERVICE_URL_UNLEASH}

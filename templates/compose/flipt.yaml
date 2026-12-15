@@ -6,7 +6,7 @@
 # port: 8080
 services:
   flipt:
-    image: 'docker.flipt.io/flipt/flipt:latest'
+    image: 'docker.flipt.io/flipt/flipt:v1.60.0'
     volumes:
       - 'flipt-data:/var/opt/flipt'
     environment:

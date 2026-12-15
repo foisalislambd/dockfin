@@ -6,7 +6,7 @@
 
 services:
   dokuwiki:
-    image: lscr.io/linuxserver/dokuwiki:latest
+    image: lscr.io/linuxserver/dokuwiki:2026-07-14d-ls340
     environment:
       - SERVICE_URL_DOKUWIKI
       - PUID=1000

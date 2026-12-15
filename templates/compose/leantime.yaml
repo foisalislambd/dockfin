@@ -6,7 +6,7 @@
 # port: 8080
 services:
   leantime:
-    image: leantime/leantime:latest
+    image: leantime/leantime:3.18.0
     environment:
       - SERVICE_URL_LEANTIME
       - LEAN_APP_URL=${SERVICE_URL_LEANTIME}

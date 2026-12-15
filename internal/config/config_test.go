@@ -36,6 +36,7 @@ func setBaseEnv(t *testing.T) {
 		"DOCKFIN_HTTP_ADDR":          ":8000",
 		"DOCKFIN_DATABASE_URL":       "postgres://dockfin:s3cret@postgres:5432/dockfin?sslmode=disable",
 		"DOCKFIN_MASTER_KEY":         "kX9$mQ2!vR8#zL5&pW7@nB4*tY6^hJ3%fD1",
+		"DOCKFIN_MASTER_KEY_OLD":     "",
 		"DOCKFIN_PUBLIC_URL":         "https://panel.example.com",
 		"DOCKFIN_CORS_ORIGINS":       "https://panel.example.com",
 		"DOCKFIN_COOKIE_SECURE":      "",
@@ -129,6 +130,38 @@ func TestSetupTokenFromEnv(t *testing.T) {
 	cfg, err = config.Load()
 	if err != nil || cfg.SetupToken != "" {
 		t.Fatalf("empty setup token: %+v %v", cfg, err)
+	}
+}
+
+func TestMasterKeyOldValidation(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("DOCKFIN_MASTER_KEY_OLD", "  aB3$xY9!qW7#eR5&tY2*uI8(oP4)sD6-fG , hJ1%kL3^mN5&bV7*cX9(zA2)sD4-fG6+hJ8 ,")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if olds := cfg.OldMasterKeys(); len(olds) != 2 || olds[0] != "aB3$xY9!qW7#eR5&tY2*uI8(oP4)sD6-fG" {
+		t.Fatalf("old keys not split/trimmed: %q", olds)
+	}
+
+	for name, old := range map[string]string{
+		"short entry":   "too-short",
+		"one short":     "aB3$xY9!qW7#eR5&tY2*uI8(oP4)sD6-fG,short",
+		"example value": "change-me-to-a-32-byte-secret-key!!",
+		"repeated":      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	} {
+		setBaseEnv(t)
+		t.Setenv("DOCKFIN_MASTER_KEY_OLD", old)
+		if _, err := config.Load(); err == nil {
+			t.Fatalf("%s old key accepted in production", name)
+		}
+	}
+
+	setBaseEnv(t)
+	t.Setenv("DOCKFIN_MASTER_KEY_OLD", "")
+	cfg, err = config.Load()
+	if err != nil || len(cfg.OldMasterKeys()) != 0 {
+		t.Fatalf("empty old keys: %+v %v", cfg, err)
 	}
 }
 

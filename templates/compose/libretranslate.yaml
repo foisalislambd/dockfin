@@ -6,7 +6,7 @@
 # port: 5000
 services:
   libretranslate:
-    image: "libretranslate/libretranslate:latest"
+    image: "libretranslate/libretranslate:v1.11.0"
     environment:
       - SERVICE_URL_LIBRETRANSLATE
       - LT_SSL=${LT_SSL:-true}

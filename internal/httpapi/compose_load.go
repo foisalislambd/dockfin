@@ -214,6 +214,9 @@ func (a *API) loadApplicationCompose(r *http.Request, teamID uuid.UUID, app *sto
 		Port:              port,
 		Redirect:          app.Redirect,
 		SkipHTTPSRedirect: !app.IsForceHTTPS,
+		// Stored prepared compose must match deploy-time prepare,
+		// including the per-environment internal network.
+		InternalNetwork: environmentNetworkName(app.EnvironmentID),
 	}
 	if app.DestinationID != nil {
 		if dest, err := a.Store.GetDestination(ctx, teamID, *app.DestinationID); err == nil {
@@ -389,6 +392,7 @@ func (a *API) ensureApplicationComposeEnv(ctx context.Context, teamID, appID uui
 		Port:              services.DetectProxyPortForGitCompose(raw, app.PortsExposes),
 		Redirect:          app.Redirect,
 		SkipHTTPSRedirect: !app.IsForceHTTPS,
+		InternalNetwork:   environmentNetworkName(app.EnvironmentID),
 	}
 	if app.DestinationID != nil {
 		if dest, err := a.Store.GetDestination(ctx, teamID, *app.DestinationID); err == nil {

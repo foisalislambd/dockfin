@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue" /></a>
-  <a href="VERSION.md"><img alt="Version 2.3.0" src="https://img.shields.io/badge/version-2.3.0-6E56CF" /></a>
+  <a href="VERSION.md"><img alt="Version 2.4.0" src="https://img.shields.io/badge/version-2.4.0-6E56CF" /></a>
   <img alt="Go 1.26" src="https://img.shields.io/badge/go-1.26-00ADD8?logo=go&logoColor=white" />
   <img alt="React 19" src="https://img.shields.io/badge/react-19-149ECA?logo=react&logoColor=white" />
   <img alt="PostgreSQL" src="https://img.shields.io/badge/postgres-16-336791?logo=postgresql&logoColor=white" />
@@ -135,30 +135,31 @@ Instance settings live under Settings: public URL, proxy images, backups, email,
 A Ubuntu or Debian VPS with a public IP is enough. The script installs Docker if it is missing, writes `/data/dockfin`, pulls the image, and listens on port **8000** so 80 and 443 stay free for the proxy.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/main/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/install.sh | sudo bash
 ```
 
 The installer generates a one-time **setup token**, stores it as `DOCKFIN_SETUP_TOKEN` in `/data/dockfin/.env`, and prints it once. Open `http://YOUR_SERVER_IP:8000/`, register the first admin, and enter that token — the first registration is refused without it, so a scanner that reaches the panel before you cannot claim the instance. The token only gates that first registration; after it succeeds you can remove `DOCKFIN_SETUP_TOKEN` from `.env` (or rotate it — it has no effect once a user exists). Still register promptly, and set a panel domain with HTTPS (Settings → Domain) before inviting anyone: until then credentials and the session cookie cross the network in plain HTTP. The install registers that VPS as a server when `DOCKFIN_BOOTSTRAP_SELF` is on (the default).
 
-> **Trust boundary:** the panel container runs as root and mounts the host Docker socket and SSH keys. Anyone who compromises the panel — or an account that can deploy to that host — effectively has root on it. Run Dockfin on a host you are willing to trust that far, keep the panel behind HTTPS, and back up `/data/dockfin/.env` (it holds `DOCKFIN_MASTER_KEY`; without it, stored secrets cannot be decrypted) somewhere encrypted and off-server. See [docs/PRODUCTION.md](docs/PRODUCTION.md).
+> **Trust boundary:** the panel runs as an unprivileged user (uid 10001, capabilities dropped, read-only rootfs) and does not mount the host's SSH keys — the installer pre-authorizes its bootstrap key. It still mounts the host Docker socket for self-update, and `docker.sock` access is host-root-equivalent for any uid. Anyone who compromises the panel — or an account that can deploy to that host — effectively has root on it. Run Dockfin on a host you are willing to trust that far, keep the panel behind HTTPS, and back up `/data/dockfin/.env` (it holds `DOCKFIN_MASTER_KEY`; without it, stored secrets cannot be decrypted) somewhere encrypted and off-server. Existing installs: re-run the installer once to pick up the hardened compose. See [docs/PRODUCTION.md](docs/PRODUCTION.md).
 
-Pin a release:
-
-```bash
-sudo DOCKFIN_VERSION=2.3.0 \
-  bash -c 'curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/main/scripts/install.sh | bash'
-```
-
-Update an existing install:
+The installer is pinned to this release (image tag `2.4.0`, not `latest`). Pin a different release:
 
 ```bash
-cd /data/dockfin && sudo docker compose pull && sudo docker compose up -d
+sudo DOCKFIN_VERSION=2.4.0 \
+  bash -c 'curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/install.sh | bash'
 ```
+
+Update an existing install: re-run the installer from the newer release
+tag (it rewrites the pinned image tag and keeps your `.env` and data).
+Plain `docker compose pull` only refreshes the currently pinned tag.
+If [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+is installed on the host, the installer verifies the release image
+signature before starting it.
 
 | Registry | Image |
 | --- | --- |
-| GitHub Container Registry (what `install.sh` pulls) | `ghcr.io/foisalislambd/dockfin:latest` |
-| Docker Hub | `foisalislambd/dockfin:latest` |
+| GitHub Container Registry (what `install.sh` pulls) | `ghcr.io/foisalislambd/dockfin:2.4.0` |
+| Docker Hub | `foisalislambd/dockfin:2.4.0` |
 
 ### Local development
 

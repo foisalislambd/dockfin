@@ -13,7 +13,7 @@
 # (same fields as a manually added remote server — not 127.0.0.1).
 #
 # Usage (as root on the VPS):
-#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/main/scripts/vps-oneclick-test.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/vps-oneclick-test.sh | bash
 #
 # Or from a cloned repo:
 #   sudo bash scripts/vps-oneclick-test.sh
@@ -80,8 +80,19 @@ apt-get install -y -qq curl git jq ca-certificates openssl openssh-server openss
 systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true
 
 if ! command -v docker >/dev/null 2>&1; then
-  log "Installing Docker..."
-  curl -fsSL https://get.docker.com | sh
+  log "Installing Docker (official apt repo, GPG-verified; no curl|sh)..."
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  # Docker's release signing key fingerprint; fail closed on mismatch.
+  fp="$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc 2>/dev/null | awk -F: '/^fpr:/{print $10; exit}')"
+  [[ "${fp}" == "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" ]] || fail "Docker GPG key fingerprint mismatch: ${fp}"
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" \
+    > /etc/apt/sources.list.d/docker.list
+  apt-get update -qq
+  apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin > /dev/null
   systemctl enable --now docker
 fi
 docker compose version >/dev/null 2>&1 || fail "docker compose plugin missing"
@@ -105,8 +116,13 @@ if [[ "${need_go}" -eq 1 ]]; then
     aarch64|arm64) GO_ARCH=arm64 ;;
     *) fail "unsupported architecture: $(uname -m)" ;;
   esac
-  log "Installing Go 1.26.12..."
+  log "Installing Go 1.26.12 (checksum-verified)..."
+  case "${GO_ARCH}" in
+    amd64) GO_SHA256=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f ;;
+    arm64) GO_SHA256=f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428 ;;
+  esac
   curl -fsSL "https://go.dev/dl/go1.26.12.linux-${GO_ARCH}.tar.gz" -o /tmp/go.tgz
+  echo "${GO_SHA256}  /tmp/go.tgz" | sha256sum -c - >/dev/null || fail "Go tarball checksum mismatch"
   rm -rf /usr/local/go
   tar -C /usr/local -xzf /tmp/go.tgz
   export PATH="/usr/local/go/bin:${PATH}"
@@ -126,8 +142,13 @@ else
   fi
 fi
 if [[ "${need_node}" -eq 1 ]]; then
-  log "Installing Node.js 22..."
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  log "Installing Node.js 22 (NodeSource apt repo, GPG-verified; no curl|bash)..."
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+    | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
+    > /etc/apt/sources.list.d/nodesource.list
+  apt-get update -qq
   apt-get install -y -qq nodejs > /dev/null
 fi
 node -v

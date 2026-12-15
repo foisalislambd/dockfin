@@ -6,7 +6,7 @@
 # port: 8081
 services:
   nexus:
-    image: sonatype/nexus3
+    image: sonatype/nexus3:3.99.2-alpine
     platform: linux/amd64
     environment:
       - SERVICE_URL_NEXUS

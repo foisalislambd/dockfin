@@ -73,6 +73,18 @@ func s3UploadCmd(remotePath, objectKey string, c S3Creds) (string, error) {
 }
 
 func UploadRemoteToS3(client *ssh.Client, remotePath, objectKey string, c S3Creds) error {
+	// Replicas must only ever hold ciphertext. A plaintext file here is
+	// a legacy backup or an encryption failure; refuse rather than
+	// silently shipping tenant data to object storage in the clear.
+	if EncryptionEnabled() {
+		enc, err := remoteIsEncrypted(client, remotePath)
+		if err != nil {
+			return fmt.Errorf("check backup encryption before s3 upload: %w", err)
+		}
+		if !enc {
+			return fmt.Errorf("refusing to upload unencrypted backup to s3; re-run the backup so it is encrypted")
+		}
+	}
 	cmd, err := s3UploadCmd(remotePath, objectKey, c)
 	if err != nil {
 		return err

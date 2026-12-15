@@ -6,7 +6,7 @@
 # port: 3000
 services:
   outline:
-    image: docker.getoutline.com/outlinewiki/outline:latest
+    image: docker.getoutline.com/outlinewiki/outline:1.13.0
     volumes:
       - storage-data:/var/lib/outline/data
     depends_on:
@@ -76,7 +76,7 @@ services:
       disable: true
 
   redis:
-    image: redis:alpine
+    image: redis:8.12.2-alpine3.23
     environment:
       - REDIS_PASSWORD=${SERVICE_PASSWORD_64_REDIS}
     command: ["redis-server", "--requirepass", "${SERVICE_PASSWORD_64_REDIS}"]

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dockfin/dockfin/internal/proxy"
 	"github.com/dockfin/dockfin/internal/services"
 	"github.com/dockfin/dockfin/internal/sshx"
 	"github.com/dockfin/dockfin/internal/store"
@@ -41,6 +42,16 @@ func (a *API) applyApplicationPower(ctx context.Context, teamID uuid.UUID, app *
 	client, err := a.dialServerTeam(ctx, teamID, dest.ServerID)
 	if err != nil {
 		return err
+	}
+	if action != "stop" && app.BuildPack == "dockercompose" {
+		// Prepared compose declares the environment network external;
+		// recreate it if pruned while the stack was down.
+		if envNet := environmentNetworkName(app.EnvironmentID); envNet != "" {
+			swarm := dest != nil && strings.EqualFold(strings.TrimSpace(dest.Kind), "swarm")
+			if _, err := proxy.EnsureEnvironmentNetwork(client, app.EnvironmentID.String(), swarm); err != nil {
+				return fmt.Errorf("environment network: %w", err)
+			}
+		}
 	}
 	var errOut string
 	if app.BuildPack == "dockercompose" {

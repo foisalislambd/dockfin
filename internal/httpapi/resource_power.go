@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/dockfin/dockfin/internal/database"
+	"github.com/dockfin/dockfin/internal/proxy"
 	"github.com/dockfin/dockfin/internal/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -231,7 +233,23 @@ func (a *API) applyDatabaseStart(ctx context.Context, teamID uuid.UUID, db *stor
 	if err != nil {
 		return err
 	}
-	if err := database.Start(client, db, dest.Network, password, envMap, tlsMat, mounts, scripts); err != nil {
+	// Tenant isolation: databases live on their environment network only,
+	// never the shared ingress network, so other environments cannot
+	// resolve or connect to them. Same-environment apps reach the
+	// database by container name on that network; public databases keep
+	// host port publishing (database.Start handles it). database.Start
+	// recreates the container, so a start/restart migrates existing
+	// databases off the shared network. Swarm destinations need the
+	// overlay ensured first (database.Start only ensures a plain bridge).
+	network := dest.Network
+	if envNet := environmentNetworkName(db.EnvironmentID); envNet != "" {
+		swarm := strings.EqualFold(strings.TrimSpace(dest.Kind), "swarm")
+		if _, err := proxy.EnsureEnvironmentNetwork(client, db.EnvironmentID.String(), swarm); err != nil {
+			return fmt.Errorf("environment network: %w", err)
+		}
+		network = envNet
+	}
+	if err := database.Start(client, db, network, password, envMap, tlsMat, mounts, scripts); err != nil {
 		return err
 	}
 	return a.Store.UpdateDatabaseStatus(ctx, db.ID, "running")

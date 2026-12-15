@@ -6,7 +6,7 @@
 # port: 8080
 services:
   triliumnext:
-    image: ghcr.io/triliumnext/trilium:stable
+    image: ghcr.io/triliumnext/trilium:v0.108.1
     platform: linux/amd64 # https://github.com/TriliumNext/Trilium/issues/6390
     environment:
       - SERVICE_URL_TRILIUMNEXT

@@ -6,7 +6,7 @@
 # port: 3000
 services:
   libreoffice:
-    image: lscr.io/linuxserver/libreoffice:latest
+    image: lscr.io/linuxserver/libreoffice:25.8.7.3-r5-ls16
     environment:
       - SERVICE_URL_LIBREOFFICE
       - PUID=${PUID:-1000}

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dockfin/dockfin/internal/crypto"
 	"github.com/dockfin/dockfin/internal/database"
@@ -101,10 +102,19 @@ func (a *API) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.authorizeDestructiveAction(w, r, p.Name, false); !ok {
 		return
 	}
+	// Capture environment ids before the delete cascades them away so
+	// their internal networks can be removed from team servers.
+	var envIDs []uuid.UUID
+	if envs, err := a.Store.ListEnvironments(r.Context(), teamID, id); err == nil {
+		for _, env := range envs {
+			envIDs = append(envIDs, env.ID)
+		}
+	}
 	if err := a.Store.DeleteProject(r.Context(), teamID, id); err != nil {
 		mapStoreErr(w, err)
 		return
 	}
+	a.removeEnvironmentNetworksBestEffort(teamID, envIDs)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -208,6 +218,50 @@ func (a *API) handleUpdateEnvironment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, env)
 }
 
+// environmentNetworkName returns the per-environment internal Docker
+// network for an environment id, or "" for the nil id (legacy rows /
+// fixtures) so callers keep shared-network wiring instead of grouping
+// unrelated resources on a nil-uuid network.
+func environmentNetworkName(envID uuid.UUID) string {
+	if envID == uuid.Nil {
+		return ""
+	}
+	return proxy.EnvironmentNetworkName(envID.String())
+}
+
+// removeEnvironmentNetworksBestEffort removes the per-environment
+// internal networks of deleted environments from every team server, in
+// the background. Environment/project deletion requires the environment
+// to be empty, so by then nothing records which servers it had resources
+// on; sweeping all team servers is the only way to find the networks.
+// Best-effort by design: an unreachable host or a network with containers
+// still attached simply leaves an empty bridge behind for operator
+// cleanup (docker network prune), so failures never fail the delete.
+func (a *API) removeEnvironmentNetworksBestEffort(teamID uuid.UUID, envIDs []uuid.UUID) {
+	if a.Store == nil || len(envIDs) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		servers, err := a.Store.ListServers(ctx, teamID)
+		if err != nil {
+			return
+		}
+		for _, srv := range servers {
+			dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
+			client, err := a.dialServerTeam(dialCtx, teamID, srv.ID)
+			dialCancel()
+			if err != nil {
+				continue
+			}
+			for _, envID := range envIDs {
+				proxy.RemoveEnvironmentNetwork(client, envID.String())
+			}
+		}
+	}()
+}
+
 func (a *API) handleDeleteEnvironment(w http.ResponseWriter, r *http.Request) {
 	pid, err := uuid.Parse(chi.URLParam(r, "projectID"))
 	if err != nil {
@@ -236,6 +290,7 @@ func (a *API) handleDeleteEnvironment(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	a.removeEnvironmentNetworksBestEffort(teamID, []uuid.UUID{eid})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

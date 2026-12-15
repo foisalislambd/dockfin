@@ -6,7 +6,7 @@
 # port: 9091
 services:
   transmission:
-    image: lscr.io/linuxserver/transmission:latest
+    image: lscr.io/linuxserver/transmission:4.1.5-r0-ls374
     environment:
       - SERVICE_URL_TRANSMISSION
       - PUID=1000

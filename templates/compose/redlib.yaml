@@ -6,7 +6,7 @@
 # port: 8080
 services:
   redlib:
-    image: quay.io/redlib/redlib:latest
+    image: quay.io/redlib/redlib:sha-ba116c1
     environment:
       - SERVICE_URL_REDLIB
       - REDLIB_SFW_ONLY=${REDLIB_SFW_ONLY:-off}

@@ -10,6 +10,100 @@ The same version, or a lower one, does not create a release. Git tag, GitHub Rel
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-15
+
+Residual-risk release: closes most of the ranked residuals left open by
+2.3.0 (see [SECURITY_AUDIT.md](SECURITY_AUDIT.md)). No new migrations are
+required by this release itself.
+
+### Security
+
+- **Panel runs non-root.** The panel process drops to uid/gid 10001 with
+  all capabilities dropped, `no-new-privileges`, and a read-only rootfs
+  (tmpfs `/tmp`). The host's `/root/.ssh` is no longer mounted into the
+  panel: the installer pre-authorizes the bootstrap key on the host and
+  seeds it into the data volume. `docker.sock` is still mounted for
+  self-update and remains host-root-equivalent — see residual risks.
+- **Per-environment network isolation.** Every environment gets its own
+  Docker network (`dockfin-env-<uuid>`); databases and non-exposed stack
+  services live there only, never on the shared ingress network. Only
+  proxy-exposed containers join the shared network (Traefik destinations
+  can route environment-only). Same-environment app-to-database DNS by
+  container name is unchanged. User compose can no longer join another
+  environment's network, alias a managed network name, or use
+  `network_mode: container:<victim>`.
+- **Backup encryption at rest.** New database, volume, and instance
+  backups are streamed through AES-256-GCM with a per-file data key
+  (authenticated, truncation/tamper-evident, bounded memory); encryption
+  failure deletes the plaintext and fails the backup. S3 replicas only
+  ever hold ciphertext. Legacy plaintext backups still restore.
+  Stored secrets move to a v2 HKDF-derived envelope on next write, and
+  `DOCKFIN_MASTER_KEY_OLD` (comma-separated, decrypt-only) enables
+  master-key rotation.
+- **Step-up re-authentication.** Sensitive actions (passkey and API-token
+  management, instance settings/OAuth/backup, TOTP setup) require a
+  password or TOTP check within the last 10 minutes; the dashboard
+  prompts and retries once. API tokens cannot pass step-up — use a
+  browser session. OIDC account linking now requires an explicit
+  `email_verified=true` claim, password reset revokes API tokens, and
+  auth throttles/TOTP guards can be shared across replicas with
+  `DOCKFIN_RATE_LIMIT_STORE=postgres`.
+- **Build isolation.** Builds run on a per-app BuildKit builder (pinned
+  by digest, dedicated build network, CPU/memory/pids limits; PR previews
+  get a separate builder), so layer and cache-mount caches are no longer
+  shared between tenants. Railpack is pinned (v0.46.1) and
+  checksum-verified instead of installed via `curl | bash`; an unpinned
+  railpack already on a host is replaced.
+- **Supply chain.** GitHub Actions are pinned to commit SHAs; base and
+  compose images are pinned by digest; release images are cosign-signed
+  (keyless) with SBOM and provenance attestations on both registries.
+  The installer installs Docker from Docker's apt repository with a
+  pinned GPG fingerprint (no `get.docker.com | sh`), defaults to the
+  pinned `2.4.0` image tag instead of `latest`, and verifies the image
+  signature when cosign is present on the host. Dependabot proposes
+  weekly bumps for Actions, Docker digests, npm, and Go modules.
+- **Template image pins.** 247 floating template image references are
+  pinned to version tags (digest-verified where possible); the remaining
+  47 are allowlisted with reasons in
+  `templates/image-pin-allowlist.txt`, and the catalog test now fails on
+  any new unpinned image. The website's transitive `css-what` is updated
+  past its advisories.
+
+### Upgrade notes
+
+- **Re-run the installer once** from the v2.4.0 tag
+  (`curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/install.sh | sudo bash`).
+  It rewrites compose with the hardened panel (non-root, caps, read-only),
+  removes the host SSH mount, seeds/pre-authorizes the bootstrap key
+  (an existing panel key is never overwritten), and pins the image tag.
+  A plain `docker compose pull && up -d` on the old compose still works —
+  the new image migrates `/data` ownership to uid 10001 on first start —
+  but the old mounts stay until the installer is re-run, and creating a
+  new self server can fail until then. `DOCKFIN_RUN_AS_ROOT=1` exists as
+  a debugging escape hatch only.
+- **The installer is pinned now.** `docker compose pull` only refreshes
+  the pinned tag; upgrade by re-running the installer from the newer
+  release tag (or with `DOCKFIN_VERSION=<newer>`). On hosts with cosign
+  installed, pinning a pre-signing release fails verification unless
+  `DOCKFIN_SKIP_COSIGN_VERIFY=1` is set. On non-Debian/Ubuntu hosts
+  without Docker, the installer now stops with manual-install
+  instructions instead of running `get.docker.com`.
+- **Network isolation applies on redeploy.** Existing apps, databases,
+  and stacks stay on the shared network until their next deploy/start;
+  each redeploy moves them to their environment network with no downtime
+  beyond the normal container recreate. Redeploy anything sensitive
+  first.
+- **Old backups stay plaintext** until re-run or deleted, and an S3
+  replica step for a legacy plaintext backup now fails until that backup
+  is re-run (replicas must be ciphertext). Losing `DOCKFIN_MASTER_KEY`
+  now also makes encrypted backups unrecoverable — keep an encrypted
+  off-server copy of `.env`.
+- **Expect step-up prompts** for sensitive settings after 10 minutes;
+  OAuth-only accounts without TOTP must sign in again for those actions.
+- Template installs may now pull a pinned version instead of `latest`
+  (in most cases the identical digest; a few are the newest stable tag).
+
+
 ## [2.3.0] - 2026-12-15
 
 Production security audit release. A line-by-line review of the API, store,

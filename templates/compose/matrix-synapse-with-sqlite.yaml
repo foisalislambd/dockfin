@@ -11,7 +11,7 @@
 
 services:
   synapse:
-    image: matrixdotorg/synapse:latest
+    image: matrixdotorg/synapse:sha-798f815
     environment:
       - SERVICE_URL_SYNAPSE
       - SYNAPSE_SERVER_NAME=${SYNAPSE_SERVER_NAME:?}

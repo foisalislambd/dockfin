@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1
 # Single image: API + Vite dashboard (served by dockfin on :8000)
 
-FROM node:22-alpine AS web
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS web
 WORKDIR /web
 COPY apps/web/package.json apps/web/package-lock.json ./
 RUN npm ci
 COPY apps/web/ ./
 RUN npm run build
 
-FROM golang:1.26.12-alpine AS build
+FROM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS build
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
 WORKDIR /src
 RUN apk add --no-cache git ca-certificates
@@ -20,22 +20,37 @@ RUN go build -trimpath \
   -ldflags="-s -w -X github.com/dockfin/dockfin/internal/version.Version=${VERSION}" \
   -o /out/dockfin ./cmd/dockfin
 
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 # git + openssh: compose auto-detect / local git operations inside the API container
 # docker-cli + compose: control-plane self-update via mounted docker.sock
-RUN apk add --no-cache ca-certificates tzdata git openssh-client docker-cli docker-cli-compose
+# util-linux (real setpriv; the BusyBox applet lacks --reuid) + su-exec fallback:
+# entrypoint privilege drop
+RUN apk add --no-cache ca-certificates tzdata git openssh-client docker-cli docker-cli-compose util-linux su-exec
+# Panel runs as this unprivileged user. The entrypoint starts as root only
+# to migrate ownership of pre-existing root-owned /data volumes, then drops
+# to 10001 with no capabilities and no-new-privs before exec'ing dockfin.
+# docker.sock access (host-root-equivalent) is via its group, added by the
+# entrypoint/compose group_add — see docs/PRODUCTION.md trust boundary.
+RUN addgroup -g 10001 dockfin \
+ && adduser -D -H -u 10001 -G dockfin -h /data/home -s /sbin/nologin dockfin \
+ && mkdir -p /data/ssh /data/home \
+ && chown -R 10001:10001 /data \
+ && chmod 700 /data/ssh
 WORKDIR /app
 COPY --from=build /out/dockfin /usr/local/bin/dockfin
 COPY --from=web /web/dist /app/web
 COPY templates/compose /app/templates
+COPY deploy/docker/entrypoint.sh /usr/local/bin/dockfin-entrypoint
+RUN chmod 755 /usr/local/bin/dockfin-entrypoint
 ENV DOCKFIN_TEMPLATES_DIR=/app/templates \
     DOCKFIN_WEB_DIR=/app/web \
     DOCKFIN_DATA_DIR=/data \
-    DOCKFIN_HTTP_ADDR=:8000
+    DOCKFIN_HTTP_ADDR=:8000 \
+    HOME=/data/home
 EXPOSE 8000
 VOLUME ["/data"]
 # BusyBox wget ships with alpine; /health needs no auth.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:8000/health || exit 1
-ENTRYPOINT ["dockfin"]
+ENTRYPOINT ["/usr/local/bin/dockfin-entrypoint", "dockfin"]
 CMD ["serve"]

@@ -1895,7 +1895,7 @@ services:
       CELERY_BROKER_URL: redis://redis:6379
 
   web:
-    image: posthog/posthog:latest
+    image: posthog/posthog:sha-91bf421c3992a75773e7b2a5194978f76b57fa22
     command: /compose/start
     volumes:
       - type: bind
@@ -1956,7 +1956,7 @@ services:
       - kafka
       - object_storage
   worker:
-    image: posthog/posthog:latest
+    image: posthog/posthog:sha-91bf421c3992a75773e7b2a5194978f76b57fa22
     command: ./bin/docker-worker-celery --with-scheduler
     environment:
       - OPT_OUT_CAPTURING=true
@@ -1996,7 +1996,7 @@ services:
   #     - kafka
 
   plugins:
-    image: posthog/posthog:latest
+    image: posthog/posthog:sha-91bf421c3992a75773e7b2a5194978f76b57fa22
     command: ./bin/plugin-server --no-restart-loop
     environment:
       - DATABASE_URL=postgres://posthog:$SERVICE_PASSWORD_POSTGRES@db:5432/posthog
@@ -2102,7 +2102,7 @@ services:
       - TEMPORAL_CORS_ORIGINS=http://localhost:3000
 
   temporal-django-worker:
-    image: posthog/posthog:latest
+    image: posthog/posthog:sha-91bf421c3992a75773e7b2a5194978f76b57fa22
     command: ./bin/temporal-django-worker
     environment:
       - DISABLE_SECURE_SSL_REDIRECT=true

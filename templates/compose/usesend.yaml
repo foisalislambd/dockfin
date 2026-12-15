@@ -34,7 +34,7 @@ services:
       retries: 20
 
   usesend:
-    image: usesend/usesend:latest
+    image: usesend/usesend:v1.11.0
     expose:
       - 3000
     environment:

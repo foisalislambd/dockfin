@@ -6,7 +6,7 @@
 # port: 6333
 services:
   qdrant:
-    image: "qdrant/qdrant:latest"
+    image: "qdrant/qdrant:v1.20.4"
     environment:
       - SERVICE_URL_QDRANT
       - QDRANT__SERVICE__API_KEY=${SERVICE_PASSWORD_QDRANTAPIKEY}

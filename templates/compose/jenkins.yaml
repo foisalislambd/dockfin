@@ -6,7 +6,7 @@
 # port: 8080
 services:
   jenkins:
-    image: jenkins/jenkins:latest
+    image: jenkins/jenkins:2.595-1-jdk21
     environment:
       - SERVICE_URL_JENKINS
     volumes:

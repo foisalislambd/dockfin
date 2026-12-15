@@ -22,7 +22,7 @@ services:
       retries: 15
 
   rallly:
-    image: lukevella/rallly:latest
+    image: lukevella/rallly:4.18.0
     platform: linux/amd64
     depends_on:
       rallly_db:

@@ -6,7 +6,7 @@
 # port: 8083
 services:
   calibre-web:
-    image: lscr.io/linuxserver/calibre-web:latest
+    image: lscr.io/linuxserver/calibre-web:0.6.28-ls414
     environment:
       - SERVICE_URL_CALIBRE
       - PUID=1000

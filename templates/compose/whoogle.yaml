@@ -6,7 +6,7 @@
 # port: 5000
 services:
   whoogle:
-    image: benbusby/whoogle-search:latest
+    image: benbusby/whoogle-search:1.2.4
     environment:
       - SERVICE_URL_WHOOGLE
     healthcheck:

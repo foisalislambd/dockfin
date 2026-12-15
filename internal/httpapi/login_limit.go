@@ -1,11 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/dockfin/dockfin/internal/store"
 )
 
 // Simple sliding-window failure throttle to slow credential stuffing.
@@ -129,6 +132,113 @@ func (l *loginLimiter) clear(key string) {
 // success is kept for callers that only know the client IP. It deliberately
 // does not clear the IP bucket (see clear); failures expire with the window.
 func (l *loginLimiter) success(string) {}
+
+// count reports failures for key inside the window (in-process view).
+func (l *loginLimiter) count(key string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cut := time.Now().Add(-l.windowOrDefault())
+	n := 0
+	for _, t := range l.attempts[key] {
+		if t.After(cut) {
+			n++
+		}
+	}
+	return n
+}
+
+// --- Shared (Postgres) auth throttle ---
+//
+// The in-process loginLimiter is per-replica: with N replicas an attacker
+// gets N times the failure budget. When DOCKFIN_RATE_LIMIT_STORE=postgres
+// (the same opt-in as the request limiter), failure buckets live in the
+// existing rate_limit_hits table so every replica shares one budget.
+// Semantics match loginLimiter exactly: allow() only counts, fail()
+// records, clear() drops the bucket. Keys are hashed before storage and
+// namespaced so they cannot collide with request-limiter buckets. Any
+// database error falls back to the in-process limiter (mirrored on every
+// fail) rather than failing open.
+type authThrottle struct {
+	api *API
+	mem *loginLimiter
+}
+
+func (a *API) loginThrottle() authThrottle {
+	return authThrottle{api: a, mem: globalLoginLimiter}
+}
+
+func (a *API) forgotThrottle() authThrottle {
+	return authThrottle{api: a, mem: forgotPasswordLimiter}
+}
+
+func (t authThrottle) db() bool {
+	return t.api != nil && t.api.Cfg != nil && t.api.Cfg.RateLimitStore == "postgres" &&
+		t.api.Store != nil && t.api.Store.Pool != nil
+}
+
+func authBucketKey(key string) string {
+	return store.HashToken("authfail:" + key)
+}
+
+// dbCount counts hits for an already-namespaced bucket key in window.
+func (t authThrottle) dbCount(ctx context.Context, bucket string, window time.Duration) (int, error) {
+	var n int
+	err := t.api.Store.Pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM rate_limit_hits
+		WHERE bucket_key = $1 AND seen_at > NOW() - make_interval(secs => $2)
+	`, bucket, window.Seconds()).Scan(&n)
+	return n, err
+}
+
+func (t authThrottle) dbRecord(ctx context.Context, bucket string) error {
+	_, err := t.api.Store.Pool.Exec(ctx, `
+		INSERT INTO rate_limit_hits (bucket_key, seen_at) VALUES ($1, NOW())
+	`, bucket)
+	return err
+}
+
+func (t authThrottle) allow(ctx context.Context, key string) bool {
+	return t.allowLimit(ctx, key, t.mem.maxOrDefault())
+}
+
+func (t authThrottle) allowLimit(ctx context.Context, key string, limit int) bool {
+	if t.db() {
+		n, err := t.dbCount(ctx, authBucketKey(key), t.mem.windowOrDefault())
+		if err == nil {
+			return n < limit
+		}
+		if t.api.Logger != nil {
+			t.api.Logger.Warn("shared auth throttle unavailable", "error", err.Error())
+		}
+	}
+	return t.mem.allowLimit(key, limit)
+}
+
+func (t authThrottle) fail(ctx context.Context, key string) {
+	t.mem.fail(key) // mirror for outage fallback
+	if t.db() {
+		if err := t.dbRecord(ctx, authBucketKey(key)); err != nil && t.api.Logger != nil {
+			t.api.Logger.Warn("shared auth throttle record failed", "error", err.Error())
+		}
+	}
+}
+
+func (t authThrottle) clear(ctx context.Context, key string) {
+	t.mem.clear(key)
+	if t.db() {
+		_, _ = t.api.Store.Pool.Exec(ctx,
+			`DELETE FROM rate_limit_hits WHERE bucket_key = $1`, authBucketKey(key))
+	}
+}
+
+func (t authThrottle) count(ctx context.Context, key string) int {
+	if t.db() {
+		if n, err := t.dbCount(ctx, authBucketKey(key), t.mem.windowOrDefault()); err == nil {
+			return n
+		}
+	}
+	return t.mem.count(key)
+}
 
 // accountLimitKey is the per-account bucket key for login throttling.
 func accountLimitKey(email string) string {

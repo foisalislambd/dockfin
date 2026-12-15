@@ -6,7 +6,7 @@
 # port: 8081
 services:
   nexus:
-    image: sonatypecommunity/nexus3
+    image: sonatypecommunity/nexus3:3.77.2-java17
     environment:
       - SERVICE_URL_NEXUS
       - NEXUS_SECURITY_RANDOMPASSWORD=false

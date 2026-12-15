@@ -6,7 +6,7 @@
 # port: 3567
 services:
   supertokens:
-    image: 'registry.supertokens.io/supertokens/supertokens-mysql:latest'
+    image: 'registry.supertokens.io/supertokens/supertokens-mysql:10.1.4'
     depends_on:
       mysql:
         condition: service_healthy
@@ -21,7 +21,7 @@ services:
       retries: 5
 
   mysql:
-    image: 'mysql:latest'
+    image: 'mysql:26.10.0.1-oraclelinux9'
     environment:
       - MYSQL_ROOT_PASSWORD=$SERVICE_PASSWORD_MYSQL
       - MYSQL_USER=$SERVICE_USER_MYSQL

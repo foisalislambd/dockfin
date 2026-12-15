@@ -6,7 +6,7 @@
 # port: 80
 services:
   vert:
-    image: ghcr.io/vert-sh/vert:latest
+    image: ghcr.io/vert-sh/vert:sha-9d2c9d8
     environment:
       - SERVICE_URL_VERT
       - PUB_VERT_URL=${SERVICE_URL_VERT}

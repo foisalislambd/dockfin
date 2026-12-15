@@ -20,7 +20,7 @@ services:
       retries: 10
 
   redis:
-    image: redis
+    image: redis:8.12.2-trixie
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

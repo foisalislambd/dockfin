@@ -7,7 +7,7 @@
 
 services:
   traccar:
-    image: traccar/traccar:latest
+    image: traccar/traccar:6.18.1-alpine
     environment:
       - SERVICE_URL_TRACCAR
       - SERVICE_URL_TRACCARAPI

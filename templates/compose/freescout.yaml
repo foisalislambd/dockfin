@@ -31,7 +31,7 @@ services:
       timeout: 10s
       retries: 15
   mariadb:
-    image: mariadb
+    image: mariadb:13.1.2-resolute
     volumes:
       - mariadb-data:/var/lib/mysql
     environment:

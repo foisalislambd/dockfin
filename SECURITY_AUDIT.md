@@ -123,6 +123,76 @@ found, what changed, and what is still owed.
     providers that assert it, or disable OIDC registration.
 
 
+
+## 2026-12-15 residual round (2.4.0)
+
+Follow-up round against the ranked residuals above. Closed or narrowed:
+panel non-root (uid 10001, capless, read-only rootfs, no host
+`/root/.ssh` mount; installer seeds and pre-authorizes the bootstrap
+key), per-environment network isolation (databases and internal stack
+services off the shared network; only exposed containers on ingress),
+per-app pinned BuildKit builders on a dedicated build network with
+checksum-pinned Railpack, supply-chain pinning (Actions by SHA, base and
+compose images by digest, cosign-signed release images with SBOM and
+provenance, apt-repo Docker install with pinned GPG fingerprint,
+installer pinned to the release tag with optional cosign verification,
+weekly Dependabot bumps), backup encryption at rest with master-key
+rotation support, step-up re-authentication for sensitive actions,
+strict OIDC `email_verified` linking, API-token revocation on password
+reset, optional Postgres-shared auth throttles, and 247 template images
+pinned to version tags with the remainder allowlisted and test-enforced.
+
+### Residual risks after 2.4.0 (ranked, still open)
+
+1. **`docker.sock` is still host-root-equivalent.** Non-root, capless,
+   and read-only shrink a panel RCE, but socket access alone can start a
+   privileged container mounting the host, and the panel can rewrite its
+   own compose/`.env` in the install-dir mount. The privileged-helper /
+   socket-proxy split (allowlisted compose pull/up, inspect/exec) is
+   still owed. Treat panel compromise as host compromise.
+2. **Per-app builder is still privileged.** BuildKit-in-Docker requires
+   it; per-app isolation bounds cache and network, not privilege, so a
+   build escape is host-level. Rootless BuildKit is owed. Compose builds
+   still use the daemon's shared builder cache, and per-app builders /
+   cache volumes are not garbage-collected on app delete yet.
+3. **Exposed containers still share the ingress network** with each
+   other and the panel alias (Caddy destinations in particular), and the
+   proxy joins environment networks that contain exposed containers.
+   Databases and internal services are no longer reachable cross-tenant,
+   but a compromised exposed app can still probe other exposed apps.
+   PR preview deployments share the production environment network and
+   can reach its database.
+4. **Old plaintext backups remain plaintext** until re-run or deleted
+   (they still restore; their S3 replica step fails until re-run).
+   Dormant stored secrets keep needing the old master key until
+   rewritten, and per-field ciphertext AAD binding for stored secrets is
+   designed but not yet switched on (backup streams are AAD-bound).
+5. **47 template image references still float** (37 unique refs,
+   allowlisted with reasons in `templates/image-pin-allowlist.txt`;
+   several are broken or private upstream and likely uninstallable).
+   Privileged / host-network / docker.sock templates remain
+   host-trusting by design, without a per-template warning yet.
+6. **Step-up state is in-process.** A restart or replica switch means
+   one extra prompt (fail-safe, never a bypass); OAuth-only accounts
+   without TOTP must sign in again for sensitive actions. Scheduler
+   leases and job reclaim are still single-replica assumptions, and
+   auth throttles are only shared when
+   `DOCKFIN_RATE_LIMIT_STORE=postgres` is set.
+7. **Unchanged from 2.3.0:** plain HTTP until a domain/HTTPS is set;
+   secrets visible in host `ps` / `docker inspect` on target hosts;
+   file mounts `chmod 644` on the host.
+8. **Pins need their bump process.** Digest/SHA pins freeze security
+   updates if Dependabot PRs are ignored. Cosign verification in the
+   installer only runs when cosign is already installed on the host, and
+   the install command is still `curl | bash` — now from a release tag
+   rather than `main`, but a tag is not immutable.
+
+Verification owed on a real Docker host before trusting this round in
+production: fresh install + register + bootstrap-self, self-update,
+instance backup/restore, two-environment network isolation, railpack
+and Dockerfile builds on the per-app builder, and the new CI image-smoke
+job's first run.
+
 ## Fixed
 
 | Area | What was wrong | Fix |

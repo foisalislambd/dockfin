@@ -153,7 +153,7 @@ x-shared-env: &shared-api-worker-env
 
 services:
   api:
-    image: langgenius/dify-api:latest
+    image: langgenius/dify-api:1.21.0
     environment:
       SECRET_KEY: $SERVICE_PASSWORD_64_SECRETKEY
       INIT_PASSWORD: $SERVICE_USER_INITPASSWORD
@@ -182,7 +182,7 @@ services:
   # worker service
   # The Celery worker for processing the queue.
   worker:
-    image: langgenius/dify-api:latest
+    image: langgenius/dify-api:1.21.0
     environment:
       # Use the shared environment variables.
       <<: *shared-api-worker-env
@@ -208,7 +208,7 @@ services:
 
   # Frontend web application.
   web:
-    image: langgenius/dify-web:latest
+    image: langgenius/dify-web:1.21.0
     environment:
       - SERVICE_URL_WEB
       - CONSOLE_API_URL=${SERVICE_URL_WEB}
@@ -258,7 +258,7 @@ services:
 
   # The DifySandbox
   sandbox:
-    image: langgenius/dify-sandbox:latest
+    image: langgenius/dify-sandbox:0.2.15
     restart: always
     environment:
       # The DifySandbox configurations
@@ -286,7 +286,7 @@ services:
   # for more information, please refer to
   # https://docs.dify.ai/learn-more/faq/self-host-faq#id-18.-why-is-ssrf_proxy-needed
   ssrf_proxy:
-    image: ubuntu/squid:latest
+    image: ubuntu/squid:6.6-24.04_beta
     volumes:
       - type: bind
         source: ./ssrf_proxy/squid.conf.template
@@ -413,7 +413,7 @@ services:
   # The nginx reverse proxy.
   # used for reverse proxying the API service and Web service.
   nginx:
-    image: nginx:latest
+    image: nginx:1.31-trixie
     volumes:
       - type: bind
         source: ./nginx/nginx.conf.template

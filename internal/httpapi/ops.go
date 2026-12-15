@@ -133,7 +133,12 @@ func (a *API) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opts := services.PrepareOpts{BaseURL: "http://127.0.0.1"}
+	// Stored prepared compose must match deploy-time prepare, including
+	// the per-environment internal network.
+	opts := services.PrepareOpts{
+		BaseURL:         "http://127.0.0.1",
+		InternalNetwork: environmentNetworkName(envID),
+	}
 	if svc.DestinationID != nil {
 		if dest, err := a.Store.GetDestination(r.Context(), teamID, *svc.DestinationID); err == nil {
 			opts.Network = dest.Network
@@ -472,7 +477,14 @@ func (a *API) handlePatchService(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "docker_compose_raw cannot be empty")
 			return
 		}
-		if _, _, err := services.PrepareCompose(raw, services.PrepareOpts{BaseURL: "http://127.0.0.1"}); err != nil {
+		// Validation prepare mirrors deploy-time prepare (including the
+		// environment network) so invalid compose is rejected here, not
+		// at deploy. The prepared output is discarded; clearing the
+		// stored copy below forces a real re-prepare on next deploy.
+		if _, _, err := services.PrepareCompose(raw, services.PrepareOpts{
+			BaseURL:         "http://127.0.0.1",
+			InternalNetwork: environmentNetworkName(svc.EnvironmentID),
+		}); err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid compose: %v", err))
 			return
 		}
@@ -567,13 +579,24 @@ func (a *API) handleRestartService(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) applyServicePower(ctx context.Context, teamID uuid.UUID, svc *store.Service, action, statusOnOK string) error {
-	serverID, _, err := a.resolveServiceTarget(ctx, teamID, svc)
+	serverID, dest, err := a.resolveServiceTarget(ctx, teamID, svc)
 	if err != nil {
 		return err
 	}
 	client, err := a.dialServerTeam(ctx, teamID, serverID)
 	if err != nil {
 		return err
+	}
+	if action != "stop" {
+		// Prepared compose declares the environment network external;
+		// recreate it if it was pruned while the stack was down, or
+		// compose start/up fails on the missing network.
+		if envNet := environmentNetworkName(svc.EnvironmentID); envNet != "" {
+			swarm := dest != nil && strings.EqualFold(strings.TrimSpace(dest.Kind), "swarm")
+			if _, err := proxy.EnsureEnvironmentNetwork(client, svc.EnvironmentID.String(), swarm); err != nil {
+				return fmt.Errorf("environment network: %w", err)
+			}
+		}
 	}
 	remoteDir := "/data/dockfin/services/" + svc.ID.String()
 	composePath := remoteDir + "/docker-compose.yml"

@@ -7,7 +7,7 @@
 
 services:
   gitea:
-    image: gitea/gitea:latest
+    image: gitea/gitea:28.4.0
     environment:
       - SERVICE_URL_GITEA
       - USER_UID=1000

@@ -6,7 +6,7 @@
 # port: 8443
 services:
   code-server:
-    image: lscr.io/linuxserver/code-server:latest
+    image: lscr.io/linuxserver/code-server:4.150.0-ls384
     environment:
       - SERVICE_URL_CODESERVER
       - PUID=1000

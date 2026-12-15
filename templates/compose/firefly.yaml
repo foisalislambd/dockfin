@@ -6,7 +6,7 @@
 # port: 8080
 services:
   firefly:
-    image: fireflyiii/core:latest
+    image: fireflyiii/core:version-6.7.19
     environment:
       - SERVICE_URL_FIREFLY
       - APP_KEY=$SERVICE_BASE64_APPKEY
@@ -52,7 +52,7 @@ services:
     volumes:
       - firefly-mysql-data:/var/lib/mysql
   cron:
-    image: alpine
+    image: alpine:3.25.0
     entrypoint: ["/entrypoint.sh"]
     volumes:
       - type: bind

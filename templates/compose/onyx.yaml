@@ -7,7 +7,7 @@
 # port: 3000
 services:
   frontend:
-    image: onyxdotapp/onyx-web-server:latest
+    image: onyxdotapp/onyx-web-server:v5.2.6
     environment:
       - SERVICE_URL_ONYXWEBSERVER
       - INTERNAL_URL=http://onyx-api:8080
@@ -21,7 +21,7 @@ services:
       retries: 10
 
   onyx-api:
-    image: onyxdotapp/onyx-backend:latest
+    image: onyxdotapp/onyx-backend:v5.2.6
     environment:
       - POSTGRES_HOST=postgresql
       - POSTGRES_USER=${SERVICE_USER_POSTGRES}

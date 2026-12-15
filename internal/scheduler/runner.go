@@ -636,11 +636,11 @@ func (r *Runner) copyBackupToS3(ctx context.Context, client *ssh.Client, teamID 
 	if err != nil {
 		return err
 	}
-	accessKey, err := r.Store.Box.DecryptString(akEnc)
+	accessKey, err := r.Store.DecryptStringAAD(akEnc, store.S3StorageAccessKeyAAD(s3ID))
 	if err != nil {
 		return fmt.Errorf("decrypt access key: %w", err)
 	}
-	secretKey, err := r.Store.Box.DecryptString(skEnc)
+	secretKey, err := r.Store.DecryptStringAAD(skEnc, store.S3StorageSecretKeyAAD(s3ID))
 	if err != nil {
 		return fmt.Errorf("decrypt secret key: %w", err)
 	}
