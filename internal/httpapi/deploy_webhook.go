@@ -68,7 +68,7 @@ func (a *API) deployACL(r *http.Request, teamID uuid.UUID, kind string, id uuid.
 	if err != nil {
 		return nil
 	}
-	return a.allowResource(r.Context(), teamID, sess.UserID, kind, id, true, false)
+	return a.allowResourceAction(r.Context(), teamID, sess.UserID, kind, id, store.ActionDeploy)
 }
 
 func cookieSessionWithoutBearer(r *http.Request) bool {
@@ -260,6 +260,10 @@ func (a *API) handleSetServiceWebhookSecret(w http.ResponseWriter, r *http.Reque
 	}
 	if err := decodeJSONOptional(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if body.Secret != "" && len(body.Secret) < 16 {
+		writeError(w, http.StatusBadRequest, "webhook secret must be at least 16 characters")
 		return
 	}
 	if body.Secret == "" {

@@ -15,6 +15,7 @@ import (
 	"github.com/dockfin/dockfin/internal/crypto"
 	"github.com/dockfin/dockfin/internal/db"
 	"github.com/dockfin/dockfin/internal/httpapi"
+	"github.com/dockfin/dockfin/internal/redact"
 	"github.com/dockfin/dockfin/internal/scheduler"
 	"github.com/dockfin/dockfin/internal/secrets"
 	"github.com/dockfin/dockfin/internal/sshx"
@@ -32,6 +33,15 @@ func main() {
 		os.Exit(1)
 	}
 	cmd := os.Args[1]
+	if cmd == "-h" || cmd == "--help" || cmd == "help" {
+		printUsage()
+		return
+	}
+	if len(os.Args) > 2 {
+		fmt.Fprintf(os.Stderr, "dockfin %s takes no arguments\n", cmd)
+		printUsage()
+		os.Exit(1)
+	}
 	switch cmd {
 	case "version":
 		fmt.Println("dockfin", version.Version)
@@ -67,7 +77,8 @@ Usage:
 }
 
 func fatal(err error) {
-	slog.Error(err.Error())
+	// DB/SSH errors can embed DSNs with passwords; never log them raw.
+	slog.Error(redact.Error(err))
 	os.Exit(1)
 }
 
@@ -88,10 +99,11 @@ func runServe() error {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
-	ctx := context.Background()
+	ctx, cancelWorkers := context.WithCancel(context.Background())
+	defer cancelWorkers()
 	pool, err := db.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
-		slog.Warn("database not ready, attempting migrate then retry", "err", err)
+		slog.Warn("database not ready, attempting migrate then retry", "err", redact.Error(err))
 		if merr := db.Migrate(cfg.DatabaseURL); merr != nil {
 			return fmt.Errorf("db connect: %w (migrate: %v)", err, merr)
 		}
@@ -168,6 +180,7 @@ func runServe() error {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	cancelWorkers()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)

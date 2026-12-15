@@ -74,10 +74,13 @@ function CopyBtn({ text }: { text: string }) {
       onClick={(e) => {
         e.preventDefault()
         e.stopPropagation()
-        void navigator.clipboard.writeText(text).then(() => {
-          setCopied(true)
-          setTimeout(() => setCopied(false), 1200)
-        })
+        void navigator.clipboard
+          .writeText(text)
+          .then(() => {
+            setCopied(true)
+            setTimeout(() => setCopied(false), 1200)
+          })
+          .catch(() => setCopied(false))
       }}
     >
       {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}

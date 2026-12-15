@@ -143,19 +143,22 @@ func cleanRoute(route string) string {
 
 func isPublicRoute(method, path string) bool {
 	switch path {
-	case "/health", "/metrics", "/openapi.json", "/api/docs", "/api/v1/openapi.json", "/api/v1/version":
+	case "/health", "/ready", "/metrics", "/openapi.json", "/api/docs", "/api/v1/openapi.json", "/api/v1/version":
 		return method == http.MethodGet
 	case "/api/v1/auth/register",
 		"/api/v1/auth/login",
 		"/api/v1/auth/login/2fa",
 		"/api/v1/auth/forgot-password",
 		"/api/v1/auth/reset-password",
+		"/api/v1/auth/passkeys/login/begin",
+		"/api/v1/auth/passkeys/login/finish",
 		"/api/v1/webhooks/github/app/events",
 		"/api/v1/sentinel/metrics",
 		"/api/v1/sentinel/traffic",
 		"/api/v1/deploy":
 		return method == http.MethodPost || method == http.MethodGet && (path == "/api/v1/deploy")
 	case "/api/v1/auth/registration",
+		"/api/v1/auth/passkeys/enabled",
 		"/api/v1/auth/oauth/providers",
 		"/api/v1/webhooks/github/app/callback",
 		"/api/v1/webhooks/github/app/manifest",
@@ -541,9 +544,10 @@ func objSchema(required []string, props map[string]any) map[string]any {
 
 var requestSchemas = map[string]any{
 	"POST /api/v1/auth/register": objSchema([]string{"email", "name", "password"}, map[string]any{
-		"email":    map[string]any{"type": "string"},
-		"name":     map[string]any{"type": "string"},
-		"password": map[string]any{"type": "string", "minLength": 8},
+		"email":       map[string]any{"type": "string"},
+		"name":        map[string]any{"type": "string"},
+		"password":    map[string]any{"type": "string", "minLength": 8},
+		"setup_token": map[string]any{"type": "string", "description": "Required for the first account when DOCKFIN_SETUP_TOKEN is set."},
 	}),
 	"POST /api/v1/auth/login": objSchema([]string{"email", "password"}, map[string]any{
 		"email":    map[string]any{"type": "string"},

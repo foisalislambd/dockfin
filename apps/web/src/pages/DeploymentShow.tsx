@@ -8,6 +8,7 @@ import { useToast } from '../components/Toast'
 import { SimpleDetailSkeleton } from '../components/ui/Skeleton'
 import { Meta } from '../components/ui/tabs'
 import { api } from '../lib/api'
+import { appendLogLines, cleanLogLine } from '../lib/logs'
 import { Btn } from '../components/ui/Button'
 
 const PROGRESS = ['prepare', 'fetch', 'build', 'transfer', 'run', 'healthcheck', 'finalize']
@@ -71,7 +72,7 @@ export function DeploymentShowPage() {
     setLiveStage('')
     setLiveStatus('')
     setLiveError('')
-    const es = new EventSource(`/api/v1/deployments/${deploymentId}/logs/stream`, {
+    const es = new EventSource(`/api/v1/deployments/${encodeURIComponent(deploymentId)}/logs/stream`, {
       withCredentials: true,
     })
     es.onmessage = (ev) => {
@@ -89,11 +90,16 @@ export function DeploymentShowPage() {
           if (data.error) setLiveError(data.error)
           void qc.invalidateQueries({ queryKey: ['deployment', deploymentId] })
         }
-        const line = data.line ?? ev.data
+        const line = typeof data.line === 'string' ? data.line : ev.data
         const prefix = data.stage && data.type !== 'status' ? `[${data.stage}] ` : ''
-        setLogs((prev) => [...prev, `${prefix}${line}`])
+        setLogs((prev) => appendLogLines(prev, [cleanLogLine(`${prefix}${line}`)], 5000))
+        // Terminal status: close, or EventSource auto-reconnects forever and
+        // replays the whole log into duplicates.
+        if (data.status === 'finished' || data.status === 'failed' || data.status === 'cancelled') {
+          es.close()
+        }
       } catch {
-        setLogs((prev) => [...prev, ev.data])
+        setLogs((prev) => appendLogLines(prev, [cleanLogLine(ev.data)], 5000))
       }
     }
     es.onerror = () => {
@@ -196,7 +202,7 @@ export function DeploymentShowPage() {
         <Meta label="Status" value={status} />
         <Meta label="Stage" value={stage || '—'} />
         <Meta label="Commit" value={d.commit_sha ? d.commit_sha.slice(0, 12) : '—'} />
-        <Meta label="Created" value={new Date(d.created_at).toLocaleString()} />
+        <Meta label="Created" value={Number.isNaN(Date.parse(d.created_at)) ? '—' : new Date(d.created_at).toLocaleString()} />
       </div>
 
       {failure && status === 'failed' && (

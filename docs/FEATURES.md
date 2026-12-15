@@ -172,7 +172,7 @@ carries a `warnings` array.
 - [x] Bearer API-token auth (same path as the REST API — abilities and IP allowlist still apply)
 - [x] Tools: `list_servers`, `list_projects`, `list_applications`, `get_application`, `deploy_application`, `stop_application`, `list_databases`, `list_services`, `deploy_service`
 - [x] Scheduler auto-update tick (`is_auto_update_enabled` + `auto_update_frequency` cron)
-- [x] Channel → tag mapping (stable→`latest`, next→`next`, nightly→`nightly`) on `ghcr.io/foisalislambd/dockfin`, honouring `docker_registry_url`
+- [x] Channel → tag mapping (stable→`latest`, next→`next`, nightly→`nightly`) on `ghcr.io/foisalislambd/dockfin`, honouring `docker_registry_url`. Note: only `latest`/`X.Y.Z`/`X.Y` are published by the release workflow today, so `next`/`nightly` channels have no image to pull yet
 - [x] Rewrites the install compose image tag, then runs `docker compose pull` + `up -d` in `DOCKFIN_DIR`
 - [x] Requires a mounted `/var/run/docker.sock` (or `DOCKFIN_AUTO_UPDATE=1`); install scripts now mount the socket and the install dir at `/host/dockfin`
 - [x] Last run status persisted (`auto_update_last_at/status/message`, returned by `GET /settings`)
@@ -252,7 +252,7 @@ carries a `warnings` array.
 - [x] OpenAPI 3.1 generated from the live router at `/openapi.json` and `/api/docs`, checked into `packages/openapi/openapi.yaml`
 - [x] Audit log with filters, pagination, retention, and an owner/admin page
 - [x] Content-Security-Policy compatible with the built dashboard and web terminal
-- [x] Optional bearer token for `/metrics`
+- [x] `/metrics` requires a bearer token in production (401 until `DOCKFIN_METRICS_TOKEN` is set)
 - [x] Postgres-backed shared rate limit (`DOCKFIN_RATE_LIMIT_STORE=postgres`), in-process by default
 - [x] `dfin` CRUD for servers, projects, environments, apps, services, databases, env vars, and domains, with `--json` and `logs --follow`
 - [x] API tokens can be paused, resumed, and rolled. Paused tokens fail authentication

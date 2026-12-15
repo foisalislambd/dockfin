@@ -107,6 +107,10 @@ func (a *API) handleServerHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleCheckServerHealth(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusForbidden, "admin or owner role required")
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -167,6 +171,10 @@ func (a *API) handleFlushDatabaseCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	teamID := currentTeamID(r)
+	if err := a.requireManageAccess(r, "database", id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	db, err := a.Store.GetDatabase(r.Context(), teamID, id)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -176,18 +184,12 @@ func (a *API) handleFlushDatabaseCache(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "database has no destination")
 		return
 	}
-	enc, err := a.Store.GetDatabaseCredentials(r.Context(), teamID, id)
+	// Stored credentials are encrypted JSON ({"password":...}); using the
+	// decrypted JSON as the password always failed authentication.
+	password, err := a.resolveDatabasePassword(r, teamID, id)
 	if err != nil {
-		mapStoreErr(w, err)
+		writeError(w, http.StatusInternalServerError, "decrypt database password")
 		return
-	}
-	password := ""
-	if enc != "" && a.Store.Box != nil {
-		password, err = a.Store.Box.DecryptString(enc)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "decrypt database password")
-			return
-		}
 	}
 	args, err := database.CacheFlushArgs(db.Engine, database.ContainerName(db.ID.String()), password)
 	if err != nil {
@@ -211,7 +213,25 @@ func (a *API) handleFlushDatabaseCache(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "flushed", "output": strings.TrimSpace(out)})
 }
 
+// requireContainerFileAccess: browsing container files can expose .env and
+// credential files, so a view-only project grant is not enough.
+func (a *API) requireContainerFileAccess(w http.ResponseWriter, r *http.Request) bool {
+	kind, id, ok := projectResource(r.URL.Path)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid resource")
+		return false
+	}
+	if err := a.requireResourceAccess(r, kind, id, true, false); err != nil {
+		mapStoreErr(w, err)
+		return false
+	}
+	return true
+}
+
 func (a *API) handleListContainerFiles(w http.ResponseWriter, r *http.Request) {
+	if !a.requireContainerFileAccess(w, r) {
+		return
+	}
 	a.withContainer(w, r, false, func(client *ssh.Client, container, path string) {
 		args, err := containerfiles.ListArgs(container, path)
 		if err != nil {
@@ -235,6 +255,9 @@ func (a *API) handleListContainerFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleReadContainerFile(w http.ResponseWriter, r *http.Request) {
+	if !a.requireContainerFileAccess(w, r) {
+		return
+	}
 	a.withContainer(w, r, false, func(client *ssh.Client, container, path string) {
 		sizeArgs, err := containerfiles.SizeArgs(container, path)
 		if err != nil {
@@ -366,6 +389,9 @@ func (a *API) handleDeleteContainerFile(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *API) handleDetectPublicIP(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInstanceAdmin(w, r) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
 	v4, err4 := fetchIP(ctx, "https://api.ipify.org")
@@ -422,7 +448,23 @@ func (a *API) handlePatchApiToken(w http.ResponseWriter, r *http.Request) {
 	}
 	var abilities []string
 	if body.Abilities != nil {
+		if len(*body.Abilities) == 0 {
+			writeError(w, http.StatusBadRequest, "abilities required")
+			return
+		}
+		for _, ability := range *body.Abilities {
+			switch strings.ToLower(strings.TrimSpace(ability)) {
+			case "read", "read:sensitive", "deploy", "write", "root", "*":
+			default:
+				writeError(w, http.StatusBadRequest, "unknown ability: "+ability)
+				return
+			}
+		}
 		abilities = *body.Abilities
+	}
+	if body.ExpiresIn != nil && *body.ExpiresIn > 3650 {
+		writeError(w, http.StatusBadRequest, "expires_in_days must be at most 3650")
+		return
 	}
 	var expires *time.Time
 	clear := false

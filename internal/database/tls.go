@@ -3,6 +3,7 @@ package database
 import (
 	"fmt"
 	"path"
+	"sort"
 
 	"github.com/dockfin/dockfin/internal/sshx"
 	"golang.org/x/crypto/ssh"
@@ -30,7 +31,7 @@ func SSLSupported(engine string) bool {
 // when the data directory already contains files, and a key left inside that
 // directory would be copied by every backup.
 func sslDir(dbID string) string {
-	return path.Join("/data/dockfin/database-ssl", dbID)
+	return "/data/dockfin/database-ssl/" + safeIDSegment(dbID)
 }
 
 // RemoveTLS deletes the certificate files for a database.
@@ -42,8 +43,17 @@ func installTLS(client *ssh.Client, dbID, engine, image string, tls *TLSMaterial
 	if tls == nil {
 		return RemoveTLS(client, dbID)
 	}
+	if len(tls.CACert) == 0 || len(tls.Cert) == 0 || len(tls.Key) == 0 {
+		return fmt.Errorf("database ssl material is incomplete")
+	}
 	dir := sslDir(dbID)
-	if err := runRemote(client, "mkdir ssl dir", "mkdir", "-p", dir); err != nil {
+	if err := prepareHostDir(client, dir); err != nil {
+		return err
+	}
+	// 700 before writing: WriteFile creates files with the remote umask, so
+	// the key must not sit in a world-traversable directory until its chmod.
+	// The container bind-mounts the individual files, not this directory.
+	if err := runRemote(client, "chmod ssl dir", "chmod", "700", dir); err != nil {
 		return err
 	}
 	files := map[string][]byte{
@@ -59,8 +69,20 @@ func installTLS(client *ssh.Client, dbID, engine, image string, tls *TLSMaterial
 		}
 		files[path.Join(dir, "server.pem")] = combined
 	}
-	for name, body := range files {
-		if err := sshx.WriteFile(client, name, body); err != nil {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := sshx.WriteFile(client, name, files[name]); err != nil {
+			return err
+		}
+	}
+	if engine != "mongodb" {
+		// A combined cert+key file from an earlier MongoDB start must not
+		// linger after the engine changes.
+		if err := runRemote(client, "remove stale ssl pem", "rm", "-f", path.Join(dir, "server.pem")); err != nil {
 			return err
 		}
 	}
@@ -113,8 +135,8 @@ func tlsFileOwner(engine string) string {
 }
 
 func chownTLSInImage(client *ssh.Client, image, owner, dir string, files []string) error {
-	if image == "" {
-		return fmt.Errorf("database image is required to set ssl file ownership")
+	if err := validateDBImage(image); err != nil {
+		return err
 	}
 	args := []string{
 		"docker", "run", "--rm", "--network", "none",

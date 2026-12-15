@@ -35,6 +35,9 @@ func (a *API) handleGetKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "keyID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -57,6 +60,9 @@ func (a *API) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "keyID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -74,6 +80,9 @@ func (a *API) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleCleanupUnusedKeys(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	n, err := a.Store.CleanupUnusedPrivateKeys(r.Context(), currentTeamID(r))
 	if err != nil {
 		mapStoreErr(w, err)
@@ -83,6 +92,9 @@ func (a *API) handleCleanupUnusedKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleGenerateKey(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	var body struct {
 		Type        string `json:"type"` // ed25519 | rsa
 		Name        string `json:"name"`
@@ -177,6 +189,9 @@ func (a *API) handleListCloudTokens(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleCreateCloudToken(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	var body struct {
 		Provider    string `json:"provider"`
 		Name        string `json:"name"`
@@ -231,6 +246,9 @@ func (a *API) handleGetCloudToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleUpdateCloudToken(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -272,6 +290,9 @@ func (a *API) handleUpdateCloudToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleDeleteCloudToken(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -285,6 +306,9 @@ func (a *API) handleDeleteCloudToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleValidateCloudToken(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -130,7 +129,17 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 			if err := moveProject(ctx, tx, projectID, targetTeam, name); err != nil {
 				return nil, err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE environments SET team_id=$2 WHERE project_id=$1`, projectID, targetTeam); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE environments SET team_id=$2 WHERE project_id=$1 AND team_id=$3`, projectID, targetTeam, sourceTeam); err != nil {
+				return nil, err
+			}
+			// Project/environment shared variables follow the project.
+			if _, err := tx.Exec(ctx, `
+				UPDATE shared_environment_variables SET team_id=$2
+				WHERE team_id=$3 AND (
+					(scope_type='project' AND scope_id=$1)
+					OR (scope_type='environment' AND scope_id IN (SELECT id FROM environments WHERE project_id=$1))
+				)
+			`, projectID, targetTeam, sourceTeam); err != nil {
 				return nil, err
 			}
 			for _, id := range envs {
@@ -139,16 +148,14 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 			res.Projects++
 			continue
 		}
-		newName := name + " (moved)"
+		newName, err := freeProjectName(ctx, tx, targetTeam, name+" (moved)", uuid.Nil)
+		if err != nil {
+			return nil, err
+		}
 		var newProject uuid.UUID
-		err := tx.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			INSERT INTO projects (team_id, name, description) VALUES ($1,$2,$3) RETURNING id
 		`, targetTeam, newName, desc).Scan(&newProject)
-		if err != nil && strings.Contains(err.Error(), "duplicate") {
-			err = tx.QueryRow(ctx, `
-				INSERT INTO projects (team_id, name, description) VALUES ($1,$2,$3) RETURNING id
-			`, targetTeam, newName+" "+serverID.String()[:8], desc).Scan(&newProject)
-		}
 		if err != nil {
 			return nil, err
 		}
@@ -164,6 +171,28 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 				return nil, err
 			}
 			newEnv[envID] = created
+		}
+		// Copy project/environment shared variables into the split project
+		// (source keeps its own for the resources that stayed).
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO shared_environment_variables (team_id, scope_type, scope_id, key, value_enc, is_literal)
+			SELECT $2, 'project', $3, key, value_enc, is_literal
+			FROM shared_environment_variables
+			WHERE team_id=$4 AND scope_type='project' AND scope_id=$1
+			ON CONFLICT DO NOTHING
+		`, projectID, targetTeam, newProject, sourceTeam); err != nil {
+			return nil, err
+		}
+		for _, envID := range envs {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO shared_environment_variables (team_id, scope_type, scope_id, key, value_enc, is_literal)
+				SELECT $2, 'environment', $3, key, value_enc, is_literal
+				FROM shared_environment_variables
+				WHERE team_id=$4 AND scope_type='environment' AND scope_id=$1
+				ON CONFLICT DO NOTHING
+			`, envID, targetTeam, newEnv[envID], sourceTeam); err != nil {
+				return nil, err
+			}
 		}
 		res.Split++
 		res.Warnings = append(res.Warnings, name+" also has resources on another server, so only this server's resources moved into a new project")
@@ -194,23 +223,34 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 
 	all := append(append(idsOf(apps), idsOf(dbs)...), idsOf(svcs)...)
 	for _, table := range []string{"environment_variables", "volumes", "scheduled_backups", "backup_executions", "scheduled_tasks", "image_scans", "resource_controls"} {
-		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET team_id=$2 WHERE resource_id = ANY($1::uuid[])`, all, targetTeam); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET team_id=$2 WHERE resource_id = ANY($1::uuid[]) AND team_id=$3`, all, targetTeam, sourceTeam); err != nil {
 			return nil, err
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE application_previews SET team_id=$2 WHERE application_id = ANY($1::uuid[])`, idsOf(apps), targetTeam); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE application_previews SET team_id=$2 WHERE application_id = ANY($1::uuid[]) AND team_id=$3`, idsOf(apps), targetTeam, sourceTeam); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE service_domains SET team_id=$2 WHERE service_id = ANY($1::uuid[])`, idsOf(svcs), targetTeam); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE service_domains SET team_id=$2 WHERE service_id = ANY($1::uuid[]) AND team_id=$3`, idsOf(svcs), targetTeam, sourceTeam); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE deployments SET team_id=$2
-		WHERE application_id = ANY($1::uuid[]) OR service_id = ANY($3::uuid[])
-	`, idsOf(apps), targetTeam, idsOf(svcs)); err != nil {
+		WHERE (application_id = ANY($1::uuid[]) OR service_id = ANY($3::uuid[])) AND team_id=$4
+	`, idsOf(apps), targetTeam, idsOf(svcs), sourceTeam); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE service_components SET team_id=$2 WHERE service_id = ANY($1::uuid[])`, idsOf(svcs), targetTeam); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE service_components SET team_id=$2 WHERE service_id = ANY($1::uuid[]) AND team_id=$3`, idsOf(svcs), targetTeam, sourceTeam); err != nil {
+		return nil, err
+	}
+	// Secret-manager links point at source-team integration tokens; they
+	// must not follow the resource. Tag links point at source-team tags.
+	if _, err := tx.Exec(ctx, `DELETE FROM secret_manager_links WHERE resource_id = ANY($1::uuid[]) AND team_id=$2`, all, sourceTeam); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM taggables tg USING tags t
+		WHERE tg.tag_id=t.id AND t.team_id=$2 AND tg.resource_id = ANY($1::uuid[])
+	`, all, sourceTeam); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -220,7 +260,7 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 		return nil, err
 	}
 	for _, table := range []string{"docker_cleanup_executions", "server_proxy_configurations", "ssl_certificates"} {
-		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET team_id=$2 WHERE server_id=$1`, serverID, targetTeam); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET team_id=$2 WHERE server_id=$1 AND team_id=$3`, serverID, targetTeam, sourceTeam); err != nil {
 			return nil, err
 		}
 	}
@@ -244,9 +284,16 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 			err = tx.QueryRow(ctx, `
 				INSERT INTO private_keys (team_id, name, description, public_key, private_key_enc, fingerprint)
 				SELECT $2, name || ' (transferred)', description, public_key, private_key_enc, fingerprint
-				FROM private_keys WHERE id=$1
+				FROM private_keys WHERE id=$1 AND team_id=$3
 				RETURNING id
-			`, *app.keyID, targetTeam).Scan(&newKey)
+			`, *app.keyID, targetTeam, sourceTeam).Scan(&newKey)
+			if errors.Is(err, pgx.ErrNoRows) {
+				// Key belongs to another team: detach instead of copying it.
+				if _, err := tx.Exec(ctx, `UPDATE applications SET private_key_id=NULL WHERE id=$1`, app.id); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -282,24 +329,27 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 		err = tx.QueryRow(ctx, `
 			INSERT INTO private_keys (team_id, name, description, public_key, private_key_enc, fingerprint)
 			SELECT $2, name || ' (transferred)', description, public_key, private_key_enc, fingerprint
-			FROM private_keys WHERE id=$1
+			FROM private_keys WHERE id=$1 AND team_id=$3
 			RETURNING id
-		`, *keyID, targetTeam).Scan(&newKey)
-		if err != nil {
+		`, *keyID, targetTeam, sourceTeam).Scan(&newKey)
+		if errors.Is(err, pgx.ErrNoRows) {
+			keyID = nil
+		} else if err != nil {
 			return nil, err
+		} else {
+			keyID = &newKey
 		}
-		keyID = &newKey
 	}
 	if _, err := tx.Exec(ctx, `UPDATE servers SET team_id=$2, private_key_id=$3, updated_at=NOW() WHERE id=$1`, serverID, targetTeam, keyID); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE destinations SET team_id=$2, updated_at=NOW() WHERE server_id=$1`, serverID, targetTeam); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE destinations SET team_id=$2, updated_at=NOW() WHERE server_id=$1 AND team_id=$3`, serverID, targetTeam, sourceTeam); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE server_health SET team_id=$2 WHERE server_id=$1`, serverID, targetTeam); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE server_health SET team_id=$2 WHERE server_id=$1 AND team_id=$3`, serverID, targetTeam, sourceTeam); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE server_metrics SET team_id=$2 WHERE server_id=$1`, serverID, targetTeam); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE server_metrics SET team_id=$2 WHERE server_id=$1 AND team_id=$3`, serverID, targetTeam, sourceTeam); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -346,11 +396,36 @@ func countSet(in []movedResource, ok func(movedResource) bool) int {
 	return n
 }
 
-func moveProject(ctx context.Context, tx pgx.Tx, id, team uuid.UUID, name string) error {
-	_, err := tx.Exec(ctx, `UPDATE projects SET team_id=$2, name=$3, updated_at=NOW() WHERE id=$1`, id, team, name)
-	if err != nil && strings.Contains(err.Error(), "duplicate") {
-		_, err = tx.Exec(ctx, `UPDATE projects SET team_id=$2, name=$3, updated_at=NOW() WHERE id=$1`, id, team, name+" (moved)")
+// freeProjectName picks a name not taken on the target team. Checking first
+// matters: retrying after a unique violation inside the same transaction
+// always fails in Postgres (the transaction is aborted).
+func freeProjectName(ctx context.Context, tx pgx.Tx, team uuid.UUID, name string, exclude uuid.UUID) (string, error) {
+	candidate := name
+	for i := 0; i < 100; i++ {
+		var n int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM projects WHERE team_id=$1 AND name=$2 AND id<>$3
+		`, team, candidate, exclude).Scan(&n); err != nil {
+			return "", err
+		}
+		if n == 0 {
+			return candidate, nil
+		}
+		if i == 0 {
+			candidate = name + " (moved)"
+		} else {
+			candidate = fmt.Sprintf("%s (moved %d)", name, i+1)
+		}
 	}
+	return "", ErrConflict
+}
+
+func moveProject(ctx context.Context, tx pgx.Tx, id, team uuid.UUID, name string) error {
+	free, err := freeProjectName(ctx, tx, team, name, id)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE projects SET team_id=$2, name=$3, updated_at=NOW() WHERE id=$1`, id, team, free)
 	return err
 }
 

@@ -25,7 +25,7 @@ type InitScript struct {
 // InitDir is the host directory mounted into the image init directory.
 // It stays outside the engine data directory.
 func InitDir(dbID string) string {
-	return "/data/dockfin/database-init/" + dbID
+	return "/data/dockfin/database-init/" + safeIDSegment(dbID)
 }
 
 // InitSupported reports whether the official image runs /docker-entrypoint-initdb.d.
@@ -40,8 +40,11 @@ func InitSupported(engine string) bool {
 
 // ReservesInitDir reports whether a container path would hide the image init directory.
 func ReservesInitDir(mount string) bool {
-	mount = path.Clean(mount)
-	return mount == initContainerDir || strings.HasPrefix(mount, initContainerDir+"/")
+	if !path.IsAbs(mount) {
+		return true
+	}
+	// Parent mounts ("/") hide the init directory just as a child mount does.
+	return coversPath(mount, initContainerDir)
 }
 
 // NormalizeInitScripts checks filenames and bodies for one engine.
@@ -136,7 +139,7 @@ func InstallInitScripts(client *ssh.Client, dbID, engine string, scripts []InitS
 		return fmt.Errorf("server connection is required to write init scripts")
 	}
 	dir := InitDir(dbID)
-	if err := prepareInitDir(client, dir); err != nil {
+	if err := prepareHostDir(client, dir); err != nil {
 		return err
 	}
 	if _, errOut, err := sshx.RunArgs(client, "chmod", "755", dir); err != nil {
@@ -185,7 +188,9 @@ func RemoveInit(client *ssh.Client, dbID string) error {
 	return nil
 }
 
-func prepareInitDir(client *ssh.Client, dir string) error {
+// prepareHostDir creates dir if missing and refuses a symlink or a path that
+// resolves elsewhere, so writes/mounts cannot be redirected on the host.
+func prepareHostDir(client *ssh.Client, dir string) error {
 	canonical, kind, err := storagemount.Inspect(client, dir)
 	if err != nil {
 		return err

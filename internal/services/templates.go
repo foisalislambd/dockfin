@@ -17,6 +17,11 @@ type Template struct {
 	Category    string `json:"category,omitempty"`
 	Logo        string `json:"logo,omitempty"`
 	Compose     string `json:"-"`
+	// Ignored templates carry `# ignore: true` in their header (upstream
+	// "not ready"). They are hidden from the catalog listing only:
+	// GetTemplate still resolves them so services already created from
+	// one keep deploying, and logos keep resolving.
+	Ignored bool `json:"-"`
 }
 
 var (
@@ -64,7 +69,7 @@ func loadDir(dir string) {
 		return
 	}
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := e.Name()
@@ -97,6 +102,7 @@ func loadDir(dir string) {
 			Category:    meta.category,
 			Logo:        logo,
 			Compose:     string(raw),
+			Ignored:     meta.ignore,
 		}
 	}
 }
@@ -106,11 +112,13 @@ type coolifyMeta struct {
 	slogan   string
 	category string
 	logo     string
+	ignore   bool
 }
 
 func parseCoolifyMeta(raw string) coolifyMeta {
 	var m coolifyMeta
 	sc := bufio.NewScanner(strings.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -135,6 +143,11 @@ func parseCoolifyMeta(raw string) coolifyMeta {
 			m.name = val
 		case "logo":
 			m.logo = val
+		case "ignore":
+			switch strings.ToLower(val) {
+			case "true", "yes", "1":
+				m.ignore = true
+			}
 		}
 	}
 	return m
@@ -149,6 +162,15 @@ func normalizeLogoPath(logo string) string {
 	logo = strings.TrimPrefix(logo, "./")
 	if strings.HasPrefix(logo, "http://") || strings.HasPrefix(logo, "https://") {
 		return logo
+	}
+	// A logo path must stay inside the svgs directory.
+	if strings.Contains(logo, "\\") {
+		return ""
+	}
+	for _, seg := range strings.Split(logo, "/") {
+		if seg == ".." {
+			return ""
+		}
 	}
 	if strings.HasPrefix(logo, "/svgs/") {
 		return logo
@@ -258,10 +280,11 @@ func humanizeType(typ string) string {
 	}
 	parts := strings.Fields(title)
 	for i, p := range parts {
-		if len(p) == 0 {
+		runes := []rune(p)
+		if len(runes) == 0 {
 			continue
 		}
-		parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		parts[i] = strings.ToUpper(string(runes[:1])) + string(runes[1:])
 	}
 	return strings.Join(parts, " ")
 }
@@ -272,6 +295,9 @@ func ListTemplates() []Template {
 	defer mu.RUnlock()
 	out := make([]Template, 0, len(catalog))
 	for _, t := range catalog {
+		if t.Ignored {
+			continue
+		}
 		logo := t.Logo
 		if logo == "" {
 			logo = guessLogo(t.Type)

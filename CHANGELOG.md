@@ -10,6 +10,121 @@ The same version, or a lower one, does not create a release. Git tag, GitHub Rel
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-15
+
+Production security audit release. A line-by-line review of the API, store,
+deploy path, dashboard, installer, and template catalog; the fixes below
+land together with migrations `00046`–`00048`. See
+[SECURITY_AUDIT.md](SECURITY_AUDIT.md) for the fixed list and the residual
+risks that remain.
+
+### Security
+
+- **Cross-tenant / IDOR.** Store writes verify team ownership of every
+  referenced resource and scope (env vars, shared vars, S3/DNS/git
+  references, bundle imports); audit rows are strictly team-scoped; a
+  deployment lookup failure no longer fails another tenant's deployment;
+  scheduled-task container names are ownership-checked before exec;
+  storage mounts cannot reach `/data/dockfin`, system trees, or
+  `docker.sock`; terminal sessions attach per user, not per team.
+- **Instance admin.** New `users.is_instance_admin` (migration `00047`):
+  the first registered user becomes instance admin, existing installs are
+  backfilled from the oldest team owner, and the last admin cannot be
+  revoked. Instance settings, OAuth providers, API allowed IPs,
+  registration, and instance backup/restore require it server-side; the
+  dashboard gates those sections on `is_instance_admin` from `/auth/me`
+  instead of the current team's role (Docker registries stay team-scoped).
+- **Domain claims.** Migration `00047` adds `domain_claims`; hostnames are
+  claimed globally and transactionally, so two tenants cannot route the
+  same host on a shared proxy.
+- **First registration.** A fresh install requires the one-time setup
+  token the installer generates into `/data/dockfin/.env`
+  (`DOCKFIN_SETUP_TOKEN`) and prints once. Until the first user registers,
+  reaching the panel is no longer enough to claim the instance.
+- **Secrets at rest and in transit.** Sentinel/Cloudflare/log-drain
+  secrets and invitation tokens are stored encrypted or hashed
+  (migrations `00047`/`00048` keep pending invite links working); recovery
+  codes are single-use under concurrency; backup dumps are `0600`;
+  log redaction covers DSNs, tokens, cookies, and PEM blocks; the session
+  token is no longer returned in JSON; env reveal requires manage access.
+- **Compose and template hijack.** User compose can no longer keep
+  `traefik.*` labels, `container_name`, external volumes/networks/secrets,
+  or `include:`/`extends:` escapes; template default credentials
+  (MinIO, Palworld, Dify, Mosquitto, LibreChat) are generated secrets now;
+  28 `# ignore: true` templates are hidden from the catalog (408 listed,
+  existing services from them keep working); every shipped template is
+  validated by a catalog test.
+- **SSRF.** Numeric-IP forms (`2852039166`, `0xa9fea9fe`, `127.1`, octal)
+  are parsed as `inet_aton` would and blocked where they resolve to
+  metadata/link-local/reserved addresses; notification webhooks ignore
+  proxy environment variables so the dial policy cannot be voided;
+  Hostinger's token only goes to the exact provider host.
+- **Dashboard.** Monaco and fonts are served locally — the panel no longer
+  loads code or fonts from a CDN. Open-redirect, unencoded-ID, stale
+  cross-resource state, unmasked-secret, and fail-open confirmation bugs
+  are fixed; instance restore requires typing `RESTORE`.
+- **Installer and CI.** `.env` is created `0600` with no race window and
+  tightened on upgrade; image/dir/port/IP inputs are validated; an
+  unhealthy install exits non-zero; dev Postgres/Redis bind loopback only;
+  workflows run with least-privilege tokens and release verification runs
+  the integration tests against a real Postgres. Multi-arch
+  (`linux/amd64`, `linux/arm64`) images are published.
+
+### Changed (breaking)
+
+- API tokens can no longer manage credentials (password, TOTP, passkeys,
+  API tokens themselves) — those endpoints require a browser session.
+- Creating an API token with empty abilities is rejected instead of
+  silently granting `*`.
+- A hostname can be claimed by only one resource instance-wide; saving a
+  duplicate domain now conflicts (see upgrade notes).
+- Custom Traefik labels and raw Docker options in user compose are
+  restricted; host-shell features (pre/post-deploy commands without a
+  container, custom build/start commands, privileged/host-volume compose)
+  require team owner/admin instead of member.
+- Fresh installs need the setup token for the first registration (above).
+- Login/register responses no longer contain the session token; clients
+  must use the cookie.
+- Production boot fails on a weak/placeholder master key, a missing
+  `DOCKFIN_DATABASE_URL`, or a public database host without TLS.
+- Notification webhooks ignore `HTTP(S)_PROXY` (the SSRF dial policy was
+  meaningless through a proxy); fork preview deploys fail closed when the
+  fork provenance is unknown; scheduled backups run at most hourly.
+- Database start refuses empty passwords and reserved env that disables
+  auth (for example `POSTGRES_HOST_AUTH_METHOD=trust`).
+
+### Upgrade notes
+
+- Back up the control-plane database and `/data/dockfin/.env` first.
+  Migrations `00046` (indexes), `00047` (instance admin + domain claims),
+  and `00048` (hash pending invitation tokens) apply on `serve`.
+- **Instance admin** is backfilled as the oldest team owner. If that is
+  not who should run the instance, promote the right user and demote the
+  other after upgrading; team owner/admin alone no longer edits instance
+  settings.
+- **Duplicate domains** claimed by two resources must be deduplicated:
+  the second save of a duplicated hostname will conflict until one side
+  is renamed.
+- **Existing ClickHouse databases stay passwordless.** The password was
+  never applied before this release, and ClickHouse only reads
+  `CLICKHOUSE_PASSWORD` when initializing an empty data directory, so
+  upgrading alone does not set it. Fix each existing ClickHouse database:
+  read its password from the database page in Dockfin, then either set it
+  in place — `docker exec -it <container> clickhouse-client --query
+  "ALTER USER default IDENTIFIED BY '<password>'"` — or, if the default
+  user is config-defined and read-only, dump the data, delete the
+  database's data directory, restart it (the password is applied on
+  init), and restore the dump. Until then, do not publish its port.
+  New ClickHouse databases get the password from the start. Empty-password
+  Redis/KeyDB/Dragonfly are likewise refused at start now.
+- **Setup token:** only fresh installs get one; the installer prints it
+  and the first registration must present it. After registering, remove
+  `DOCKFIN_SETUP_TOKEN` from `.env` if you like — it gates nothing once a
+  user exists.
+- **Template images are still largely unpinned:** 256 of 912 service
+  images use `:latest` or no tag. Pinning them needs upstream version
+  choices and is tracked as residual risk, not done in this release.
+
 ## [2.2.0] - 2026-11-26
 
 ### Fixed

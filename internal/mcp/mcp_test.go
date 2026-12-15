@@ -105,3 +105,32 @@ func TestUnknownMethod(t *testing.T) {
 		t.Fatalf("expected method-not-found, got %+v", resp)
 	}
 }
+
+func TestNotificationCannotCallTools(t *testing.T) {
+	b := &fakeBackend{}
+	req := Request{JSONRPC: "2.0", Method: "tools/call",
+		Params: json.RawMessage(`{"name":"deploy_application","arguments":{"id":"app-1"}}`)}
+	if resp := Handle(context.Background(), b, req, "dockfin", "test"); resp != nil {
+		t.Fatalf("notification answered: %+v", resp)
+	}
+	if b.deployed != "" {
+		t.Fatal("notification executed a deploy")
+	}
+}
+
+func TestToolCallRejectsUnknownAndBadArgs(t *testing.T) {
+	b := &fakeBackend{}
+	for _, params := range []string{
+		`{"name":"deploy_application","arguments":{"id":"app-1","admin":true}}`,
+		`{"name":"deploy_application","arguments":{"id":"../stop"}}`,
+		`{"name":"deploy_application","arguments":{"id":"app 1"}}`,
+	} {
+		resp := handle(t, b, "tools/call", params)
+		if resp == nil || resp.Error != nil || !resp.Result.(map[string]any)["isError"].(bool) {
+			t.Fatalf("%s: expected tool error, got %+v", params, resp)
+		}
+	}
+	if b.deployed != "" {
+		t.Fatal("bad arguments executed a deploy")
+	}
+}

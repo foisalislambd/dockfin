@@ -8,6 +8,7 @@ import { CreatePageShell, FormActions, FormInput, FormSelect } from '../componen
 import { PageSkeleton } from '../components/ui/Skeleton'
 import { useCatalogWindow } from '../hooks/use-catalog-window'
 import { useToast } from '../components/Toast'
+import { useConfirm } from '../components/ConfirmDialog'
 import { api, type Key, type Server } from '../lib/api'
 import { catalogMatchesQuery } from '../lib/new-resource-catalog'
 
@@ -28,6 +29,7 @@ export function ServersPage() {
   const [bundlePass, setBundlePass] = useState('')
   const [bundleText, setBundleText] = useState('')
   const [bundleMsg, setBundleMsg] = useState('')
+  const [bundleBusy, setBundleBusy] = useState(false)
 
   const createKey = useMutation({
     mutationFn: ({ name, key }: { name: string; key: string }) => api.createKey(name, key),
@@ -73,13 +75,15 @@ export function ServersPage() {
         </p>
         <input
           type="password"
-          autoComplete="new-password"
+          autoComplete="off"
+          aria-label="Bundle passphrase"
           placeholder="Passphrase"
           value={bundlePass}
           onChange={(e) => setBundlePass(e.target.value)}
           className="panel-field w-full max-w-md rounded-lg px-3 py-2 text-sm"
         />
         <textarea
+          aria-label="Secret bundle JSON"
           value={bundleText}
           onChange={(e) => setBundleText(e.target.value)}
           placeholder="Paste the bundle JSON"
@@ -87,7 +91,10 @@ export function ServersPage() {
         />
         <Btn
           primary
+          disabled={bundleBusy || !bundlePass || !bundleText.trim()}
           onClick={() => {
+            if (bundleBusy) return
+            setBundleBusy(true)
             setBundleMsg('')
             void api
               .importBundle(bundlePass, bundleText.trim())
@@ -97,9 +104,13 @@ export function ServersPage() {
                 void qc.invalidateQueries({ queryKey: ['servers'] })
               })
               .catch((e: Error) => setBundleMsg(e.message))
+              .finally(() => {
+                setBundlePass('')
+                setBundleBusy(false)
+              })
           }}
         >
-          Import bundle
+          {bundleBusy ? 'Importing…' : 'Import bundle'}
         </Btn>
         {bundleMsg ? <p className="text-sm text-gray-600 dark:text-gray-300">{bundleMsg}</p> : null}
       </div>
@@ -484,7 +495,7 @@ function HostingerServerForm({
         <FormInput label="Hostname" value={hostname} onChange={setHostname} required={false} />
         <FormInput label="Type PURCHASE to buy" value={confirm} onChange={setConfirm} required={false} />
       </div>
-      <Btn primary onClick={() => purchase.mutate()} disabled={confirm !== 'PURCHASE' || purchase.isPending}>
+      <Btn primary onClick={() => purchase.mutate()} disabled={confirm !== 'PURCHASE' || purchase.isPending || !itemId || !keyId || !(Number(dataCenter) > 0) || !(Number(template) > 0)}>
         {purchase.isPending ? 'Purchasing…' : 'Purchase VPS'}
       </Btn>
       {purchase.error ? <p className="text-sm text-error-500">{purchase.error.message}</p> : null}
@@ -494,6 +505,7 @@ function HostingerServerForm({
 }
 
 function CloudServerForm() {
+  const confirmDialog = useConfirm()
   const qc = useQueryClient()
   const nav = useNavigate()
   const keys = useQuery({ queryKey: ['keys'], queryFn: api.keys })
@@ -561,6 +573,7 @@ function CloudServerForm() {
   if (hostinger) {
     return (
       <HostingerServerForm
+        key={tokenId}
         tokenId={tokenId}
         tokens={vpsTokens}
         onToken={setTokenId}
@@ -576,9 +589,15 @@ function CloudServerForm() {
   return (
     <form
       className="space-y-4"
-      onSubmit={(e: FormEvent) => {
+      onSubmit={async (e: FormEvent) => {
         e.preventDefault()
-        provision.mutate()
+        if (provision.isPending) return
+        const ok = await confirmDialog({
+          title: 'Provision server',
+          message: `This creates a new paid server${name ? ` named ${name}` : ''} on ${selectedToken?.provider || 'the provider'} and charges that account until you delete it. Continue?`,
+          confirmLabel: 'Provision',
+        })
+        if (ok) provision.mutate()
       }}
     >
       <div className="grid gap-4 sm:grid-cols-2">

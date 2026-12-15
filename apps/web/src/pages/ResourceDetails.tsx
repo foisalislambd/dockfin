@@ -26,7 +26,7 @@ import {
   Variable,
   Workflow,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { DangerConfirmModal, DangerZoneCard } from '../components/DangerConfirmModal'
 import { useToast } from '../components/Toast'
 import { useAuth } from '../lib/auth'
@@ -51,6 +51,8 @@ import { api, waitForJob } from '../lib/api'
 import { useLogStream } from '../lib/useLogStream'
 import { Btn } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
+import { SecretInput, SecretValue } from '../components/SecretValue'
+import { downloadText } from '../lib/download'
 
 const DB_TABS = [
   { id: 'configuration', label: 'Configuration', icon: Settings2 },
@@ -154,7 +156,11 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
         resource_id: dbId,
         s3_storage_ids: s3Ids,
         frequency,
-        retention: Number(retention) || 7,
+        retention: (() => {
+          const n = Number(retention)
+          if (!Number.isInteger(n) || n < 0 || n > 3650) throw new Error('Retention must be a whole number of days (0 = keep forever).')
+          return n
+        })(),
       }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['scheduled-backups'] }),
   })
@@ -177,10 +183,15 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['db-backups', dbId] }),
   })
   const [importFile, setImportFile] = useState<File | null>(null)
-  const [importRestore, setImportRestore] = useState(true)
+  const [importRestore, setImportRestore] = useState(false)
   const importBackup = useMutation({
     mutationFn: async () => {
       if (!importFile) throw new Error('Choose a file to import')
+      // The API reads JSON bodies up to 1 MiB, so a base64 dump over ~700 KB
+      // cannot succeed today; say so instead of failing with an opaque error.
+      if (importFile.size > 700_000) {
+        throw new Error('This dump is larger than ~700 KB, the current import limit. Restore it from the server instead.')
+      }
       const contentBase64 = await fileToBase64(importFile)
       return api.importDatabaseBackup(dbId, {
         filename: importFile.name,
@@ -221,7 +232,7 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
         <p className="text-sm text-gray-500 dark:text-gray-400">
           Manual dumps write to `/data/dockfin/backups` on the server (PostgreSQL, MySQL/MariaDB, Redis).
         </p>
-        <Btn primary onClick={() => runNow.mutate()}>
+        <Btn primary onClick={() => runNow.mutate()} disabled={runNow.isPending}>
           {runNow.isPending ? 'Dumping…' : 'Run backup now'}
         </Btn>
       </div>
@@ -312,6 +323,7 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
             <span className="mb-1 block text-gray-500 dark:text-gray-400">File</span>
             <input
               type="file"
+              accept=".sql,.dump,.backup"
               onChange={(e) => setImportFile(e.target.files?.[0] || null)}
               className="panel-field w-full rounded-lg px-3 py-2 text-sm"
             />
@@ -324,7 +336,28 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
             />
             <span className="text-gray-700 dark:text-gray-300">Restore immediately</span>
           </label>
-          <Btn primary onClick={() => importBackup.mutate()} disabled={!importFile || importBackup.isPending}>
+          <Btn
+            primary
+            disabled={!importFile || importBackup.isPending}
+            onClick={() => {
+              if (!importRestore) {
+                importBackup.mutate()
+                return
+              }
+              void (async () => {
+                if (
+                  await confirm({
+                    title: 'Import and restore backup',
+                    message: 'This overwrites the running database with the uploaded dump. Continue?',
+                    confirmLabel: 'Import and restore',
+                    danger: true,
+                  })
+                ) {
+                  importBackup.mutate()
+                }
+              })()
+            }}
+          >
             {importBackup.isPending ? 'Importing…' : 'Import'}
           </Btn>
         </div>
@@ -369,7 +402,14 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
                   <button
                     type="button"
                     className="text-error-500"
-                    onClick={() => removeSchedule.mutate(b.id)}
+                    disabled={removeSchedule.isPending}
+                    onClick={() => {
+                      void (async () => {
+                        if (await confirm({ title: 'Delete backup schedule', message: 'Scheduled backups for this database will stop. Existing backups are kept.', confirmLabel: 'Delete', danger: true })) {
+                          removeSchedule.mutate(b.id)
+                        }
+                      })()
+                    }}
                   >
                     Delete
                   </button>
@@ -496,13 +536,7 @@ function DatabaseLiveLogs({ dbId }: { dbId: string }) {
   const { lines, status, error, reconnect } = useLogStream(streamUrl)
 
   const downloadLogs = () => {
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${dbId}-logs.txt`
-    a.click()
-    URL.revokeObjectURL(url)
+    downloadText(`${dbId}-logs.txt`, lines.join('\n'))
   }
 
   return (
@@ -564,12 +598,14 @@ export function DatabaseDetailPage() {
   const [enableSSL, setEnableSSL] = useState(false)
   const [caPem, setCaPem] = useState('')
   const [caError, setCaError] = useState('')
+  const syncedDbRef = useRef('')
   useEffect(() => {
-    if (!db.data) return
+    if (!db.data || syncedDbRef.current === dbId) return
+    syncedDbRef.current = dbId
     setIsPublic(Boolean(db.data.is_public))
     setPublicPort(db.data.public_port != null ? String(db.data.public_port) : '')
     setEnableSSL(Boolean(db.data.enable_ssl))
-  }, [db.data])
+  }, [db.data, dbId])
   const tls = useQuery({
     queryKey: ['database-tls', dbId],
     queryFn: () => api.databaseTLS(dbId),
@@ -677,7 +713,7 @@ export function DatabaseDetailPage() {
           )}
 
           {d.engine === 'sqlite' ? (
-            <SqliteDatabaseCard db={d} />
+            <SqliteDatabaseCard key={dbId} db={d} />
           ) : (
           <>
           <div className="mt-6 panel-card space-y-4 p-5">
@@ -806,9 +842,9 @@ export function DatabaseDetailPage() {
           )}
 
           <div className="mt-6">
-            <PersistentStoragesPanel databaseId={dbId} editable />
+            <PersistentStoragesPanel key={dbId} databaseId={dbId} editable />
           </div>
-          <DatabaseInitScripts databaseId={dbId} />
+          <DatabaseInitScripts key={dbId} databaseId={dbId} />
 
           {['redis', 'keydb', 'dragonfly'].includes((d.engine || '').toLowerCase()) && (
             <div className="mt-6 panel-card space-y-3 p-5">
@@ -833,13 +869,13 @@ export function DatabaseDetailPage() {
 
       {tab === 'files' && (
         <TabPanel>
-          <FileBrowser kind="databases" id={dbId} />
+          <FileBrowser key={dbId} kind="databases" id={dbId} />
         </TabPanel>
       )}
 
       {tab === 'environment' && (
         <TabPanel>
-          <EnvVarsPanel resourceType="database" resourceId={dbId} title="" />
+          <EnvVarsPanel key={dbId} resourceType="database" resourceId={dbId} title="" />
         </TabPanel>
       )}
 
@@ -905,7 +941,7 @@ export function DatabaseDetailPage() {
 
       {tab === 'tags' && (
         <TabPanel>
-          <ResourceTagsPanel resourceType="database" resourceId={dbId} />
+          <ResourceTagsPanel key={dbId} resourceType="database" resourceId={dbId} />
         </TabPanel>
       )}
 
@@ -1092,15 +1128,18 @@ function ServerEdgePanel({
   const [aclIds, setAclIds] = useState<string[]>([])
   const [aclText, setAclText] = useState('')
 
+  const syncedOpsRef = useRef('')
+  const [drainShow, setDrainShow] = useState(false)
   useEffect(() => {
-    if (!ops.data) return
+    if (!ops.data || syncedOpsRef.current === serverId) return
+    syncedOpsRef.current = serverId
     setDrainEnabled(Boolean(ops.data.log_drain_enabled))
     setDrainType(ops.data.log_drain_type || 'newrelic')
     setDrainConfig(ops.data.log_drain_config || '')
     setCaCert(ops.data.ca_certificate || '')
     setAclIds(ops.data.terminal_acl_user_ids || [])
     setAclText((ops.data.terminal_acl_user_ids || []).join(', '))
-  }, [ops.data])
+  }, [ops.data, serverId])
 
   const patchOps = useMutation({
     mutationFn: (body: Parameters<typeof api.patchServerOps>[1]) =>
@@ -1129,14 +1168,9 @@ function ServerEdgePanel({
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
           <Meta label="Enabled" value={ops.data?.cloudflare_tunnel_enabled ? 'Yes' : 'No'} />
-          <Meta label="Saved token" value={ops.data?.cloudflare_tunnel_token || '—'} />
+          <Meta label="Saved token" value={ops.data?.cloudflare_tunnel_token ? 'Saved (hidden)' : '—'} />
         </div>
-        <Input
-          label="Tunnel token"
-          value={tunnelToken}
-          onChange={setTunnelToken}
-          required={false}
-        />
+        <SecretInput label="Tunnel token" value={tunnelToken} onChange={setTunnelToken} secret />
         <div className="flex flex-wrap gap-2">
           <Btn primary onClick={() => tunnel.mutate('install')}>
             {tunnel.isPending ? 'Working…' : 'Install / Start'}
@@ -1183,6 +1217,7 @@ function ServerEdgePanel({
           <span className="mb-1 block text-gray-500 dark:text-gray-400">
             Config (JSON, e.g. endpoint + API key)
           </span>
+          {drainShow ? (
           <textarea
             value={drainConfig}
             onChange={(e) => setDrainConfig(e.target.value)}
@@ -1194,9 +1229,20 @@ function ServerEdgePanel({
             }
             className="w-full panel-field rounded-lg px-3 py-2 font-mono text-xs"
           />
+          ) : (
+            <div className="flex items-center gap-3 rounded-lg border border-gray-200 px-3 py-2 dark:border-gray-800">
+              <span className="flex-1 font-mono text-xs text-gray-500">
+                {drainConfig ? '•••••••• (config saved, hidden)' : 'No config yet'}
+              </span>
+              <Btn type="button" onClick={() => setDrainShow(true)}>
+                {drainConfig ? 'Reveal / edit' : 'Add config'}
+              </Btn>
+            </div>
+          )}
         </label>
         <Btn
           primary
+          disabled={patchOps.isPending}
           onClick={() =>
             patchOps.mutate({
               log_drain_enabled: drainEnabled,
@@ -1665,7 +1711,7 @@ export function ServerDetailPage() {
 
       {tab === 'github-runners' && (
         <TabPanel>
-          <GithubRunners serverId={serverId} />
+          <GithubRunners key={serverId} serverId={serverId} />
         </TabPanel>
       )}
 
@@ -1674,7 +1720,12 @@ export function ServerDetailPage() {
           <div className="panel-card space-y-4 p-5">
             <div className="grid gap-3 sm:grid-cols-2">
               <Meta label="Enabled" value={ops.data?.sentinel_enabled ? 'Yes' : 'No'} />
-              <Meta label="Token" value={freshToken || ops.data?.sentinel_token || '—'} />
+              <div className="panel-card p-4">
+                <div className="text-xs text-gray-500 dark:text-gray-400">Token</div>
+                <div className="mt-1">
+                  <SecretValue value={freshToken || ops.data?.sentinel_token || ''} secret />
+                </div>
+              </div>
             </div>
             <label className="flex items-center gap-3 text-sm">
               <input
@@ -1692,8 +1743,8 @@ export function ServerDetailPage() {
               <Btn onClick={() => sentinelMut.mutate('stop')}>Stop</Btn>
               <Btn onClick={() => rotateToken.mutate()}>Rotate token</Btn>
             </div>
-            <TrafficSettings serverId={serverId} />
-            <TrafficSummary kind="server" id={serverId} />
+            <TrafficSettings key={serverId} serverId={serverId} />
+            <TrafficSummary key={serverId} kind="server" id={serverId} />
             {(sentinelMut.error || rotateToken.error || patchOps.error) && (
               <p className="text-sm text-error-500">
                 {(sentinelMut.error || rotateToken.error || patchOps.error)?.message}
@@ -1905,13 +1956,7 @@ export function ServerDetailPage() {
                   onClick={() => {
                     setTransferError('')
                     void api.exportServer(serverId).then((bundle) => {
-                      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
-                      const url = URL.createObjectURL(blob)
-                      const a = document.createElement('a')
-                      a.href = url
-                      a.download = `server-${serverId}.json`
-                      a.click()
-                      URL.revokeObjectURL(url)
+                      downloadText(`server-${serverId}.json`, JSON.stringify(bundle, null, 2), 'application/json')
                     }).catch((e: Error) => setTransferError(e.message))
                   }}
                 >
@@ -1935,13 +1980,7 @@ export function ServerDetailPage() {
                   onClick={() => {
                     setBundleError('')
                     void api.exportBundle(serverId, bundlePass).then((res) => {
-                      const blob = new Blob([res.bundle], { type: 'application/json' })
-                      const url = URL.createObjectURL(blob)
-                      const a = document.createElement('a')
-                      a.href = url
-                      a.download = `dockfin-bundle-${serverId}.json`
-                      a.click()
-                      URL.revokeObjectURL(url)
+                      downloadText(`dockfin-bundle-${serverId}.json`, res.bundle, 'application/json')
                     }).catch((e: Error) => setBundleError(e.message))
                   }}
                 >

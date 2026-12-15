@@ -42,3 +42,19 @@ func TestHostMetricParsers(t *testing.T) {
 		t.Fatalf("sample cpu=%v mem=%d/%d disk=%d/%d", cpu, mu, mt, du, dt)
 	}
 }
+
+func TestValidateBaseURL(t *testing.T) {
+	for _, ok := range []string{"https://panel.example.com", "http://127.0.0.1:8000", "http://localhost:8000"} {
+		if err := validateBaseURL(ok); err != nil {
+			t.Fatalf("%s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"http://203.0.113.9:8000", "http://panel.example.com",
+		"https://user:pass@panel.example.com", "ftp://panel.example.com", "://nope",
+	} {
+		if err := validateBaseURL(bad); err == nil {
+			t.Fatalf("%s accepted", bad)
+		}
+	}
+}

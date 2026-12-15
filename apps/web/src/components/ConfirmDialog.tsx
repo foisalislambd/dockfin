@@ -35,6 +35,8 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   const confirm = useCallback<ConfirmAPI['confirm']>((opts) => {
     return new Promise<boolean>((resolve) => {
+      // A second confirm replaces the first; settle it instead of hanging its caller forever.
+      resolveRef.current?.(false)
       resolveRef.current = resolve
       setState({
         title: opts.title || 'Confirm',

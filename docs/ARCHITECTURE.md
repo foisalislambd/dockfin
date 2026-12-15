@@ -2,7 +2,7 @@
 
 ## Overview
 
-Dockfin is a **central control plane** that manages remote Docker hosts over **SSH**. There is no long-lived deploy agent on target machines. Desired state lives in PostgreSQL; workers execute builds and lifecycle actions on servers via SSH.
+Dockfin is a **central control plane** that manages remote Docker hosts over **SSH**. Deploys need no agent on target machines; an optional sentinel container can push host metrics and traffic totals. Desired state lives in PostgreSQL; workers execute builds and lifecycle actions on servers via SSH.
 
 ```
 Browser (React) ──REST/SSE──► dockfin serve (Go)
@@ -18,7 +18,7 @@ The Chi router is the source of truth for the API. `Router()` walks itself and w
 
 Rate limits are sliding windows keyed by client IP. The global bucket is 600 requests/minute. Auth routes are 30 per 15 minutes, webhooks and `/api/v1/deploy` are 120 per minute, and sentinel ingest is 600 per minute. `/health`, `/metrics`, CORS preflight, and static assets are exempt. Zero in config disables that bucket. The failed-login throttle still applies on top.
 
-`GET /metrics` is Prometheus text. Series use the Chi route pattern, so UUIDs do not become labels. Request logs are structured and skip `/health` and `/metrics`. Set `DOCKFIN_METRICS_TOKEN` to require `Authorization: Bearer` on `/metrics`.
+`GET /metrics` is Prometheus text. Series use the Chi route pattern, so UUIDs do not become labels. Request logs are structured and skip `/health` and `/metrics`. In production `/metrics` is refused (401) until `DOCKFIN_METRICS_TOKEN` is set; development serves it without a token.
 
 `DOCKFIN_RATE_LIMIT_STORE=postgres` stores sliding-window hits in `rate_limit_hits` so every API replica shares a budget. The default `memory` store stays inside the process. If Postgres errors, that process falls back to its memory window.
 
@@ -54,7 +54,7 @@ Logs stream to the UI via SSE (`/api/v1/deployments/{id}/logs/stream`).
 - Master key: `DOCKFIN_MASTER_KEY` (AES-256-GCM envelope)
 - Passwords: argon2id
 - SSH private keys and env values stored encrypted in Postgres
-- Webhook secrets optional; when set, signatures are required
+- Webhook HMAC is required unless `DOCKFIN_ALLOW_UNSIGNED_WEBHOOKS=1` (default off)
 
 ## Frontend
 

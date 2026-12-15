@@ -1,0 +1,2 @@
+go test fuzz v1
+string("git@aaaaaaaaa:aaaaa%000000000")

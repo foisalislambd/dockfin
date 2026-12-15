@@ -24,6 +24,7 @@ env:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       should_release: ${{ steps.ver.outputs.should_release }}
       version: ${{ steps.ver.outputs.version }}
@@ -87,14 +88,32 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: dockfin
+          POSTGRES_PASSWORD: dockfin
+          POSTGRES_DB: dockfin
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dockfin"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.x"
-      - run: go test ./...
+      - run: go test -count=1 ./...
+        env:
+          DOCKFIN_DATABASE_URL: postgres://dockfin:dockfin@localhost:5432/dockfin?sslmode=disable
       - name: Build with release version
         run: |
           VER="${{ needs.prepare.outputs.version }}"
@@ -116,6 +135,7 @@ jobs:
     needs: [prepare, verify]
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -123,16 +143,20 @@ jobs:
 
       - name: Image names
         id: meta_name
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
-          owner_lc="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          hub_user="${{ secrets.DOCKERHUB_USERNAME }}"
+          owner_lc="$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          hub_user="${DOCKERHUB_USERNAME}"
           if [[ -z "${hub_user}" ]]; then
             echo "DOCKERHUB_USERNAME secret is required" >&2
             exit 1
           fi
-          echo "ghcr=${{ env.REGISTRY }}/${owner_lc}/dockfin" >> "$GITHUB_OUTPUT"
+          echo "ghcr=${REGISTRY}/${owner_lc}/dockfin" >> "$GITHUB_OUTPUT"
           echo "hub=${hub_user}/dockfin" >> "$GITHUB_OUTPUT"
 
+      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
       - name: Login to GHCR
@@ -165,6 +189,7 @@ jobs:
           context: .
           file: deploy/docker/Dockerfile.api
           push: true
+          platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -176,6 +201,7 @@ jobs:
     needs: [prepare, verify, docker]
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -198,10 +224,13 @@ jobs:
           git push origin "${TAG}"
           echo "Pushed ${TAG}"
       - name: Build release notes
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          VER: ${{ needs.prepare.outputs.version }}
         run: |
-          VER="${{ needs.prepare.outputs.version }}"
-          owner_lc="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          hub_user="${{ secrets.DOCKERHUB_USERNAME }}"
+          owner_lc="$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          hub_user="${DOCKERHUB_USERNAME}"
           {
             echo "## Dockfin ${VER}"
             echo

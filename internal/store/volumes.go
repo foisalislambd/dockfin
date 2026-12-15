@@ -59,6 +59,12 @@ func (s *Store) ListVolumes(ctx context.Context, teamID uuid.UUID, resourceType 
 // UpsertVolume saves a directory or file mount. A nil content leaves stored file content unchanged.
 // An empty content clears it. Directory mounts never keep content.
 func (s *Store) UpsertVolume(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, name, mountPath, hostPath string, isFile bool, content *string) (*Volume, error) {
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, resourceID); err != nil {
+		return nil, err
+	}
+	if content != nil && len(*content) > 1<<20 {
+		return nil, errors.New("volume file content too large (max 1 MiB)")
+	}
 	name = strings.TrimSpace(name)
 	mountPath = strings.TrimSpace(mountPath)
 	hostPath = strings.TrimSpace(hostPath)
@@ -72,7 +78,7 @@ func (s *Store) UpsertVolume(ctx context.Context, teamID uuid.UUID, resourceType
 	setContent := content != nil || !isFile
 	if isFile && content != nil && *content != "" {
 		var err error
-		enc, err = s.Box.EncryptString(*content)
+		enc, err = s.encryptString(*content)
 		if err != nil {
 			return nil, err
 		}
@@ -87,9 +93,9 @@ func (s *Store) UpsertVolume(ctx context.Context, teamID uuid.UUID, resourceType
 		err = s.Pool.QueryRow(ctx, `
 			UPDATE volumes SET mount_path=$2, host_path=$3, is_file=$4,
 				content_enc = CASE WHEN $5 THEN $6 ELSE content_enc END
-			WHERE id=$1
+			WHERE id=$1 AND team_id=$7
 			RETURNING `+volumeSelect+`
-		`, existing, mountPath, hostPath, isFile, setContent, enc).Scan(
+		`, existing, mountPath, hostPath, isFile, setContent, enc, teamID).Scan(
 			&v.ID, &v.TeamID, &v.ResourceType, &v.ResourceID, &v.Name, &v.MountPath, &v.HostPath, &v.IsFile, &v.HasContent, &v.CreatedAt,
 		)
 		return &v, err
@@ -151,12 +157,18 @@ func (s *Store) VolumeContent(ctx context.Context, teamID, volumeID uuid.UUID) (
 	if !isFile || enc == "" {
 		return "", nil
 	}
-	return s.Box.DecryptString(enc)
+	return s.decryptString(enc)
 }
 
 // CloneVolumes copies mounts onto another resource. Application host paths are cleared so the
 // copy does not share the source directory. Database paths inside Dockfin's data tree are cleared too.
 func (s *Store) CloneVolumes(ctx context.Context, teamID uuid.UUID, resourceType string, fromID, toID uuid.UUID) error {
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, fromID); err != nil {
+		return err
+	}
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, toID); err != nil {
+		return err
+	}
 	rows, err := s.Pool.Query(ctx, `
 		SELECT name, mount_path, COALESCE(host_path,''), is_file, content_enc
 		FROM volumes WHERE team_id=$1 AND resource_type=$2 AND resource_id=$3

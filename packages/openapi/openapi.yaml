@@ -3075,18 +3075,6 @@ paths:
             responses:
                 "200":
                     description: OK
-                "401":
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/Error'
-                    description: Unauthorized
-                "403":
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/Error'
-                    description: Forbidden
                 "429":
                     content:
                         application/json:
@@ -3099,9 +3087,6 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/Error'
                     description: Internal error
-            security:
-                - cookieAuth: []
-                - bearerAuth: []
             summary: List enabled
             tags:
                 - auth
@@ -3124,18 +3109,6 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/Error'
                     description: Invalid request
-                "401":
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/Error'
-                    description: Unauthorized
-                "403":
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/Error'
-                    description: Forbidden
                 "429":
                     content:
                         application/json:
@@ -3148,9 +3121,6 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/Error'
                     description: Internal error
-            security:
-                - cookieAuth: []
-                - bearerAuth: []
             summary: Create begin
             tags:
                 - auth
@@ -3173,18 +3143,6 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/Error'
                     description: Invalid request
-                "401":
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/Error'
-                    description: Unauthorized
-                "403":
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/Error'
-                    description: Forbidden
                 "429":
                     content:
                         application/json:
@@ -3197,9 +3155,6 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/Error'
                     description: Internal error
-            security:
-                - cookieAuth: []
-                - bearerAuth: []
             summary: Create finish
             tags:
                 - auth
@@ -3315,6 +3270,9 @@ paths:
                                     type: string
                                 password:
                                     minLength: 8
+                                    type: string
+                                setup_token:
+                                    description: Required for the first account when DOCKFIN_SETUP_TOKEN is set.
                                     type: string
                             required:
                                 - email
@@ -6607,6 +6565,48 @@ paths:
                 - cookieAuth: []
                 - bearerAuth: []
             summary: Create lock
+            tags:
+                - env-vars
+    /api/v1/env-vars/{varID}/value:
+        get:
+            operationId: getApiV1EnvVarsVarIDValue
+            parameters:
+                - in: path
+                  name: varID
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                "401":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/Error'
+                    description: Unauthorized
+                "403":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/Error'
+                    description: Forbidden
+                "429":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/Error'
+                    description: Rate limit exceeded
+                "500":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/Error'
+                    description: Internal error
+            security:
+                - cookieAuth: []
+                - bearerAuth: []
+            summary: List value
             tags:
                 - env-vars
     /api/v1/environments/{envID}:
@@ -14348,6 +14348,48 @@ paths:
             summary: Shared env vars shared env var
             tags:
                 - shared-env-vars
+    /api/v1/shared-env-vars/{varID}/value:
+        get:
+            operationId: getApiV1SharedEnvVarsVarIDValue
+            parameters:
+                - in: path
+                  name: varID
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    description: OK
+                "401":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/Error'
+                    description: Unauthorized
+                "403":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/Error'
+                    description: Forbidden
+                "429":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/Error'
+                    description: Rate limit exceeded
+                "500":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/Error'
+                    description: Internal error
+            security:
+                - cookieAuth: []
+                - bearerAuth: []
+            summary: List value
+            tags:
+                - shared-env-vars
     /api/v1/tags/:
         get:
             operationId: getApiV1Tags
@@ -15466,18 +15508,6 @@ paths:
             responses:
                 "200":
                     description: OK
-                "401":
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/Error'
-                    description: Unauthorized
-                "403":
-                    content:
-                        application/json:
-                            schema:
-                                $ref: '#/components/schemas/Error'
-                    description: Forbidden
                 "429":
                     content:
                         application/json:
@@ -15490,9 +15520,6 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/Error'
                     description: Internal error
-            security:
-                - cookieAuth: []
-                - bearerAuth: []
             summary: List ready
             tags:
                 - api

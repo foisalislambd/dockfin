@@ -27,12 +27,15 @@ type DeployJob struct {
 
 // Queue is an in-process job queue backed by Postgres deployment rows.
 type Queue struct {
-	Store  *store.Store
-	SSH    *sshx.Pool
-	Hub    *ws.Hub
-	jobs   chan DeployJob
-	wg     sync.WaitGroup
-	cancel context.CancelFunc
+	Store   *store.Store
+	SSH     *sshx.Pool
+	Hub     *ws.Hub
+	jobs    chan DeployJob
+	wg      sync.WaitGroup
+	cancel  context.CancelFunc
+	mu      sync.Mutex
+	pending map[uuid.UUID]struct{}
+	started bool
 }
 
 func NewQueue(st *store.Store, sshPool *sshx.Pool, hub *ws.Hub, workers int) *Queue {
@@ -40,19 +43,31 @@ func NewQueue(st *store.Store, sshPool *sshx.Pool, hub *ws.Hub, workers int) *Qu
 		workers = 2
 	}
 	return &Queue{
-		Store: st,
-		SSH:   sshPool,
-		Hub:   hub,
-		jobs:  make(chan DeployJob, workers*64),
+		Store:   st,
+		SSH:     sshPool,
+		Hub:     hub,
+		jobs:    make(chan DeployJob, workers*64),
+		pending: map[uuid.UUID]struct{}{},
 	}
 }
 
 func (q *Queue) Start(ctx context.Context, workers int) {
+	q.mu.Lock()
+	if q.started {
+		q.mu.Unlock()
+		return
+	}
+	q.started = true
+	q.mu.Unlock()
 	ctx, q.cancel = context.WithCancel(ctx)
 	if workers < 1 {
 		workers = 2
 	}
 	q.reclaim(ctx)
+	// Periodically pick up queued deployments that never reached the
+	// channel (queue full, claim error, created while down) instead of
+	// stranding them until the next restart.
+	go q.reclaimLoop(ctx)
 	for i := 0; i < workers; i++ {
 		q.wg.Add(1)
 		go func() {
@@ -69,6 +84,37 @@ func (q *Queue) Start(ctx context.Context, workers int) {
 	}
 }
 
+func (q *Queue) reclaimLoop(ctx context.Context) {
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			q.reclaimQueued(ctx)
+		}
+	}
+}
+
+// reclaimQueued enqueues deployments still queued in Postgres. In-progress
+// rows are left alone here: another worker may legitimately be running them.
+func (q *Queue) reclaimQueued(ctx context.Context) {
+	rows, err := q.Store.ListQueuedDeployments(ctx, 200)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("reclaim queued deployments", "err", err)
+		}
+		return
+	}
+	for _, row := range rows {
+		if row.Status != "queued" {
+			continue
+		}
+		_ = q.Enqueue(DeployJob{DeploymentID: row.ID, TeamID: row.TeamID})
+	}
+}
+
 func (q *Queue) reclaim(ctx context.Context) {
 	rows, err := q.Store.ListQueuedDeployments(ctx, 200)
 	if err != nil {
@@ -81,13 +127,11 @@ func (q *Queue) reclaim(ctx context.Context) {
 			_ = q.markStatus(ctx, row.ID, "queued", "reclaimed after restart")
 		}
 		job := DeployJob{DeploymentID: row.ID, TeamID: row.TeamID}
-		select {
-		case q.jobs <- job:
-			slog.Info("reclaimed queued deployment", "id", row.ID)
-		default:
+		if err := q.enqueue(job, false); err != nil {
 			slog.Warn("queue full during reclaim", "id", row.ID)
 			return
 		}
+		slog.Info("reclaimed queued deployment", "id", row.ID)
 	}
 }
 
@@ -99,13 +143,41 @@ func (q *Queue) Stop() {
 }
 
 func (q *Queue) Enqueue(job DeployJob) error {
+	return q.enqueue(job, true)
+}
+
+func (q *Queue) enqueue(job DeployJob, failIfFull bool) error {
+	q.mu.Lock()
+	if q.pending == nil {
+		q.pending = map[uuid.UUID]struct{}{}
+	}
+	if _, dup := q.pending[job.DeploymentID]; dup {
+		q.mu.Unlock()
+		return nil
+	}
+	q.pending[job.DeploymentID] = struct{}{}
+	q.mu.Unlock()
 	select {
 	case q.jobs <- job:
 		return nil
 	default:
-		_ = q.markStatus(context.Background(), job.DeploymentID, "failed", "deploy queue full")
+		q.unpend(job.DeploymentID)
+		if failIfFull {
+			// Only fail a deployment that is still queued for this team:
+			// a duplicate enqueue must not overwrite a finished (or
+			// another team's) deployment.
+			if dep, err := q.Store.GetDeployment(context.Background(), job.TeamID, job.DeploymentID); err == nil && dep.Status == "queued" {
+				_ = q.markStatus(context.Background(), job.DeploymentID, "failed", "deploy queue full")
+			}
+		}
 		return errQueueFull
 	}
+}
+
+func (q *Queue) unpend(id uuid.UUID) {
+	q.mu.Lock()
+	delete(q.pending, id)
+	q.mu.Unlock()
 }
 
 var errQueueFull = errString("deploy queue full")
@@ -115,17 +187,32 @@ type errString string
 func (e errString) Error() string { return string(e) }
 
 func (q *Queue) handle(ctx context.Context, job DeployJob) {
+	defer q.unpend(job.DeploymentID)
+	defer func() {
+		// A poison deployment must not crash the process: on restart it
+		// would be reclaimed and crash-loop forever.
+		if rec := recover(); rec != nil {
+			slog.Error("deployment panic", "id", job.DeploymentID, "panic", rec)
+			_ = q.markStatus(context.Background(), job.DeploymentID, "failed", "internal error")
+		}
+	}()
 	dep, err := q.Store.GetDeployment(ctx, job.TeamID, job.DeploymentID)
 	if err != nil {
-		slog.Error("deployment not found", "id", job.DeploymentID, "err", err)
-		_ = q.markStatus(ctx, job.DeploymentID, "failed", "deployment not found")
+		// Do not mark failed: the job may carry the wrong team (marking
+		// would fail another tenant's deployment) or the DB may be
+		// briefly unavailable. A still-queued row is reclaimed later.
+		slog.Error("deployment lookup", "id", job.DeploymentID, "err", err)
 		return
 	}
 	if dep.Status == "cancelled" || dep.Status == "finished" || dep.Status == "failed" || dep.Status == "in_progress" {
 		return
 	}
 	claimed, err := q.Store.ClaimDeployment(ctx, job.TeamID, job.DeploymentID)
-	if err != nil || !claimed {
+	if err != nil {
+		slog.Error("claim deployment", "id", job.DeploymentID, "err", err)
+		return
+	}
+	if !claimed {
 		return
 	}
 	q.publish(job.DeploymentID, "status", "in_progress")
@@ -186,20 +273,33 @@ func (q *Queue) handle(ctx context.Context, job DeployJob) {
 	if app.IsBuildServerEnabled {
 		builds, err := q.Store.ListBuildServers(ctx, job.TeamID)
 		if err != nil {
-			slog.Warn("list build servers", "err", err)
-		} else if len(builds) > 0 {
+			_ = q.markStatus(ctx, job.DeploymentID, "failed", "list build servers: "+err.Error())
+			q.publish(job.DeploymentID, "status", "failed")
+			return
+		}
+		if len(builds) > 0 {
 			bs := builds[0]
 			buildServer = &bs
 			slog.Info("using build server for deployment", "deployment", job.DeploymentID, "build_server", bs.Name, "id", bs.ID)
 			_ = q.Store.SetDeploymentBuildServer(ctx, job.DeploymentID, &bs.ID)
-			if bs.PrivateKeyID != nil {
-				benc, err := q.Store.GetPrivateKeyMaterial(ctx, job.TeamID, *bs.PrivateKeyID)
-				if err == nil {
-					if bp, err := q.Store.Box.DecryptString(benc); err == nil {
-						buildKey = []byte(bp)
-					}
-				}
+			if bs.PrivateKeyID == nil {
+				_ = q.markStatus(ctx, job.DeploymentID, "failed", "build server has no private key")
+				q.publish(job.DeploymentID, "status", "failed")
+				return
 			}
+			benc, err := q.Store.GetPrivateKeyMaterial(ctx, job.TeamID, *bs.PrivateKeyID)
+			if err != nil {
+				_ = q.markStatus(ctx, job.DeploymentID, "failed", err.Error())
+				q.publish(job.DeploymentID, "status", "failed")
+				return
+			}
+			bp, err := q.Store.Box.DecryptString(benc)
+			if err != nil {
+				_ = q.markStatus(ctx, job.DeploymentID, "failed", "decrypt build server key")
+				q.publish(job.DeploymentID, "status", "failed")
+				return
+			}
+			buildKey = []byte(bp)
 		} else {
 			slog.Warn("build server enabled but none configured", "app", app.ID)
 		}
@@ -220,12 +320,18 @@ func (q *Queue) handle(ctx context.Context, job DeployJob) {
 	gitBranch := app.GitBranch
 	previewFQDN := ""
 	if dep.PullRequestID > 0 {
-		if preview, err := q.Store.GetPreviewByPR(ctx, job.TeamID, app.ID, dep.PullRequestID); err == nil {
-			if preview.GitBranch != "" {
-				gitBranch = preview.GitBranch
-			}
-			previewFQDN = preview.FQDN
+		preview, err := q.Store.GetPreviewByPR(ctx, job.TeamID, app.ID, dep.PullRequestID)
+		if err != nil {
+			// Fail closed: falling back to the app branch/FQDN would
+			// deploy a pull-request job over production.
+			_ = q.markStatus(ctx, job.DeploymentID, "failed", "preview lookup: "+err.Error())
+			q.publish(job.DeploymentID, "status", "failed")
+			return
 		}
+		if preview.GitBranch != "" {
+			gitBranch = preview.GitBranch
+		}
+		previewFQDN = preview.FQDN
 	}
 
 	err = pipe.Run(ctx, deploy.Request{
@@ -313,7 +419,13 @@ func (q *Queue) handleService(ctx context.Context, job DeployJob, dep *store.Dep
 	case svc.ServerID != nil:
 		serverID = *svc.ServerID
 		if svc.DestinationID != nil {
-			dest, _ = q.Store.GetDestination(ctx, job.TeamID, *svc.DestinationID)
+			var err error
+			dest, err = q.Store.GetDestination(ctx, job.TeamID, *svc.DestinationID)
+			if err != nil {
+				_ = q.markStatus(ctx, job.DeploymentID, "failed", err.Error())
+				q.publish(job.DeploymentID, "status", "failed")
+				return
+			}
 		}
 	case svc.DestinationID != nil:
 		var err error
@@ -437,7 +549,11 @@ func (q *Queue) notifyDeploy(ctx context.Context, teamID uuid.UUID, appName, sta
 }
 
 func (q *Queue) markStatus(ctx context.Context, id uuid.UUID, status, msg string) error {
+	if ctx.Err() != nil {
+		ctx = context.Background()
+	}
 	err := q.Store.SetDeploymentStatus(ctx, id, status, msg)
+	msg = redact.Secrets(msg)
 	if q.Hub != nil {
 		line := "status: " + status
 		if strings.TrimSpace(msg) != "" {

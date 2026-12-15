@@ -48,6 +48,10 @@ func (a *API) handleRestoreApplicationBackup(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	teamID := currentTeamID(r)
+	if err := a.requireManageAccess(r, "application", id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	app, err := a.Store.GetApplication(r.Context(), teamID, id)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -127,6 +131,17 @@ func (a *API) handleCloneApplication(w http.ResponseWriter, r *http.Request) {
 		}
 		envID = &eid
 	}
+	// Cloning copies env vars/secrets and tasks; manage grant required.
+	if err := a.requireManageAccess(r, "application", id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if envID != nil {
+		if err := a.requireResourceAccess(r, "environment", *envID, true, false); err != nil {
+			mapStoreErr(w, err)
+			return
+		}
+	}
 	created, err := a.Store.CloneApplication(r.Context(), teamID, id, body.Name, envID)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -180,6 +195,10 @@ func (a *API) handleManualPreviewDeploy(w http.ResponseWriter, r *http.Request) 
 		mapStoreErr(w, err)
 		return
 	}
+	if !a.claimDomains(w, r, teamID, "preview", preview.ID, preview.FQDN) {
+		_ = a.Store.DeletePreview(r.Context(), teamID, id, body.PullRequestID)
+		return
+	}
 	_ = a.syncManagedDNS(r.Context(), teamID, "application_preview", preview.ID, dnsHostList(preview.FQDN), a.resolveAppServerID(r.Context(), app))
 	if app.DestinationID == nil {
 		writeError(w, http.StatusBadRequest, "application has no destination")
@@ -208,6 +227,10 @@ func (a *API) handleManualPreviewDeploy(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *API) handleStopAndCleanupApplication(w http.ResponseWriter, r *http.Request) {
+	// Cleanup prunes images/build cache for the whole server.
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "appID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")

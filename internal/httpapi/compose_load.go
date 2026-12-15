@@ -152,13 +152,11 @@ func (a *API) loadApplicationCompose(r *http.Request, teamID uuid.UUID, app *sto
 
 	rel := services.JoinBaseAndComposePath(app.BaseDirectory, loc)
 	relFS := strings.TrimPrefix(rel, "/")
-	full := filepath.Join(tmp, filepath.FromSlash(relFS))
-	rawBytes, err := os.ReadFile(full)
+	rawBytes, err := readFileWithinClone(tmp, relFS)
 	if err != nil {
 		// Fallback: try location alone under repo root (ignore base if file missing).
 		alt := strings.TrimPrefix(services.NormalizeComposeLocation(loc), "/")
-		altFull := filepath.Join(tmp, filepath.FromSlash(alt))
-		rawBytes, err = os.ReadFile(altFull)
+		rawBytes, err = readFileWithinClone(tmp, alt)
 		if err != nil {
 			return nil, fmt.Errorf("read compose %s: %w", rel, err)
 		}
@@ -405,4 +403,36 @@ func (a *API) ensureApplicationComposeEnv(ctx context.Context, teamID, appID uui
 		return
 	}
 	a.syncResourceCoolifyEnv(ctx, teamID, "application", app.ID, raw, prepared, fullEnv)
+}
+
+const maxComposeFileBytes = 1 << 20
+
+// readFileWithinClone reads a file from a freshly cloned repository without
+// following symlinks out of the clone. A repository can contain a compose
+// file that is a symlink to e.g. /proc/self/environ; following it would
+// return control-plane secrets to whoever can load compose for the app.
+func readFileWithinClone(root, rel string) ([]byte, error) {
+	rootResolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	full := filepath.Join(rootResolved, filepath.FromSlash(rel))
+	resolved, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return nil, err
+	}
+	if resolved != rootResolved && !strings.HasPrefix(resolved, rootResolved+string(filepath.Separator)) {
+		return nil, fmt.Errorf("compose path escapes the repository")
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("compose path is not a regular file")
+	}
+	if info.Size() > maxComposeFileBytes {
+		return nil, fmt.Errorf("compose file is too large")
+	}
+	return os.ReadFile(resolved)
 }

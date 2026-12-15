@@ -22,10 +22,10 @@ func FuzzVerifyGitHubSignature(f *testing.F) {
 		mac.Write(body)
 		want := hex.EncodeToString(mac.Sum(nil))
 		got := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(header)), "sha256=")
-		if ok && !hmac.Equal([]byte(want), []byte(got)) {
+		if ok && (secret == "" || !hmac.Equal([]byte(want), []byte(got))) {
 			t.Fatalf("accepted %q for %q", header, want)
 		}
-		if hmac.Equal([]byte(want), []byte(got)) && header != "" && !ok && len(want) == len(got) {
+		if secret != "" && hmac.Equal([]byte(want), []byte(got)) && header != "" && !ok && len(want) == len(got) {
 			t.Fatalf("rejected a matching signature %q", header)
 		}
 	})

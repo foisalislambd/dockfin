@@ -5,7 +5,6 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 const MaxFileBytes = 512 * 1024
@@ -31,6 +30,11 @@ func CleanPath(p string) (string, error) {
 	if !strings.HasPrefix(p, "/") {
 		return "", fmt.Errorf("path must be absolute")
 	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid path")
+		}
+	}
 	cleaned := path.Clean(p)
 	if cleaned != p && !(p == "/" && cleaned == "/") {
 		// path.Clean drops a trailing slash. Allow "/tmp/" → "/tmp" except root.
@@ -38,8 +42,10 @@ func CleanPath(p string) (string, error) {
 			return "", fmt.Errorf("invalid path")
 		}
 	}
-	if strings.Contains(cleaned, "..") {
-		return "", fmt.Errorf("invalid path")
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid path")
+		}
 	}
 	return cleaned, nil
 }
@@ -50,8 +56,11 @@ func ValidContainerName(name string) bool {
 		return false
 	}
 	for i, r := range name {
-		ok := unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '.' || r == '-'
-		if !ok || (i == 0 && !unicode.IsLetter(r) && !unicode.IsDigit(r)) {
+		// Docker container names are ASCII; unicode letters only create
+		// confusable names the daemon will reject anyway.
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '_' || r == '.' || r == '-'
+		if !ok || (i == 0 && !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9')) {
 			return false
 		}
 	}
@@ -141,8 +150,14 @@ func ParseStatLines(out string) []Entry {
 			continue
 		}
 		full := parts[3]
-		size, _ := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-		mod, _ := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+		if !strings.HasPrefix(full, "/") {
+			continue // filename with a newline can forge extra stat lines
+		}
+		size, err1 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+		mod, err2 := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+		if err1 != nil || err2 != nil || size < 0 {
+			continue
+		}
 		entries = append(entries, Entry{
 			Name:    path.Base(full),
 			Path:    full,

@@ -15,9 +15,11 @@ export function DeployLogPanel({
   className = '',
 }: Props) {
   const ref = useRef<HTMLPreElement>(null)
+  const stickRef = useRef(true)
 
   useEffect(() => {
-    if (ref.current) ref.current.scrollTop = ref.current.scrollHeight
+    const el = ref.current
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight
   }, [lines])
 
   return (
@@ -38,6 +40,10 @@ export function DeployLogPanel({
       </div>
       <pre
         ref={ref}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+        }}
         className="log-scrollbar min-w-0 max-h-[min(28rem,55vh)] min-h-[12rem] overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-all p-4 font-mono text-[12px] leading-relaxed text-gray-200"
       >
         {lines.length ? lines.join('\n') : emptyHint}

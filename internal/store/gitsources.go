@@ -76,6 +76,29 @@ func scanGitSource(scan func(dest ...any) error) (*GitSource, error) {
 	return &gs, nil
 }
 
+// checkAppIDUnique rejects a GitHub App ID already registered by another
+// source. Webhook routing looks sources up by app_id alone, so a duplicate
+// (e.g. an attacker registering a victim's app_id with their own key) would
+// misroute or DoS the victim's webhooks.
+func (s *Store) checkAppIDUnique(ctx context.Context, appID string, excludeID uuid.UUID) error {
+	appID = strings.TrimSpace(appID)
+	if appID == "" || appID == "0" {
+		return nil
+	}
+	var n int
+	err := s.Pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM git_sources
+		WHERE app_id=$1 AND is_public=FALSE AND id <> $2
+	`, appID, excludeID).Scan(&n)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
 func (s *Store) CreateGitSource(ctx context.Context, teamID uuid.UUID, provider, name, organization, appID, clientID, clientSecretEnc, privateKeyEnc, webhookSecretEnc, htmlURL, apiURL, customUser string, customPort int) (*GitSource, error) {
 	if provider == "" {
 		provider = "github"
@@ -91,6 +114,12 @@ func (s *Store) CreateGitSource(ctx context.Context, teamID uuid.UUID, provider,
 	}
 	if customPort == 0 {
 		customPort = 22
+	}
+	if customPort < 1 || customPort > 65535 {
+		return nil, errors.New("custom_port out of range")
+	}
+	if err := s.checkAppIDUnique(ctx, appID, uuid.Nil); err != nil {
+		return nil, err
 	}
 	var id uuid.UUID
 	err := s.Pool.QueryRow(ctx, `
@@ -230,6 +259,12 @@ func (s *Store) UpdateGitSource(ctx context.Context, teamID, id uuid.UUID, in Up
 	if in.IsSystemWide != nil {
 		isSystemWide = *in.IsSystemWide
 	}
+	if customPort < 1 || customPort > 65535 {
+		return nil, errors.New("custom_port out of range")
+	}
+	if err := s.checkAppIDUnique(ctx, appID, id); err != nil {
+		return nil, err
+	}
 
 	tag, err := s.Pool.Exec(ctx, `
 		UPDATE git_sources SET
@@ -286,6 +321,9 @@ func (s *Store) UpdateGitSourceInstallation(ctx context.Context, teamID, id uuid
 }
 
 func (s *Store) ApplyManifestCredentials(ctx context.Context, teamID, id uuid.UUID, appID, slug, clientID, clientSecretEnc, privateKeyEnc, webhookSecretEnc string) error {
+	if err := s.checkAppIDUnique(ctx, appID, id); err != nil {
+		return err
+	}
 	tag, err := s.Pool.Exec(ctx, `
 		UPDATE git_sources SET
 			app_id=$3, name=COALESCE(NULLIF($4,''), name), client_id=$5,
@@ -314,8 +352,8 @@ func (s *Store) ListAppsUsingGitSource(ctx context.Context, teamID, id uuid.UUID
 	rows, err := s.Pool.Query(ctx, `
 		SELECT a.id, a.name, a.environment_id, e.project_id, p.name, e.name, a.build_pack
 		FROM applications a
-		JOIN environments e ON e.id = a.environment_id
-		JOIN projects p ON p.id = e.project_id
+		JOIN environments e ON e.id = a.environment_id AND e.team_id = a.team_id
+		JOIN projects p ON p.id = e.project_id AND p.team_id = a.team_id
 		WHERE a.team_id=$1 AND a.git_source_id=$2
 		ORDER BY p.name, e.name, a.name
 	`, teamID, id)
@@ -335,19 +373,21 @@ func (s *Store) ListAppsUsingGitSource(ctx context.Context, teamID, id uuid.UUID
 }
 
 func (s *Store) DeleteGitSource(ctx context.Context, teamID, id uuid.UUID) error {
-	n, err := s.CountAppsUsingGitSource(ctx, teamID, id)
-	if err != nil {
-		return err
-	}
-	if n > 0 {
-		return ErrConflict
-	}
-	tag, err := s.Pool.Exec(ctx, `DELETE FROM git_sources WHERE id=$1 AND team_id=$2`, id, teamID)
+	// Atomic: refuse while applications reference the source (no
+	// check-then-delete race with a concurrent app creation).
+	tag, err := s.Pool.Exec(ctx, `
+		DELETE FROM git_sources
+		WHERE id=$1 AND team_id=$2
+		  AND NOT EXISTS (SELECT 1 FROM applications WHERE git_source_id=$1)
+	`, id, teamID)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+		if _, err := s.GetGitSource(ctx, teamID, id); err != nil {
+			return err
+		}
+		return ErrConflict
 	}
 	return nil
 }
@@ -452,12 +492,23 @@ func (s *Store) GetGitSourceByInstallation(ctx context.Context, appID, installat
 }
 
 func (s *Store) SaveGitSetupState(ctx context.Context, state string, teamID, sourceID uuid.UUID, expires time.Time) error {
-	_, err := s.Pool.Exec(ctx, `
+	if err := verifyOwned(ctx, s.Pool, "git_sources", teamID, sourceID); err != nil {
+		return err
+	}
+	// Never rebind an existing state to another team/source, and store
+	// only its hash (the state is a bearer nonce for the install callback).
+	tag, err := s.Pool.Exec(ctx, `
 		INSERT INTO git_source_setup_states (state, team_id, source_id, expires_at)
 		VALUES ($1,$2,$3,$4)
-		ON CONFLICT (state) DO UPDATE SET team_id=EXCLUDED.team_id, source_id=EXCLUDED.source_id, expires_at=EXCLUDED.expires_at
-	`, state, teamID, sourceID, expires)
-	return err
+		ON CONFLICT (state) DO NOTHING
+	`, HashToken(state), teamID, sourceID, expires)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 func (s *Store) ConsumeGitSetupState(ctx context.Context, state string) (teamID, sourceID uuid.UUID, err error) {
@@ -465,7 +516,7 @@ func (s *Store) ConsumeGitSetupState(ctx context.Context, state string) (teamID,
 		DELETE FROM git_source_setup_states
 		WHERE state=$1 AND expires_at > NOW()
 		RETURNING team_id, source_id
-	`, state).Scan(&teamID, &sourceID)
+	`, HashToken(state)).Scan(&teamID, &sourceID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return uuid.Nil, uuid.Nil, ErrNotFound
 	}

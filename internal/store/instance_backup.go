@@ -106,8 +106,8 @@ func (s *Store) UpdateInstanceBackupConfig(ctx context.Context, patch InstanceBa
 		cur.Frequency = f
 	}
 	if patch.Retention != nil {
-		if *patch.Retention < 0 {
-			return nil, fmt.Errorf("%w: retention must be >= 0", ErrConflict)
+		if *patch.Retention < 0 || *patch.Retention > 3650 {
+			return nil, fmt.Errorf("%w: retention out of range", ErrConflict)
 		}
 		cur.Retention = *patch.Retention
 	}
@@ -143,9 +143,7 @@ func (s *Store) UpdateInstanceBackupConfig(ctx context.Context, patch InstanceBa
 }
 
 func (s *Store) ListInstanceBackupExecutions(ctx context.Context, limit int) ([]BackupExecution, error) {
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = clampListLimit(limit, 50, 200)
 	rows, err := s.Pool.Query(ctx, `
 		SELECT id, team_id, scheduled_backup_id, resource_type, resource_id, status, size_bytes, filename,
 			COALESCE(s3_uploaded,FALSE), COALESCE(s3_key,''), error_message, started_at, finished_at

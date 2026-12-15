@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
 	"strconv"
@@ -107,12 +108,40 @@ func portsMappingArgs(app *store.Application) []string {
 		return r == ',' || r == ' ' || r == ';'
 	}) {
 		part = strings.TrimSpace(part)
-		if part == "" || !strings.Contains(part, ":") {
+		if part == "" || !validPortMapping(part) {
 			continue
 		}
 		args = append(args, "-p", part)
 	}
 	return args
+}
+
+// validPortMapping accepts [ip:]host:container[/tcp|/udp] with real ports.
+func validPortMapping(part string) bool {
+	if i := strings.LastIndex(part, "/"); i >= 0 {
+		proto := part[i+1:]
+		if proto != "tcp" && proto != "udp" && proto != "sctp" {
+			return false
+		}
+		part = part[:i]
+	}
+	fields := strings.Split(part, ":")
+	if len(fields) < 2 || len(fields) > 3 {
+		return false
+	}
+	if len(fields) == 3 && net.ParseIP(fields[0]) == nil {
+		return false
+	}
+	for _, f := range fields[len(fields)-2:] {
+		if f == "" {
+			continue // ":80" = random host port
+		}
+		n, err := strconv.Atoi(f)
+		if err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
 }
 
 func networkAliasArgs(app *store.Application, network string) []string {
@@ -127,8 +156,8 @@ func networkAliasArgs(app *store.Application, network string) []string {
 	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == ' ' || r == ';'
 	}) {
-		part = strings.TrimSpace(part)
-		if part == "" {
+		part = strings.ToLower(strings.TrimSpace(part))
+		if part == "" || !validNetworkAlias(part) {
 			continue
 		}
 		args = append(args, "--network-alias", part)
@@ -136,7 +165,31 @@ func networkAliasArgs(app *store.Application, network string) []string {
 	return args
 }
 
+// validNetworkAlias: an alias is a DNS name on the shared proxy network.
+// Reserved names would hijack the panel/proxy/maintenance DNS for every
+// other container on that network.
+func validNetworkAlias(alias string) bool {
+	switch alias {
+	case "dockfin", "dockfin-proxy", "dockfin-maintenance", "dockfin-buildkit",
+		"traefik", "caddy", "localhost":
+		return false
+	}
+	if isDockfinUUIDName(alias) || len(alias) > 63 {
+		return false
+	}
+	for i, r := range alias {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_'
+		if !ok || (i == 0 && r == '-') || (i == len(alias)-1 && r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *Pipeline) dockerRunBaseArgs(ctx context.Context, client *ssh.Client, req Request) ([]string, error) {
+	if req.Destination == nil || req.Destination.Network == "" {
+		return nil, fmt.Errorf("destination network is required")
+	}
 	args := []string{
 		"--restart", restartPolicy(req.App),
 		"--network", req.Destination.Network,
@@ -156,7 +209,11 @@ func (p *Pipeline) dockerRunBaseArgs(ctx context.Context, client *ssh.Client, re
 		return nil, err
 	}
 	args = append(args, envArgs...)
-	args = append(args, p.customDockerRunArgs(req.App)...)
+	custom, err := p.customDockerRunArgs(req.App)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, custom...)
 	return args, nil
 }
 
@@ -194,10 +251,13 @@ func (p *Pipeline) pruneOldImages(client *ssh.Client, appID string, keep int) {
 	if keep <= 0 || client == nil || appID == "" {
 		return
 	}
-	prefix := "dockfin/" + appID
+	// Images are tagged dockfin/<id>:latest, so old builds are dangling and
+	// a repository-prefix listing never sees them. Builds carry a
+	// dockfin.app=<id> label; prune by that, newest first, keeping N.
+	// The label value is a uuid from the store, quoted regardless.
 	cmd := fmt.Sprintf(
-		`docker images --format '{{.ID}} {{.CreatedAt}}' %s 2>/dev/null | awk 'NR>%d {print $1}' | xargs -r docker rmi -f 2>/dev/null || true`,
-		shellSingleQuote(prefix), keep,
+		`docker images --filter %s --format '{{.ID}}' 2>/dev/null | awk '!seen[$0]++' | awk 'NR>%d {print $1}' | xargs -r docker rmi 2>/dev/null || true`,
+		shellSingleQuote("label=dockfin.app="+appID), keep,
 	)
 	_, _, _ = sshx.Run(client, cmd)
 }
@@ -208,6 +268,9 @@ func buildStaticDockerfile(app *store.Application) (dockerfile, nginxConf string
 		pub = "."
 	}
 	pub = strings.TrimPrefix(pub, "/")
+	if !validPublishDir(pub) {
+		pub = "."
+	}
 
 	nginx := strings.TrimSpace(app.CustomNginxConfiguration)
 	if nginx == "" {
@@ -215,11 +278,17 @@ func buildStaticDockerfile(app *store.Application) (dockerfile, nginxConf string
 		if app.IsSPA {
 			tryFiles = "try_files $uri $uri/ /index.html;"
 		}
+		// Deny dotfiles: publishing "." copies the whole repo (including
+		// .git and .env) into the image; they must never be served.
 		nginx = fmt.Sprintf(`server {
     listen 80;
     server_name _;
     root /usr/share/nginx/html;
     index index.html;
+    location ~ /\. {
+        deny all;
+        return 404;
+    }
     location / {
         %s
     }
@@ -232,6 +301,24 @@ COPY nginx.dockfin.conf /etc/nginx/conf.d/default.conf
 EXPOSE 80
 `, pub)
 	return dockerfile, nginx
+}
+
+// validPublishDir keeps the COPY source inside the build context and out of
+// Dockerfile syntax (a newline in the publish directory is Dockerfile
+// injection at build time).
+func validPublishDir(pub string) bool {
+	if pub == "." {
+		return true
+	}
+	if pub == "" || strings.HasPrefix(pub, "-") || strings.ContainsAny(pub, " \t\r\n\"'`$") {
+		return false
+	}
+	for _, seg := range strings.Split(pub, "/") {
+		if seg == ".." || seg == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func railpackCommandEnv(app *store.Application) string {
@@ -299,7 +386,9 @@ func (p *Pipeline) dockerBuildSecretArgs(ctx context.Context, req Request) (flag
 		apply(true)
 	}
 	projectID, envID, serverID := p.envScopeIDs(ctx, req)
-	p.Store.ApplySharedRefs(ctx, req.TeamID, projectID, envID, serverID, values, literal)
+	if err := p.Store.ApplySharedRefsErr(ctx, req.TeamID, projectID, envID, serverID, values, literal); err != nil {
+		return nil, nil, err
+	}
 	if err := p.Store.ApplyRemoteSecrets(ctx, req.TeamID, "application", req.App.ID, values, literal); err != nil {
 		return nil, nil, err
 	}
@@ -309,6 +398,9 @@ func (p *Pipeline) dockerBuildSecretArgs(ctx context.Context, req Request) (flag
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
+		if !validEnvKey(key) {
+			return nil, nil, fmt.Errorf("invalid build secret name %q", key)
+		}
 		envName := "DOCKFIN_SECRET_" + key
 		exports = append(exports, fmt.Sprintf("export %s=%s", envName, shellSingleQuote(values[key])))
 		flags = append(flags, "--secret", fmt.Sprintf("id=%s,env=%s", key, envName))
@@ -339,8 +431,12 @@ func (p *Pipeline) runSwarmService(ctx context.Context, client *ssh.Client, req 
 		"--with-registry-auth",
 	}
 	if req.App != nil {
-		if c := strings.TrimSpace(req.App.SwarmPlacementConstraints); c != "" {
-			args = append(args, "--constraint", c)
+		for _, c := range strings.FieldsFunc(req.App.SwarmPlacementConstraints, func(r rune) bool {
+			return r == ',' || r == '\n' || r == ';'
+		}) {
+			if c = strings.TrimSpace(c); c != "" {
+				args = append(args, "--constraint", c)
+			}
 		}
 		if req.App.IsSwarmOnlyWorkerNodes {
 			args = append(args, "--constraint", "node.role==worker")
@@ -349,7 +445,7 @@ func (p *Pipeline) runSwarmService(ctx context.Context, client *ssh.Client, req 
 			return r == ',' || r == ' ' || r == ';'
 		}) {
 			part = strings.TrimSpace(part)
-			if part == "" || !strings.Contains(part, ":") {
+			if part == "" || !validPortMapping(part) {
 				continue
 			}
 			args = append(args, "--publish", part)
@@ -375,13 +471,26 @@ func (p *Pipeline) runSwarmService(ctx context.Context, client *ssh.Client, req 
 		}
 		args = append(args, "--mount", fmt.Sprintf("type=bind,source=%s,destination=%s", host, contPath))
 	}
-	args = append(args, p.limitArgs(req.App)...)
+	// docker service create uses --limit-memory/--limit-cpu, not the
+	// docker run spellings --memory/--cpus (which it rejects).
+	for _, a := range p.limitArgs(req.App) {
+		switch a {
+		case "--memory":
+			a = "--limit-memory"
+		case "--cpus":
+			a = "--limit-cpu"
+		}
+		args = append(args, a)
+	}
 	envArgs, err := p.runtimeEnvArgs(ctx, req)
 	if err != nil {
 		return err
 	}
 	args = append(args, envArgs...)
-	labelArgs := p.proxyLabelArgsReq(req)
+	labelArgs, err := p.proxyLabelArgsReqE(req)
+	if err != nil {
+		return err
+	}
 	for i := 0; i < len(labelArgs); i++ {
 		if labelArgs[i] == "-l" && i+1 < len(labelArgs) {
 			args = append(args, "--label", labelArgs[i+1])

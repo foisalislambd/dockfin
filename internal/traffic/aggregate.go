@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -102,7 +103,7 @@ func ApplyIPMode(client, mode string) string {
 	case "off":
 		return ""
 	case "full":
-		return client
+		return cleanIP(client)
 	default:
 		return anonymize(client)
 	}
@@ -169,11 +170,17 @@ func normalizeHost(host string) string {
 	if i := strings.IndexAny(host, "/?#"); i >= 0 {
 		host = host[:i]
 	}
+	// Drop any userinfo first (before port splitting, which would otherwise
+	// read "user" as the host) so credentials are never stored.
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
+	}
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
 	host = strings.Trim(host, "[]")
-	if host == "" || len(host) > 253 || strings.ContainsAny(host, " \t\r\n") {
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 || strings.ContainsAny(host, " \t\r\n\x00") {
 		return ""
 	}
 	return host
@@ -181,6 +188,13 @@ func normalizeHost(host string) string {
 
 func normalizePath(p string) string {
 	p = strings.TrimSpace(p)
+	// Strip control characters so a path cannot inject log lines.
+	p = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, p)
 	if i := strings.IndexAny(p, "?#"); i >= 0 {
 		p = p[:i]
 	}
@@ -192,6 +206,9 @@ func normalizePath(p string) string {
 	}
 	if len(p) > maxPathLen {
 		p = p[:maxPathLen]
+		for len(p) > 0 && !utf8.ValidString(p) {
+			p = p[:len(p)-1]
+		}
 	}
 	return p
 }

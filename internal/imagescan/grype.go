@@ -3,6 +3,7 @@ package imagescan
 import (
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -100,13 +101,50 @@ func trim(s string, n int) string {
 
 var imageRefPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,253}$`)
 
-// ValidImageRef rejects shell metacharacters in an image reference.
+// ValidImageRef rejects shell metacharacters and scheme-like references in an
+// image reference. A first segment with a colon must be host:port with a
+// numeric port, so syft source schemes such as dir:/etc or file:/secret are
+// not accepted as images; empty segments and empty tags are refused too.
 func ValidImageRef(ref string) bool {
 	ref = strings.TrimSpace(ref)
-	if ref == "" || strings.Contains(ref, "..") {
+	if ref == "" || strings.Contains(ref, "..") || !imageRefPattern.MatchString(ref) {
 		return false
 	}
-	return imageRefPattern.MatchString(ref)
+	name := ref
+	if i := strings.Index(ref, "@"); i >= 0 {
+		if strings.Contains(ref[i+1:], "@") || !validDigest(ref[i+1:]) {
+			return false
+		}
+		name = ref[:i]
+	}
+	if i := strings.LastIndex(name, ":"); i > strings.LastIndex(name, "/") {
+		if !validTag.MatchString(name[i+1:]) {
+			return false
+		}
+		name = name[:i]
+	}
+	if name == "" {
+		return false
+	}
+	for i, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." {
+			return false
+		}
+		if strings.Contains(seg, ":") {
+			if i != 0 {
+				return false
+			}
+			host, port, ok := strings.Cut(seg, ":")
+			if !ok || host == "" || strings.Contains(port, ":") {
+				return false
+			}
+			n, err := strconv.Atoi(port)
+			if err != nil || n < 1 || n > 65535 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 var composeImage = regexp.MustCompile(`(?m)^\s*image:\s*['"]?([^\s'"#]+)`)

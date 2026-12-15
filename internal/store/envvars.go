@@ -19,6 +19,7 @@ type EnvVar struct {
 	ResourceID    uuid.UUID `json:"resource_id"`
 	Key           string    `json:"key"`
 	Value         string    `json:"value,omitempty"`
+	HasValue      bool      `json:"has_value"`
 	IsPreview     bool      `json:"is_preview"`
 	IsRuntime     bool      `json:"is_runtime"`
 	IsBuildtime   bool      `json:"is_buildtime"`
@@ -37,6 +38,7 @@ type SharedEnvVar struct {
 	ScopeID   *uuid.UUID `json:"scope_id"`
 	Key       string     `json:"key"`
 	Value     string     `json:"value,omitempty"`
+	HasValue  bool       `json:"has_value"`
 	IsLiteral bool       `json:"is_literal"`
 	CreatedAt time.Time  `json:"created_at"`
 }
@@ -61,16 +63,43 @@ func (s *Store) ListEnvVars(ctx context.Context, teamID uuid.UUID, resourceType 
 			&v.IsPreview, &v.IsRuntime, &v.IsBuildtime, &v.IsLiteral, &v.IsMultiline, &v.IsLocked, &v.IsBuildSecret, &v.Comment, &v.CreatedAt); err != nil {
 			return nil, err
 		}
+		plain, err := s.decryptString(enc)
+		if err != nil {
+			return nil, err
+		}
+		v.HasValue = strings.TrimSpace(plain) != ""
 		if reveal {
-			plain, err := s.Box.DecryptString(enc)
-			if err != nil {
-				return nil, err
-			}
 			v.Value = plain
 		}
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// GetEnvVar returns one variable with its decrypted value. Callers must
+// authorize (manage access) and must not echo locked values.
+func (s *Store) GetEnvVar(ctx context.Context, teamID, id uuid.UUID) (*EnvVar, error) {
+	var v EnvVar
+	var enc string
+	err := s.Pool.QueryRow(ctx, `
+		SELECT id, team_id, resource_type, resource_id, key, value_enc, is_preview, is_runtime, is_buildtime, is_literal, is_multiline, is_shown_once,
+			COALESCE(is_build_secret, FALSE), comment, created_at
+		FROM environment_variables WHERE team_id=$1 AND id=$2
+	`, teamID, id).Scan(&v.ID, &v.TeamID, &v.ResourceType, &v.ResourceID, &v.Key, &enc,
+		&v.IsPreview, &v.IsRuntime, &v.IsBuildtime, &v.IsLiteral, &v.IsMultiline, &v.IsLocked, &v.IsBuildSecret, &v.Comment, &v.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	plain, err := s.decryptString(enc)
+	if err != nil {
+		return nil, err
+	}
+	v.Value = plain
+	v.HasValue = strings.TrimSpace(plain) != ""
+	return &v, nil
 }
 
 type UpsertEnvVarInput struct {
@@ -92,6 +121,11 @@ type UpsertEnvVarInput struct {
 var ErrEnvLocked = errors.New("environment variable is locked")
 
 func (s *Store) UpsertEnvVar(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, in UpsertEnvVarInput) (*EnvVar, error) {
+	// The resource must belong to this team; otherwise a caller could plant
+	// variables on (or block keys of) another team's resource.
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, resourceID); err != nil {
+		return nil, err
+	}
 	var locked bool
 	err := s.Pool.QueryRow(ctx, `
 		SELECT is_shown_once FROM environment_variables
@@ -105,7 +139,7 @@ func (s *Store) UpsertEnvVar(ctx context.Context, teamID uuid.UUID, resourceType
 		return nil, ErrEnvLocked
 	}
 
-	enc, err := s.Box.EncryptString(in.Value)
+	enc, err := s.encryptString(in.Value)
 	if err != nil {
 		return nil, err
 	}
@@ -129,18 +163,24 @@ func (s *Store) UpsertEnvVar(ctx context.Context, teamID uuid.UUID, resourceType
 		    is_build_secret=CASE WHEN environment_variables.is_shown_once AND NOT $15 THEN environment_variables.is_build_secret ELSE EXCLUDED.is_build_secret END,
 		    comment=CASE WHEN environment_variables.is_shown_once AND NOT $15 THEN environment_variables.comment ELSE EXCLUDED.comment END,
 		    updated_at=NOW()
+		WHERE environment_variables.team_id = EXCLUDED.team_id
 		RETURNING id, team_id, resource_type, resource_id, key, value_enc, is_preview, is_runtime, is_buildtime, is_literal, is_multiline, is_shown_once, COALESCE(is_build_secret, FALSE), comment, created_at
 	`, teamID, resourceType, resourceID, in.Key, enc, in.IsPreview, in.Runtime, in.Buildtime, in.Literal, in.Multiline, in.Locked, in.IsBuildSecret, in.Comment, in.KeepValue, bypass).Scan(
 		&v.ID, &v.TeamID, &v.ResourceType, &v.ResourceID, &v.Key, &encOut, &v.IsPreview, &v.IsRuntime, &v.IsBuildtime, &v.IsLiteral, &v.IsMultiline, &v.IsLocked, &v.IsBuildSecret, &v.Comment, &v.CreatedAt,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Conflict row belongs to another team.
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	if plain, derr := s.Box.DecryptString(encOut); derr == nil {
-		v.Value = plain
-	} else {
-		v.Value = in.Value
+	plain, derr := s.decryptString(encOut)
+	if derr != nil {
+		return nil, derr
 	}
+	v.Value = plain
+	v.HasValue = strings.TrimSpace(plain) != ""
 	return &v, nil
 }
 
@@ -171,9 +211,12 @@ func (s *Store) SetEnvVarLocked(ctx context.Context, teamID, id uuid.UUID, locke
 	if err != nil {
 		return nil, err
 	}
-	if plain, derr := s.Box.DecryptString(enc); derr == nil {
-		v.Value = plain
+	plain, derr := s.decryptString(enc)
+	if derr != nil {
+		return nil, derr
 	}
+	v.Value = plain
+	v.HasValue = strings.TrimSpace(plain) != ""
 	return &v, nil
 }
 
@@ -202,7 +245,10 @@ func (s *Store) resolvedEnvMap(ctx context.Context, teamID uuid.UUID, resourceTy
 	if err != nil {
 		return nil, err
 	}
-	scopes := s.sharedScopes(ctx, teamID, projectID, envID, serverID)
+	scopes, err := s.sharedScopes(ctx, teamID, projectID, envID, serverID)
+	if err != nil {
+		return nil, err
+	}
 
 	out := map[string]string{}
 	literal := map[string]bool{}
@@ -237,25 +283,37 @@ func (s *Store) resolvedEnvMap(ctx context.Context, teamID uuid.UUID, resourceTy
 // Literal keys are left unchanged. A shared value may itself be {{vault.KEY}}; callers
 // resolve remote secrets after this so that reference is expanded once.
 func (s *Store) ApplySharedRefs(ctx context.Context, teamID uuid.UUID, projectID, envID, serverID *uuid.UUID, values map[string]string, literal map[string]bool) {
-	scopes := s.sharedScopes(ctx, teamID, projectID, envID, serverID)
+	// Best-effort wrapper kept for existing callers; new code should use
+	// ApplySharedRefsErr so a failed scope load fails the deploy instead of
+	// shipping unresolved {{team.*}} placeholders.
+	_ = s.ApplySharedRefsErr(ctx, teamID, projectID, envID, serverID, values, literal)
+}
+
+// ApplySharedRefsErr is ApplySharedRefs with error propagation.
+func (s *Store) ApplySharedRefsErr(ctx context.Context, teamID uuid.UUID, projectID, envID, serverID *uuid.UUID, values map[string]string, literal map[string]bool) error {
+	scopes, err := s.sharedScopes(ctx, teamID, projectID, envID, serverID)
+	if err != nil {
+		return err
+	}
 	for key, value := range values {
 		if literal[key] {
 			continue
 		}
 		values[key] = envvars.Resolve(value, scopes)
 	}
+	return nil
 }
 
-func (s *Store) sharedScopes(ctx context.Context, teamID uuid.UUID, projectID, envID, serverID *uuid.UUID) map[string]map[string]string {
+func (s *Store) sharedScopes(ctx context.Context, teamID uuid.UUID, projectID, envID, serverID *uuid.UUID) (map[string]map[string]string, error) {
 	scopes := map[string]map[string]string{
 		"team":        {},
 		"project":     {},
 		"environment": {},
 		"server":      {},
 	}
-	load := func(scopeType string, scopeID *uuid.UUID) {
+	load := func(scopeType string, scopeID *uuid.UUID) error {
 		if s.Pool == nil {
-			return
+			return errors.New("store: pool not configured")
 		}
 		q := `SELECT key, value_enc FROM shared_environment_variables WHERE team_id=$1 AND scope_type=$2`
 		args := []any{teamID, scopeType}
@@ -267,32 +325,41 @@ func (s *Store) sharedScopes(ctx context.Context, teamID uuid.UUID, projectID, e
 		}
 		rows, err := s.Pool.Query(ctx, q, args...)
 		if err != nil {
-			return
+			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var key, enc string
 			if err := rows.Scan(&key, &enc); err != nil {
-				return
+				return err
 			}
-			plain, err := s.Box.DecryptString(enc)
+			plain, err := s.decryptString(enc)
 			if err != nil {
-				return
+				return err
 			}
 			scopes[scopeType][key] = plain
 		}
+		return rows.Err()
 	}
-	load("team", nil)
+	if err := load("team", nil); err != nil {
+		return nil, err
+	}
 	if projectID != nil {
-		load("project", projectID)
+		if err := load("project", projectID); err != nil {
+			return nil, err
+		}
 	}
 	if envID != nil {
-		load("environment", envID)
+		if err := load("environment", envID); err != nil {
+			return nil, err
+		}
 	}
 	if serverID != nil {
-		load("server", serverID)
+		if err := load("server", serverID); err != nil {
+			return nil, err
+		}
 	}
-	return scopes
+	return scopes, nil
 }
 
 // ApplyRemoteSecrets replaces {{vault.KEY}} in values. Literal keys are left unchanged.
@@ -342,7 +409,23 @@ func (s *Store) ApplyRemoteSecrets(ctx context.Context, teamID uuid.UUID, resour
 }
 
 func (s *Store) UpsertSharedEnv(ctx context.Context, teamID uuid.UUID, scopeType string, scopeID *uuid.UUID, key, value string, literal bool) (*SharedEnvVar, error) {
-	enc, err := s.Box.EncryptString(value)
+	// Scope target must belong to this team (a foreign project/environment/
+	// server scope would inject values into another team's deploys).
+	switch scopeType {
+	case "team":
+		scopeID = nil
+	case "project", "environment", "server":
+		if scopeID == nil {
+			return nil, ErrNotFound
+		}
+		table := map[string]string{"project": "projects", "environment": "environments", "server": "servers"}[scopeType]
+		if err := verifyOwned(ctx, s.Pool, table, teamID, *scopeID); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, ErrNotFound
+	}
+	enc, err := s.encryptString(value)
 	if err != nil {
 		return nil, err
 	}
@@ -384,6 +467,7 @@ func (s *Store) UpsertSharedEnv(ctx context.Context, teamID uuid.UUID, scopeType
 		return nil, err
 	}
 	v.Value = value
+	v.HasValue = strings.TrimSpace(value) != ""
 	return &v, nil
 }
 
@@ -409,16 +493,41 @@ func (s *Store) ListSharedEnv(ctx context.Context, teamID uuid.UUID, scopeType s
 		if err := rows.Scan(&v.ID, &v.TeamID, &v.ScopeType, &v.ScopeID, &v.Key, &enc, &v.IsLiteral, &v.CreatedAt); err != nil {
 			return nil, err
 		}
+		plain, err := s.decryptString(enc)
+		if err != nil {
+			return nil, err
+		}
+		v.HasValue = strings.TrimSpace(plain) != ""
 		if reveal {
-			plain, err := s.Box.DecryptString(enc)
-			if err != nil {
-				return nil, err
-			}
 			v.Value = plain
 		}
 		out = append(out, v)
 	}
 	return out, rows.Err()
+}
+
+// GetSharedEnvVar returns one shared variable with its decrypted value.
+// Callers must authorize reveal access for its scope first.
+func (s *Store) GetSharedEnvVar(ctx context.Context, teamID, id uuid.UUID) (*SharedEnvVar, error) {
+	var v SharedEnvVar
+	var enc string
+	err := s.Pool.QueryRow(ctx, `
+		SELECT id, team_id, scope_type, scope_id, key, value_enc, is_literal, created_at
+		FROM shared_environment_variables WHERE team_id=$1 AND id=$2
+	`, teamID, id).Scan(&v.ID, &v.TeamID, &v.ScopeType, &v.ScopeID, &v.Key, &enc, &v.IsLiteral, &v.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	plain, err := s.decryptString(enc)
+	if err != nil {
+		return nil, err
+	}
+	v.Value = plain
+	v.HasValue = strings.TrimSpace(plain) != ""
+	return &v, nil
 }
 
 func (s *Store) GetWebhookSecret(ctx context.Context, appID uuid.UUID) (string, error) {
@@ -430,11 +539,11 @@ func (s *Store) GetWebhookSecret(ctx context.Context, appID uuid.UUID) (string, 
 	if err != nil || enc == "" {
 		return "", err
 	}
-	return s.Box.DecryptString(enc)
+	return s.decryptString(enc)
 }
 
 func (s *Store) SetWebhookSecret(ctx context.Context, teamID, appID uuid.UUID, secret string) error {
-	enc, err := s.Box.EncryptString(secret)
+	enc, err := s.encryptString(secret)
 	if err != nil {
 		return err
 	}

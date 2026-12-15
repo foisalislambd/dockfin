@@ -2,6 +2,127 @@
 
 Review of the control plane, dashboard, `dfin`, deploy path, and GitHub Actions as of this release. Findings below are fixed in this version unless the row says otherwise.
 
+## 2026-12-15 production audit (2.3.0)
+
+Line-by-line review of the whole tree (API, store, deploy, dashboard,
+installer, CI, template catalog) before production use with real user
+data. The findings below are fixed in 2.3.0; the residual risks after them
+are not, and are ranked so an operator can judge what they are accepting.
+This section does not claim the product is "secure" — it records what was
+found, what changed, and what is still owed.
+
+### Fixed criticals, by area
+
+- **Cross-tenant / IDOR.** Cross-team planting through env vars, shared
+  vars, bundle imports, and foreign S3/DNS/git references; unscoped auth
+  audit rows visible to other teams; a deployment lookup error failing
+  another tenant's deployment; scheduled tasks exec-ing into another
+  tenant's container by name; storage mounts reaching `/data/dockfin`
+  (`.env`, other tenants), system trees, and `docker.sock`; server
+  transfer copying foreign rows including private SSH keys; API tokens
+  surviving team removal; terminal attach scoped to the team instead of
+  the session owner.
+- **Instance admin.** There was no instance-admin concept: any team
+  owner/admin could reach instance settings (registration, OAuth, API
+  allowed IPs, instance restore). `users.is_instance_admin` now exists
+  (first user, backfilled oldest team owner, last admin irrevocable),
+  enforced server-side and mirrored in the dashboard.
+- **Domain claims.** Hostname uniqueness was a read-then-write check, so
+  two tenants could claim one host and Traefik routing was
+  nondeterministic. Claims are now a table with transactional
+  claim/release and wildcard conflict checks.
+- **Secrets at rest.** Sentinel, Cloudflare tunnel, and log-drain secrets
+  and invitation tokens were plaintext in Postgres; recovery codes were
+  spendable twice concurrently; backup dumps were world-readable; the
+  session token was returned in JSON; empty API-token abilities silently
+  became `*`; log redaction leaked DSNs and token shapes. All fixed;
+  production boot refuses weak/placeholder master keys, a missing
+  database URL, and a public database without TLS.
+- **Compose / template hijack.** User compose kept `traefik.*` labels
+  (claim another tenant's hostname), `container_name`, external
+  volumes/networks/secrets, and `include:` escapes; database image and
+  mount fields allowed flag injection and host mounts; ClickHouse's
+  password was never applied and empty-password Redis was
+  unauthenticated; shipped templates carried known default credentials.
+  Template catalog is now validated by test, and `# ignore: true`
+  templates are hidden from the catalog.
+- **SSRF, including numeric IPs.** `inet_aton` forms (`2852039166`,
+  `0xa9fea9fe`, `127.1`, octal) bypassed `net.ParseIP` checks in git,
+  notify, scan, and secret-manager paths; allowlists overrode metadata
+  blocking; `ProxyFromEnvironment` voided the dial policy; a Hostinger
+  allowlist prefix check would have sent the bearer token to
+  `developers.hostinger.com.evil.example`; fork-preview provenance
+  failed open. All fixed; metadata is always blocked and notify ignores
+  proxy environment variables.
+- **First-register setup token.** The installer published the panel on
+  plain HTTP and the first account to register owned the instance —
+  anyone scanning the IP first claimed host root. Fresh installs now
+  require the one-time `DOCKFIN_SETUP_TOKEN` the installer prints.
+- **CDN / fonts removal.** The dashboard executed Monaco from a jsDelivr
+  CDN in the admin origin and loaded Google Fonts on every page. Both are
+  local now; the panel works offline and phones nowhere.
+- **Install hardening.** `.env` creation race (world-readable master key
+  window), unvalidated installer inputs (compose YAML injection),
+  unhealthy installs exiting 0, dev Postgres/Redis published on the LAN
+  with known passwords, STARTTLS silently downgrading to plaintext,
+  MCP notifications executing deploy/stop, and permissive CI tokens are
+  fixed. Release verification runs integration tests against Postgres.
+
+### Residual risks (ranked, still open)
+
+1. **Trust boundary: root + `docker.sock` + host SSH.** The panel
+   container runs as root, mounts the Docker socket and host SSH keys,
+   and bootstraps itself as a server. Any panel RCE, or any account that
+   can deploy to that host, is effectively host root for every tenant on
+   it. A privileged-helper split is the real fix; until then, treat
+   panel compromise as host compromise.
+2. **Plain HTTP until a domain/HTTPS is set.** Credentials and the
+   session cookie cross the network in cleartext between install and
+   HTTPS setup. The setup token stops instance claiming, not sniffing.
+   Set the panel domain before inviting users.
+3. **Shared Docker network per destination.** Containers on one
+   destination can reach each other by IP; there is no per-tenant
+   network isolation. A compromised app can probe neighbours' databases
+   and services (auth still applies, but the network path exists).
+4. **Privileged shared BuildKit + unpinned Railpack install.** Builds
+   for all tenants share one privileged BuildKit daemon (cache poisoning
+   and build-secret exposure across tenants), and the Railpack CLI is
+   installed via unpinned `curl | bash` on production hosts.
+5. **Supply chain.** GitHub Actions are pinned by major tag, not commit
+   SHA; base images are floating tags, not digests; images are not
+   cosign-signed and `install.sh` does not verify a digest; the install
+   script is fetched from `main` and runs `curl https://get.docker.com |
+   sh`. A compromise of any of those reaches every self-hoster.
+6. **Secrets in host `ps` / `docker inspect`.** Database passwords and
+   backup credentials still appear in process arguments and container
+   env on target hosts, visible to anyone with host or Docker access.
+   Moving them to stdin/env-files is designed but not done. File mounts
+   are `chmod 644` on the host, so mounted config/secrets are
+   world-readable to other host users (tightening may break non-root
+   containers; owner decision pending).
+7. **No backup encryption, key rotation, or ciphertext AAD.** Instance
+   and app backups rely on storage access control, not encryption. The
+   master key cannot be rotated without re-encrypting by hand, and
+   ciphertexts are not bound to their field (a database writer could swap
+   encrypted values between fields).
+8. **Single-replica assumptions.** Rate limits and throttles are
+   in-process unless the Postgres rate store is configured; the
+   scheduler can double-run across replicas and deployment/job reclaim
+   has no lease owner, so a second replica can steal live work. Run one
+   replica until leases land.
+9. **Unpinned and privileged templates.** 256 of 912 template service
+   images use `:latest` or no tag, and some catalog templates
+   legitimately request `privileged`, host networking, `cap_add`, or
+   docker.sock mounts. Installing one is trusting that image with the
+   host; the catalog does not warn per template yet.
+10. **No step-up re-authentication.** Sensitive actions (instance
+    restore, secret reveal, credential changes) rely on the session plus
+    typed confirmations, not a fresh password/TOTP check.
+11. **OIDC `email_verified` missing is treated as verified.** Providers
+    that omit the claim can link an unverified email identity; only use
+    providers that assert it, or disable OIDC registration.
+
+
 ## Fixed
 
 | Area | What was wrong | Fix |

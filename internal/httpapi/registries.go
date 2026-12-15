@@ -2,11 +2,12 @@ package httpapi
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 
+	"github.com/dockfin/dockfin/internal/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/dockfin/dockfin/internal/store"
 )
 
 func (a *API) handleListDockerRegistries(w http.ResponseWriter, r *http.Request) {
@@ -21,7 +22,26 @@ func (a *API) handleListDockerRegistries(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"docker_registries": list})
 }
 
+func validRegistryURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return true // Docker Hub default
+	}
+	if strings.ContainsAny(raw, " \t\n\r") {
+		return false
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && u.User == nil
+	}
+	// Bare host[:port][/path] form.
+	return !strings.Contains(raw, "@")
+}
+
 func (a *API) handleCreateDockerRegistry(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	var body struct {
 		Name     string `json:"name"`
 		URL      string `json:"url"`
@@ -34,6 +54,10 @@ func (a *API) handleCreateDockerRegistry(w http.ResponseWriter, r *http.Request)
 	}
 	if strings.TrimSpace(body.Name) == "" {
 		writeError(w, http.StatusBadRequest, "name required")
+		return
+	}
+	if !validRegistryURL(body.URL) {
+		writeError(w, http.StatusBadRequest, "invalid registry url")
 		return
 	}
 	enc := ""
@@ -55,6 +79,9 @@ func (a *API) handleCreateDockerRegistry(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *API) handleUpdateDockerRegistry(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "registryID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -86,6 +113,18 @@ func (a *API) handleUpdateDockerRegistry(w http.ResponseWriter, r *http.Request)
 	if body.Username != nil {
 		user = *body.Username
 	}
+	if !validRegistryURL(url) {
+		writeError(w, http.StatusBadRequest, "invalid registry url")
+		return
+	}
+	// Changing where the stored password will be sent (registry URL or
+	// username) requires re-entering the password, so a stored secret
+	// can never be redirected to an attacker registry.
+	if cur.HasPassword && (url != cur.URL || user != cur.Username) &&
+		(body.Password == nil || strings.TrimSpace(*body.Password) == "") {
+		writeError(w, http.StatusBadRequest, "re-enter the registry password when changing url or username")
+		return
+	}
 	var passEnc *string
 	if body.Password != nil && strings.TrimSpace(*body.Password) != "" {
 		e, err := a.Store.Box.EncryptString(*body.Password)
@@ -105,6 +144,9 @@ func (a *API) handleUpdateDockerRegistry(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *API) handleDeleteDockerRegistry(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "registryID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")

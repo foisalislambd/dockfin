@@ -65,12 +65,21 @@ func (s *Store) FindOauthAccountUser(ctx context.Context, provider, providerUser
 
 // LinkOauthAccount attaches (or refreshes) a provider account link to an existing user.
 func (s *Store) LinkOauthAccount(ctx context.Context, userID uuid.UUID, provider, providerUserID, email string) error {
-	_, err := s.Pool.Exec(ctx, `
+	// An identity already linked to a different user must not silently
+	// "succeed" while staying bound to the other account.
+	tag, err := s.Pool.Exec(ctx, `
 		INSERT INTO oauth_accounts (user_id, provider, provider_user_id, email)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (provider, provider_user_id) DO UPDATE SET email = EXCLUDED.email
+		WHERE oauth_accounts.user_id = EXCLUDED.user_id
 	`, userID, provider, providerUserID, strings.ToLower(strings.TrimSpace(email)))
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // CreateUserOAuth creates a new user with an empty password hash (OAuth-only account)
@@ -99,10 +108,12 @@ func (s *Store) GetOauthSettingMaterial(ctx context.Context, provider string) (*
 	if err != nil {
 		return nil, err
 	}
-	if secretEnc != "" && s.Box != nil {
-		if plain, err := s.Box.DecryptString(secretEnc); err == nil {
-			m.ClientSecret = plain
+	if secretEnc != "" {
+		plain, err := s.decryptString(secretEnc)
+		if err != nil {
+			return nil, err
 		}
+		m.ClientSecret = plain
 	}
 	return &m, nil
 }

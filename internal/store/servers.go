@@ -61,6 +61,25 @@ const serverCols = `id, team_id, private_key_id, name, description, ip, COALESCE
 	is_reachable, is_usable, docker_version, proxy_type, proxy_status,
 	COALESCE(host_key_fingerprint,''), COALESCE(host_key_type,''), jump_host_id, created_at`
 
+// serverJoinCols selects a server plus its settings flags in one query
+// (table aliases: s = servers, ss = server_settings).
+const serverJoinCols = `s.id, s.team_id, s.private_key_id, s.name, s.description, s.ip, COALESCE(s.public_ip,''), s.port, s.user_name,
+	s.is_reachable, s.is_usable, s.docker_version, s.proxy_type, s.proxy_status,
+	COALESCE(s.host_key_fingerprint,''), COALESCE(s.host_key_type,''), s.jump_host_id, s.created_at,
+	COALESCE(ss.is_build_server,false), COALESCE(ss.is_swarm_manager,false),
+	COALESCE(ss.wildcard_domain,''), COALESCE(NULLIF(ss.magic_domain,''),'sslip.io')`
+
+func scanServerJoined(scan func(dest ...any) error) (*Server, error) {
+	var srv Server
+	err := scan(
+		&srv.ID, &srv.TeamID, &srv.PrivateKeyID, &srv.Name, &srv.Description, &srv.IP, &srv.PublicIP, &srv.Port, &srv.UserName,
+		&srv.IsReachable, &srv.IsUsable, &srv.DockerVersion, &srv.ProxyType, &srv.ProxyStatus,
+		&srv.HostKeyFingerprint, &srv.HostKeyType, &srv.JumpHostID, &srv.CreatedAt,
+		&srv.IsBuildServer, &srv.IsSwarmManager, &srv.WildcardDomain, &srv.MagicDomain,
+	)
+	return &srv, err
+}
+
 func scanServer(scan func(dest ...any) error) (*Server, error) {
 	var srv Server
 	err := scan(
@@ -86,7 +105,7 @@ func (s *Store) CreatePrivateKey(ctx context.Context, teamID uuid.UUID, name, de
 func (s *Store) ListPrivateKeys(ctx context.Context, teamID uuid.UUID) ([]PrivateKey, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT pk.id, pk.team_id, pk.name, pk.description, pk.public_key, pk.fingerprint, pk.created_at,
-			EXISTS(SELECT 1 FROM servers srv WHERE srv.private_key_id = pk.id) AS in_use
+			(EXISTS(SELECT 1 FROM servers srv WHERE srv.private_key_id = pk.id) OR EXISTS(SELECT 1 FROM applications app WHERE app.private_key_id = pk.id)) AS in_use
 		FROM private_keys pk WHERE pk.team_id = $1 ORDER BY pk.name
 	`, teamID)
 	if err != nil {
@@ -108,7 +127,7 @@ func (s *Store) GetPrivateKey(ctx context.Context, teamID, id uuid.UUID) (*Priva
 	var k PrivateKey
 	err := s.Pool.QueryRow(ctx, `
 		SELECT pk.id, pk.team_id, pk.name, pk.description, pk.public_key, pk.fingerprint, pk.created_at,
-			EXISTS(SELECT 1 FROM servers srv WHERE srv.private_key_id = pk.id) AS in_use
+			(EXISTS(SELECT 1 FROM servers srv WHERE srv.private_key_id = pk.id) OR EXISTS(SELECT 1 FROM applications app WHERE app.private_key_id = pk.id)) AS in_use
 		FROM private_keys pk WHERE pk.id=$1 AND pk.team_id=$2
 	`, id, teamID).Scan(&k.ID, &k.TeamID, &k.Name, &k.Description, &k.PublicKey, &k.Fingerprint, &k.CreatedAt, &k.InUse)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -139,19 +158,22 @@ func (s *Store) UpdatePrivateKey(ctx context.Context, teamID, id uuid.UUID, name
 }
 
 func (s *Store) DeletePrivateKey(ctx context.Context, teamID, id uuid.UUID) error {
-	k, err := s.GetPrivateKey(ctx, teamID, id)
-	if err != nil {
-		return err
-	}
-	if k.InUse {
-		return ErrConflict
-	}
-	tag, err := s.Pool.Exec(ctx, `DELETE FROM private_keys WHERE id=$1 AND team_id=$2`, id, teamID)
+	// Atomic in-use check: a key attached to a server/git source between a
+	// check and the delete must not be silently detached (FK SET NULL).
+	tag, err := s.Pool.Exec(ctx, `
+		DELETE FROM private_keys pk
+		WHERE pk.id=$1 AND pk.team_id=$2
+		  AND NOT EXISTS (SELECT 1 FROM servers srv WHERE srv.private_key_id = pk.id)
+		  AND NOT EXISTS (SELECT 1 FROM applications app WHERE app.private_key_id = pk.id)
+	`, id, teamID)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+		if _, err := s.GetPrivateKey(ctx, teamID, id); err != nil {
+			return err
+		}
+		return ErrConflict
 	}
 	return nil
 }
@@ -161,6 +183,7 @@ func (s *Store) CleanupUnusedPrivateKeys(ctx context.Context, teamID uuid.UUID) 
 		DELETE FROM private_keys pk
 		WHERE pk.team_id=$1
 		  AND NOT EXISTS (SELECT 1 FROM servers srv WHERE srv.private_key_id = pk.id)
+		  AND NOT EXISTS (SELECT 1 FROM applications app WHERE app.private_key_id = pk.id)
 	`, teamID)
 	if err != nil {
 		return 0, err
@@ -169,6 +192,9 @@ func (s *Store) CleanupUnusedPrivateKeys(ctx context.Context, teamID uuid.UUID) 
 }
 
 func (s *Store) CreateServer(ctx context.Context, teamID uuid.UUID, keyID *uuid.UUID, name, desc, ip, user string, port int, proxyType string) (*Server, error) {
+	if port < 1 || port > 65535 {
+		return nil, errors.New("port out of range")
+	}
 	if keyID != nil {
 		if _, err := s.GetPrivateKey(ctx, teamID, *keyID); err != nil {
 			return nil, err
@@ -218,33 +244,39 @@ func (s *Store) loadServerFlags(ctx context.Context, srv *Server) {
 }
 
 func (s *Store) ListServers(ctx context.Context, teamID uuid.UUID) ([]Server, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT `+serverCols+` FROM servers WHERE team_id = $1 ORDER BY name`, teamID)
+	rows, err := s.Pool.Query(ctx, `
+		SELECT `+serverJoinCols+`
+		FROM servers s
+		LEFT JOIN server_settings ss ON ss.server_id = s.id
+		WHERE s.team_id = $1 ORDER BY s.name`, teamID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Server
 	for rows.Next() {
-		srv, err := scanServer(rows.Scan)
+		srv, err := scanServerJoined(rows.Scan)
 		if err != nil {
 			return nil, err
 		}
-		s.loadServerFlags(ctx, srv)
 		out = append(out, *srv)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) GetServer(ctx context.Context, teamID, id uuid.UUID) (*Server, error) {
-	row := s.Pool.QueryRow(ctx, `SELECT `+serverCols+` FROM servers WHERE id = $1 AND team_id = $2`, id, teamID)
-	srv, err := scanServer(row.Scan)
+	row := s.Pool.QueryRow(ctx, `
+		SELECT `+serverJoinCols+`
+		FROM servers s
+		LEFT JOIN server_settings ss ON ss.server_id = s.id
+		WHERE s.id = $1 AND s.team_id = $2`, id, teamID)
+	srv, err := scanServerJoined(row.Scan)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	s.loadServerFlags(ctx, srv)
 	return srv, nil
 }
 
@@ -428,7 +460,7 @@ func (s *Store) SetServerDomainSettings(ctx context.Context, teamID, serverID uu
 
 func (s *Store) ListBuildServers(ctx context.Context, teamID uuid.UUID) ([]Server, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT `+serverCols+`
+		SELECT `+serverJoinCols+`
 		FROM servers s
 		JOIN server_settings ss ON ss.server_id = s.id
 		WHERE s.team_id=$1 AND ss.is_build_server=TRUE
@@ -440,7 +472,7 @@ func (s *Store) ListBuildServers(ctx context.Context, teamID uuid.UUID) ([]Serve
 	defer rows.Close()
 	var out []Server
 	for rows.Next() {
-		srv, err := scanServer(rows.Scan)
+		srv, err := scanServerJoined(rows.Scan)
 		if err != nil {
 			return nil, err
 		}
@@ -452,10 +484,12 @@ func (s *Store) ListBuildServers(ctx context.Context, teamID uuid.UUID) ([]Serve
 // ListServersForProxyRepair returns usable servers that run a shared reverse proxy.
 func (s *Store) ListServersForProxyRepair(ctx context.Context) ([]Server, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT `+serverCols+` FROM servers
-		WHERE COALESCE(is_usable, TRUE)
-		  AND lower(COALESCE(NULLIF(proxy_type, ''), 'traefik')) <> 'none'
-		ORDER BY created_at
+		SELECT `+serverJoinCols+`
+		FROM servers s
+		LEFT JOIN server_settings ss ON ss.server_id = s.id
+		WHERE COALESCE(s.is_usable, TRUE)
+		  AND lower(COALESCE(NULLIF(s.proxy_type, ''), 'traefik')) <> 'none'
+		ORDER BY s.created_at
 	`)
 	if err != nil {
 		return nil, err
@@ -463,7 +497,7 @@ func (s *Store) ListServersForProxyRepair(ctx context.Context) ([]Server, error)
 	defer rows.Close()
 	var out []Server
 	for rows.Next() {
-		srv, err := scanServer(rows.Scan)
+		srv, err := scanServerJoined(rows.Scan)
 		if err != nil {
 			return nil, err
 		}

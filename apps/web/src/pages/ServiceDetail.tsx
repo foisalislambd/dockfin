@@ -58,6 +58,8 @@ import { useLogStream } from '../lib/useLogStream'
 import { safeExternalHref } from '../lib/url'
 import { Btn } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
+import { downloadText } from '../lib/download'
+import { appendLogLines, cleanLogLine } from '../lib/logs'
 
 const TOP_TABS = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -219,11 +221,11 @@ export function ServiceDetailPage() {
     queryFn: () => api.getEnvironmentById(freezeEnvId),
     enabled: Boolean(freezeEnvId),
   })
-  const templates = useQuery({ queryKey: ['templates'], queryFn: api.templates, enabled: false })
+  const templates = useQuery({ queryKey: ['templates'], queryFn: api.templates, staleTime: 5 * 60_000 })
   const dests = useQuery({ queryKey: ['destinations'], queryFn: api.destinations })
   const envVarsQ = useQuery({
     queryKey: ['env-vars', 'service', svcId, 'prod'],
-    queryFn: () => api.envVars('service', svcId, true),
+    queryFn: () => api.envVars('service', svcId, false),
     enabled: Boolean(svcId),
   })
   const emptyEnv = useMemo(
@@ -239,13 +241,15 @@ export function ServiceDetailPage() {
   )
   const section: NavId = topTab === 'configuration' ? side : topTab
 
+  const syncedSvcRef = useRef('')
   useEffect(() => {
-    if (!svc.data) return
+    if (!svc.data || syncedSvcRef.current === svcId) return
+    syncedSvcRef.current = svcId
     setName(svc.data.name || '')
     setDescription(svc.data.description || '')
     setFqdn(svc.data.fqdn || '')
     setComposeDraft(svc.data.docker_compose_raw || svc.data.docker_compose || '')
-  }, [svc.data])
+  }, [svc.data, svcId])
 
   const serverId = useMemo(() => {
     const s = svc.data
@@ -347,7 +351,7 @@ export function ServiceDetailPage() {
         svcId,
         (ev) => {
           const prefix = ev.stage ? `[${ev.stage}] ` : ''
-          setDeployLines((prev) => [...prev, `${prefix}${ev.line}`])
+          setDeployLines((prev) => appendLogLines(prev, [cleanLogLine(`${prefix}${ev.line}`)]))
         },
         ac.signal,
         overrideFreeze,
@@ -363,7 +367,9 @@ export function ServiceDetailPage() {
       setDeployLines((prev) => (prev.some((l) => l.includes(msg)) ? prev : [...prev, `[error] ${msg}`]))
       void qc.invalidateQueries({ queryKey: ['service', svcId] })
     } finally {
-      setDeployBusy(false)
+      // Only the current run may clear busy; an aborted earlier run settling
+      // late must not re-enable Redeploy during the newer deploy.
+      if (abortRef.current === ac) setDeployBusy(false)
     }
   }
 
@@ -613,11 +619,11 @@ export function ServiceDetailPage() {
         <div className="space-y-4">
           <PageHeading title="Analytics" />
           <OverviewLiveMetrics kind="service" resourceId={svcId} />
-          <TrafficSummary kind="service" id={svcId} />
+          <TrafficSummary key={svcId} kind="service" id={svcId} />
         </div>
       )}
 
-      {section === 'tags' && <ResourceTagsPanel resourceType="service" resourceId={svcId} />}
+      {section === 'tags' && <ResourceTagsPanel key={svcId} resourceType="service" resourceId={svcId} />}
 
       {section === 'logs' && (
         <div className="space-y-4">
@@ -690,18 +696,18 @@ export function ServiceDetailPage() {
             )}
             {section === 'domains' && (
               <div className="space-y-4">
-                <ServiceDomainsPanel
+                <ServiceDomainsPanel key={svcId}
                   serviceId={svcId}
                   serviceName={s.name}
                   units={units}
                   serverId={serverId || undefined}
                   destinationId={s.destination_id || undefined}
                 />
-                <MaintenancePanel kind="services" id={svcId} />
+                <MaintenancePanel key={svcId} kind="services" id={svcId} />
               </div>
             )}
             {section === 'environment' && (
-              <EnvVarsPanel
+              <EnvVarsPanel key={svcId}
                 resourceType="service"
                 resourceId={svcId}
                 title="Environment variables"
@@ -712,20 +718,20 @@ export function ServiceDetailPage() {
                 <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] leading-5 text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-200">
                   Volume mounts are read-only here. Edit the Compose file on General and redeploy to change them.
                 </div>
-                <PersistentStoragesPanel
+                <PersistentStoragesPanel key={svcId}
                   compose={s.docker_compose || s.docker_compose_raw || ''}
                   volumes={s.volumes}
                 />
               </div>
             )}
             {section === 'tasks' && (
-              <ScheduledTasksPanel
+              <ScheduledTasksPanel key={svcId}
                 resourceType="service"
                 resourceId={svcId}
                 containerOptions={(units || []).map((u) => u.name)}
               />
             )}
-            {section === 'webhooks' && <ServiceWebhooksPanel serviceId={svcId} />}
+            {section === 'webhooks' && <ServiceWebhooksPanel key={svcId} serviceId={svcId} />}
             {section === 'operations' && (
               <div className="space-y-4">
                 <PageHeading title="Resource operations" />
@@ -736,11 +742,20 @@ export function ServiceDetailPage() {
                   <Btn onClick={() => restart.mutate()} disabled={restart.isPending}>
                     {restart.isPending ? 'Restarting…' : 'Restart'}
                   </Btn>
-                  <Btn onClick={() => stop.mutate()} disabled={stop.isPending}>
+                  <Btn
+                    disabled={stop.isPending}
+                    onClick={() => {
+                      void (async () => {
+                        if (await confirm({ title: 'Stop service', message: 'Stop this service stack?', confirmLabel: 'Stop', danger: true })) {
+                          stop.mutate()
+                        }
+                      })()
+                    }}
+                  >
                     {stop.isPending ? 'Stopping…' : 'Stop'}
                   </Btn>
                 </div>
-                <MoveResourcePanel
+                <MoveResourcePanel key={svcId}
                   resourceType="service"
                   resourceId={svcId}
                   currentEnvironmentId={s.environment_id}
@@ -758,7 +773,17 @@ export function ServiceDetailPage() {
                       Recreates containers from the stored compose file.
                     </p>
                   </div>
-                  <Btn primary onClick={() => void runDeploy()} disabled={deployBusy}>
+                  <Btn
+                    primary
+                    disabled={deployBusy}
+                    onClick={() => {
+                      void (async () => {
+                        if (await confirm({ title: 'Force deploy', message: 'Recreate containers from the stored compose file? Running containers will be replaced.', confirmLabel: 'Force deploy', danger: true })) {
+                          void runDeploy()
+                        }
+                      })()
+                    }}
+                  >
                     {deployBusy ? 'Deploying…' : 'Force deploy'}
                   </Btn>
                 </DangerZoneCard>
@@ -1049,13 +1074,7 @@ function ServiceLiveLogs({
   const { lines, status, error, reconnect } = useLogStream(streamUrl)
 
   const downloadLogs = () => {
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${container || svcId}-logs.txt`
-    a.click()
-    URL.revokeObjectURL(url)
+    downloadText(`${container || svcId}-logs.txt`, lines.join('\n'))
   }
 
   return (
@@ -1100,7 +1119,7 @@ function ServiceFilesPanel({
       <PageHeading title="Files">
         <Btn onClick={onOpenTerminal}>Open terminal</Btn>
       </PageHeading>
-      <FileBrowser kind="services" id={serviceId} />
+      <FileBrowser key={serviceId} kind="services" id={serviceId} />
       <div className="panel-card overflow-hidden">
         <table className="panel-table">
           <thead>

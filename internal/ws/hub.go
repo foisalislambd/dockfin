@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -32,6 +33,9 @@ func (h *Hub) Unsubscribe(deploymentID uuid.UUID, ch chan []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if m, ok := h.clients[deploymentID]; ok {
+		if _, member := m[ch]; !member {
+			return // double unsubscribe must not close the channel twice
+		}
 		delete(m, ch)
 		close(ch)
 		if len(m) == 0 {
@@ -69,19 +73,35 @@ func (h *Hub) SSEHandler(deploymentID uuid.UUID) http.HandlerFunc {
 
 		ch := h.Subscribe(deploymentID)
 		defer h.Unsubscribe(deploymentID, ch)
+		flusher.Flush() // send headers now, not on first log line
 
+		// Heartbeat keeps proxies from killing an idle log stream and lets a
+		// dead client surface as a write error.
+		heartbeat := time.NewTicker(25 * time.Second)
+		defer heartbeat.Stop()
 		notify := r.Context().Done()
 		for {
 			select {
 			case <-notify:
 				return
+			case <-heartbeat.C:
+				if _, err := w.Write([]byte(": ping\n\n")); err != nil {
+					return
+				}
+				flusher.Flush()
 			case msg, ok := <-ch:
 				if !ok {
 					return
 				}
-				_, _ = w.Write([]byte("data: "))
-				_, _ = w.Write(msg)
-				_, _ = w.Write([]byte("\n\n"))
+				if _, err := w.Write([]byte("data: ")); err != nil {
+					return
+				}
+				if _, err := w.Write(msg); err != nil {
+					return
+				}
+				if _, err := w.Write([]byte("\n\n")); err != nil {
+					return
+				}
 				flusher.Flush()
 			}
 		}

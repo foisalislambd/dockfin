@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/dockfin/dockfin/internal/sshx"
+	"github.com/dockfin/dockfin/internal/store"
 	"github.com/dockfin/dockfin/internal/testkit"
-	"github.com/google/uuid"
 )
 
 func TestTickRecordsAFailedTaskWithoutSSH(t *testing.T) {
@@ -18,7 +18,17 @@ func TestTickRecordsAFailedTaskWithoutSSH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err := st.CreateScheduledTask(ctx, team.ID, "application", uuid.New(), "nightly", "echo ok", "* * * * *", "")
+	_, env, err := st.CreateProject(ctx, team.ID, "sched", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := st.CreateApplication(ctx, &store.Application{
+		TeamID: team.ID, EnvironmentID: env.ID, Name: "web", BuildPack: "dockerfile",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.CreateScheduledTask(ctx, team.ID, "application", app.ID, "nightly", "echo ok", "* * * * *", "")
 	if err != nil {
 		t.Fatal(err)
 	}

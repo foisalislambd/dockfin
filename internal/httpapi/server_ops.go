@@ -17,6 +17,9 @@ import (
 )
 
 func (a *API) handleGetServerOps(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -481,6 +484,9 @@ done
 }
 
 func (a *API) handleSentinelLogs(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -530,6 +536,10 @@ func (a *API) handleRunDockerCleanup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleListDockerCleanupExecutions(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -550,6 +560,10 @@ func (a *API) handleListDockerCleanupExecutions(w http.ResponseWriter, r *http.R
 // handleListDockerCleanupExecutionsForTeam returns recent docker cleanup executions across all
 // servers for the current team, optionally filtered by ?status=failed.
 func (a *API) handleListDockerCleanupExecutionsForTeam(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusForbidden, "admin or owner role required")
+		return
+	}
 	status := r.URL.Query().Get("status")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	list, err := a.Store.ListDockerCleanupExecutionsForTeam(r.Context(), currentTeamID(r), status, limit)
@@ -588,6 +602,9 @@ func runDockerCleanupDetailed(client *ssh.Client, force bool, threshold int) (st
 }
 
 func (a *API) handleListProxyDynamic(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -677,6 +694,9 @@ func (a *API) handleDeleteProxyDynamic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleProxyLogs(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")

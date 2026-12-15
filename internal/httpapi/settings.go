@@ -8,12 +8,12 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
 	"github.com/dockfin/dockfin/internal/bootstrap"
 	"github.com/dockfin/dockfin/internal/proxy"
 	"github.com/dockfin/dockfin/internal/sshdial"
 	"github.com/dockfin/dockfin/internal/store"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -35,16 +35,24 @@ func (a *API) handleGetInstanceSettings(w http.ResponseWriter, r *http.Request) 
 	if st.PublicURL == "" && a.Cfg != nil && a.Cfg.PublicURL != "" {
 		st.PublicURL = a.Cfg.PublicURL
 	}
-	if !isTeamAdmin(r) {
+	if !a.isInstanceAdmin(r) {
+		// Members still need public_url / instance_name / public IPs for the
+		// dashboard, but mail, allowlist and webhook-egress configuration is
+		// instance-operator information.
 		st.SMTPUsername = ""
+		st.SMTPHost = ""
+		st.SMTPFromName = ""
+		st.SMTPFromAddress = ""
+		st.AllowedIPs = ""
+		st.WebhookAllowedInternalHosts = ""
+		st.CustomDNSServers = ""
+		st.DockerRegistryURL = ""
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": st})
 }
 
 func (a *API) handlePatchInstanceSettings(w http.ResponseWriter, r *http.Request) {
-	role := r.Context().Value(ctxRole).(string)
-	if role != "owner" && role != "admin" {
-		writeError(w, http.StatusForbidden, "admin or owner role required")
+	if !a.requireInstanceAdmin(w, r) {
 		return
 	}
 	var patch store.InstanceSettingsPatch
@@ -140,6 +148,9 @@ func (a *API) findSelfServer(ctx context.Context, teamID uuid.UUID) (*store.Serv
 }
 
 func (a *API) handleListOauthSettings(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInstanceAdmin(w, r) {
+		return
+	}
 	list, err := a.Store.ListOauthSettings(r.Context())
 	if err != nil {
 		mapStoreErr(w, err)
@@ -152,9 +163,7 @@ func (a *API) handleListOauthSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handlePatchOauthSetting(w http.ResponseWriter, r *http.Request) {
-	role := r.Context().Value(ctxRole).(string)
-	if role != "owner" && role != "admin" {
-		writeError(w, http.StatusForbidden, "admin or owner role required")
+	if !a.requireInstanceAdmin(w, r) {
 		return
 	}
 	provider := chi.URLParam(r, "provider")

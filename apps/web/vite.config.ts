@@ -18,6 +18,7 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return
+          if (id.includes('monaco-editor')) return 'monaco'
           if (id.includes('@xterm') || id.includes('xterm')) return 'xterm'
           if (id.includes('lucide-react')) return 'icons'
           if (id.includes('@tanstack')) return 'tanstack'

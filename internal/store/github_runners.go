@@ -100,7 +100,7 @@ func (s *Store) GetGithubRunnerConfig(ctx context.Context, teamID, serverID uuid
 		       c.labels, c.enabled, c.allow_pull_requests, c.max_runners, c.docker_mode, c.runner_image,
 		       c.cpu_limit, c.memory_limit, c.queue_wait_minutes, c.idle_timeout_minutes, c.job_timeout_minutes
 		FROM github_runner_configs c
-		JOIN git_sources g ON g.id = c.git_source_id
+		JOIN git_sources g ON g.id = c.git_source_id AND g.team_id = c.team_id
 		WHERE c.team_id=$1 AND c.server_id=$2
 	`, teamID, serverID)
 	cfg, err := scanRunnerConfig(row.Scan)
@@ -121,6 +121,23 @@ func (s *Store) SaveGithubRunnerConfig(ctx context.Context, cfg GithubRunnerConf
 	}
 	if err != nil {
 		return nil, err
+	}
+	if cfg.MaxRunners < 1 {
+		cfg.MaxRunners = 1
+	}
+	if cfg.MaxRunners > 100 {
+		cfg.MaxRunners = 100
+	}
+	if len(cfg.Labels) > 32 {
+		cfg.Labels = cfg.Labels[:32]
+	}
+	for _, v := range []*int{&cfg.QueueWaitMinutes, &cfg.IdleTimeoutMinutes, &cfg.JobTimeoutMinutes} {
+		if *v < 0 {
+			*v = 0
+		}
+		if *v > 10080 {
+			*v = 10080
+		}
 	}
 	labels, _ := json.Marshal(cfg.Labels)
 	row := s.Pool.QueryRow(ctx, `
@@ -194,6 +211,9 @@ func (s *Store) ListGithubRunnerExecutions(ctx context.Context, teamID, serverID
 
 // CreateRunnerExecution inserts a queued job once. created is false when the job already exists.
 func (s *Store) CreateRunnerExecution(ctx context.Context, in RunnerExecutionInput) (uuid.UUID, bool, error) {
+	if err := verifyOwned(ctx, s.Pool, "git_sources", in.TeamID, in.GitSourceID); err != nil {
+		return uuid.Nil, false, err
+	}
 	if in.Labels == nil {
 		in.Labels = []string{}
 	}
@@ -296,7 +316,7 @@ func (s *Store) runnerConfigsTx(ctx context.Context, tx pgx.Tx, sourceID uuid.UU
 		       c.labels, c.enabled, c.allow_pull_requests, c.max_runners, c.docker_mode, c.runner_image,
 		       c.cpu_limit, c.memory_limit, c.queue_wait_minutes, c.idle_timeout_minutes, c.job_timeout_minutes
 		FROM github_runner_configs c
-		JOIN git_sources g ON g.id = c.git_source_id
+		JOIN git_sources g ON g.id = c.git_source_id AND g.team_id = c.team_id
 		WHERE c.git_source_id=$1
 		ORDER BY c.id
 		FOR UPDATE OF c
@@ -338,6 +358,11 @@ func (s *Store) RunnerStatus(ctx context.Context, id uuid.UUID) (string, error) 
 }
 
 func (s *Store) SetRunnerResult(ctx context.Context, id uuid.UUID, runnerID int64, status, errMsg string) error {
+	switch status {
+	case "queued", "provisioning", "idle", "running", "failed", "cancelled", "timed_out", "completed":
+	default:
+		status = "failed"
+	}
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE github_runner_executions SET
 			runner_id=CASE WHEN $2 > 0 THEN $2 ELSE runner_id END,
@@ -373,6 +398,9 @@ func (s *Store) MarkRunnerRunning(ctx context.Context, gitSourceID uuid.UUID, ru
 		SELECT `+runnerExecCols+`
 		FROM github_runner_executions
 		WHERE git_source_id=$1 AND runner_name=$2
+		  AND status IN ('provisioning','idle','running')
+		ORDER BY updated_at DESC
+		LIMIT 1
 		FOR UPDATE
 	`, gitSourceID, runnerName).Scan)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -442,7 +470,11 @@ func (s *Store) FinishRunnerByName(ctx context.Context, gitSourceID uuid.UUID, r
 	row, err := scanRunnerExec(s.Pool.QueryRow(ctx, `
 		UPDATE github_runner_executions SET
 			status='completed', conclusion=$3, completed_at=COALESCE(completed_at, NOW()), updated_at=NOW()
-		WHERE git_source_id=$1 AND runner_name=$2 AND status IN ('provisioning','idle','running','failed')
+		WHERE id = (
+			SELECT id FROM github_runner_executions
+			WHERE git_source_id=$1 AND runner_name=$2 AND status IN ('provisioning','idle','running','failed')
+			ORDER BY updated_at DESC LIMIT 1
+		)
 		RETURNING `+runnerExecCols+`
 	`, gitSourceID, runnerName, conclusion).Scan)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -512,7 +544,7 @@ func (s *Store) EnabledRunnerConfigsForSource(ctx context.Context, sourceID uuid
 		       c.labels, c.enabled, c.allow_pull_requests, c.max_runners, c.docker_mode, c.runner_image,
 		       c.cpu_limit, c.memory_limit, c.queue_wait_minutes, c.idle_timeout_minutes, c.job_timeout_minutes
 		FROM github_runner_configs c
-		JOIN git_sources g ON g.id = c.git_source_id
+		JOIN git_sources g ON g.id = c.git_source_id AND g.team_id = c.team_id
 		WHERE c.git_source_id=$1 AND c.enabled
 		ORDER BY c.id
 	`, sourceID)
@@ -579,8 +611,5 @@ func scanRunnerExec(scan func(dest ...any) error) (*GithubRunnerExecution, error
 }
 
 func trimErr(msg string) string {
-	if len(msg) > 500 {
-		return msg[:500]
-	}
-	return msg
+	return redactTruncate(msg, 500)
 }

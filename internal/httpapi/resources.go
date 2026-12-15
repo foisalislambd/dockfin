@@ -30,6 +30,10 @@ func (a *API) handleListProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleCreateProject(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	var body struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
@@ -351,6 +355,9 @@ func (a *API) handleCreateApplication(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.FQDN = proxy.NormalizeDomains(body.FQDN)
+	if !a.checkDomainClaim(w, r, body.FQDN, "application", uuid.Nil) {
+		return
+	}
 	teamID := currentTeamID(r)
 	if _, err := a.Store.GetEnvironment(r.Context(), teamID, envID); err != nil {
 		mapStoreErr(w, err)
@@ -427,6 +434,13 @@ func (a *API) handleCreateApplication(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	// Atomic domain claim (backstop behind checkDomainClaim). On conflict
+	// another resource won the host concurrently: roll back the new app
+	// rather than leaving two resources serving the same FQDN.
+	if !a.claimDomains(w, r, teamID, "application", created.ID, created.FQDN) {
+		_ = a.Store.DeleteApplication(r.Context(), teamID, created.ID)
+		return
+	}
 	if raw := strings.TrimSpace(body.DockerComposeRaw); raw != "" {
 		created.DockerComposeRaw = raw
 		if err := a.Store.UpdateApplication(r.Context(), created); err != nil {
@@ -490,6 +504,13 @@ func (a *API) handleCreateApplication(w http.ResponseWriter, r *http.Request) {
 				if err := a.Store.UpdateApplication(r.Context(), created); err != nil {
 					mapStoreErr(w, err)
 					return
+				}
+				if err := a.claimDomainsErr(r.Context(), teamID, "application", created.ID, created.FQDN); err != nil {
+					// Auto-assigned domain lost a claim race: keep the
+					// app, drop the domain instead of failing creation.
+					created.FQDN = ""
+					_ = a.Store.UpdateApplication(r.Context(), created)
+					_ = a.claimDomainsErr(r.Context(), teamID, "application", created.ID, "")
 				}
 			}
 		}
@@ -826,6 +847,27 @@ func (a *API) handleCreateDatabase(w http.ResponseWriter, r *http.Request) {
 	if err != nil || body.Name == "" || body.Engine == "" {
 		writeError(w, http.StatusBadRequest, "environment_id, name, engine required")
 		return
+	}
+	switch body.Engine {
+	case "postgresql", "mysql", "mariadb", "mongodb", "redis", "keydb", "dragonfly", "clickhouse", "sqlite":
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported engine")
+		return
+	}
+	if body.PublicPort != nil && (*body.PublicPort < 1024 || *body.PublicPort > 65535) {
+		writeError(w, http.StatusBadRequest, "public_port must be between 1024 and 65535")
+		return
+	}
+	if body.Password != "" && len(body.Password) < 8 {
+		writeError(w, http.StatusBadRequest, "password must be at least 8 characters")
+		return
+	}
+	if img := strings.TrimSpace(body.Image); img != "" {
+		if len(img) > 255 || strings.ContainsAny(img, " \t\n\r;|&$`\"'<>") {
+			writeError(w, http.StatusBadRequest, "invalid image")
+			return
+		}
+		body.Image = img
 	}
 	teamID := currentTeamID(r)
 	if _, err := a.Store.GetEnvironment(r.Context(), teamID, envID); err != nil {

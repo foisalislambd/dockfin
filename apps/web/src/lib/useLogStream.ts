@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
+import { appendLogLines, cleanLogLine } from './logs'
 
 export type LogStreamStatus = 'connecting' | 'live' | 'ended' | 'error'
 
 function parseLogData(raw: string): string {
   try {
-    const data = JSON.parse(raw) as { line?: string }
-    return data.line ?? raw
+    const data = JSON.parse(raw) as { line?: unknown }
+    return cleanLogLine(typeof data.line === 'string' ? data.line : raw)
   } catch {
-    return raw
+    return cleanLogLine(raw)
   }
 }
 
@@ -81,6 +82,26 @@ export function useLogStream(url: string | null) {
 
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
         let buf = ''
+        // Batch bursts: a chatty container can emit hundreds of lines/sec;
+        // one setState (and full <pre> re-render) per line janks the tab.
+        let pending: string[] = []
+        let flushTimer: number | undefined
+        const flush = () => {
+          flushTimer = undefined
+          if (!pending.length) return
+          const batch = pending
+          pending = []
+          setLines((prev) => appendLogLines(prev, batch))
+        }
+        const queueLine = (line: string) => {
+          pending.push(line)
+          if (pending.length >= 200) {
+            if (flushTimer !== undefined) window.clearTimeout(flushTimer)
+            flush()
+          } else if (flushTimer === undefined) {
+            flushTimer = window.setTimeout(flush, 80)
+          }
+        }
         const onEvent = (event: string, data: string) => {
           if (event === 'ping') return
           if (event === 'meta') {
@@ -89,6 +110,7 @@ export function useLogStream(url: string | null) {
             return
           }
           if (event === 'done') {
+            flush()
             setStatus((s) => (s === 'error' ? s : 'ended'))
             return
           }
@@ -99,8 +121,7 @@ export function useLogStream(url: string | null) {
           }
           if (event === 'log' || event === 'message') {
             opened = true
-            const line = parseLogData(data)
-            setLines((prev) => [...prev.slice(-2000), line])
+            queueLine(parseLogData(data))
             setStatus('live')
           }
         }
@@ -110,6 +131,7 @@ export function useLogStream(url: string | null) {
           if (done) break
           buf = consumeSse(buf + value, onEvent)
         }
+        flush()
         if (ac.signal.aborted) return
         if (!opened) {
           setStatus('error')

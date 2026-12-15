@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"net/url"
@@ -75,10 +77,10 @@ func BuildMaintenanceConfig(hosts []MaintenanceHost) (MaintenanceConfig, error) 
 			continue
 		}
 		seen[host] = struct{}{}
-		id := sanitize(h.ID + "-" + host)
-		if id == "" {
-			id = sanitize(host)
-		}
+		// Hash suffix: sanitize alone maps a-b.example.com and a.b-example.com
+		// to the same router name, silently dropping one maintenance host.
+		sum := sha256.Sum256([]byte(host))
+		id := sanitize(h.ID+"-"+host) + "-" + hex.EncodeToString(sum[:4])
 		r := router{
 			Rule:        fmt.Sprintf("Host(`%s`)", host),
 			EntryPoints: []string{"http", "https"},
@@ -92,6 +94,9 @@ func BuildMaintenanceConfig(hosts []MaintenanceHost) (MaintenanceConfig, error) 
 		}
 		doc.HTTP.Routers["dockfin-maint-"+id] = r
 		msg := strings.TrimSpace(h.Message)
+		if len(msg) > 500 {
+			msg = msg[:500]
+		}
 		if msg == "" {
 			msg = "This site is temporarily unavailable."
 		}
@@ -133,20 +138,19 @@ func maintenanceHTML(message string) string {
 func nginxEscape(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
+	// nginx expands $variables inside return text ("$remote_addr" in a
+	// maintenance message would leak the visitor IP into the page and break
+	// on unknown variables). &#36; renders as a literal $ in HTML.
+	s = strings.ReplaceAll(s, "$", "&#36;")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
 	return s
 }
 
 func safeProxyHost(host string) bool {
-	if host == "" || len(host) > 253 || strings.Contains(host, "..") {
-		return false
-	}
-	for _, r := range host {
-		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-'
-		if !ok {
-			return false
-		}
-	}
-	return strings.Contains(host, ".")
+	// An invalid server_name makes nginx refuse to start and an invalid
+	// Host() rule can poison Traefik's whole dynamic file.
+	return strings.Contains(host, ".") && validHostname(host)
 }
 
 // CatchallConfig is Coolify's unknown-host response: a low-priority 503, or a redirect.
@@ -167,7 +171,7 @@ func BuildCatchallYAML(cfg CatchallConfig) (string, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return "", fmt.Errorf("catch-all URL must be an http(s) address")
 		}
-		if strings.ContainsAny(target, "\n\r`") {
+		if strings.ContainsAny(target, "\n\r` \t{}") || u.User != nil || u.Fragment != "" {
 			return "", fmt.Errorf("catch-all URL is invalid")
 		}
 	}
@@ -197,8 +201,10 @@ func BuildCatchallYAML(cfg CatchallConfig) (string, error) {
 		httpDoc["middlewares"] = map[string]any{
 			"dockfin-catchall-redirect": map[string]any{
 				"redirectRegex": map[string]any{
-					"regex":       "(.*)",
-					"replacement": target,
+					"regex": "(.*)",
+					// redirectRegex replacement is a Go regexp template: a literal
+					// $ in the target URL must be doubled or it expands captures.
+					"replacement": strings.ReplaceAll(target, "$", "$$"),
 					"permanent":   cfg.Permanent,
 				},
 			},

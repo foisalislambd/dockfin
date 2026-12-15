@@ -27,11 +27,11 @@ func (a *API) handleCreateTeam(w http.ResponseWriter, r *http.Request) {
 		Name        string `json:"name"`
 		Description string `json:"description"`
 	}
-	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Name) == "" {
+	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Name) == "" || len(strings.TrimSpace(body.Name)) > 200 {
 		writeError(w, http.StatusBadRequest, "name required")
 		return
 	}
-	team, err := a.Store.CreateTeam(r.Context(), currentUser(r).ID, body.Name, body.Description)
+	team, err := a.Store.CreateTeam(r.Context(), currentUser(r).ID, strings.TrimSpace(body.Name), body.Description)
 	if err != nil {
 		mapStoreErr(w, err)
 		return
@@ -65,7 +65,13 @@ func (a *API) handleOauthStart(w http.ResponseWriter, r *http.Request) {
 	}
 	spec, err := buildOauthProviderSpec(r.Context(), provider, m)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		// Spec errors can embed the configured issuer/base URL and the
+		// discovery response; keep detail in the log only. This endpoint
+		// is unauthenticated.
+		if a.Logger != nil {
+			a.Logger.Warn("oauth provider spec failed", "provider", provider, "error", err.Error())
+		}
+		writeError(w, http.StatusBadGateway, "oauth provider is not available")
 		return
 	}
 	conf := &oauth2.Config{
@@ -162,7 +168,10 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	spec, err := buildOauthProviderSpec(r.Context(), provider, m)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		if a.Logger != nil {
+			a.Logger.Warn("oauth provider spec failed", "provider", provider, "error", err.Error())
+		}
+		writeError(w, http.StatusBadGateway, "oauth provider is not available")
 		return
 	}
 	conf := &oauth2.Config{
@@ -177,16 +186,29 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, exchErr.Error())
 		return
 	}
-	tok, err := conf.Exchange(r.Context(), code, exchOpts...)
+	// Bound the provider round-trips: this route has no request timeout,
+	// so a hanging IdP would otherwise pin the goroutine indefinitely.
+	// Provider error bodies are logged, never returned: they can contain
+	// internal endpoints or echo credential material.
+	exchCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	tok, err := conf.Exchange(exchCtx, code, exchOpts...)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "oauth exchange failed: "+err.Error())
+		if a.Logger != nil {
+			a.Logger.Warn("oauth exchange failed", "provider", provider, "error", err.Error())
+		}
+		writeError(w, http.StatusBadGateway, "oauth exchange failed")
 		return
 	}
-	profile, err := fetchOauthProfile(r.Context(), conf, tok, spec.UserInfoURL, provider)
+	profile, err := fetchOauthProfile(exchCtx, conf, tok, spec.UserInfoURL, provider, spec.TrustEmail)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "failed to fetch profile: "+err.Error())
+		if a.Logger != nil {
+			a.Logger.Warn("oauth profile fetch failed", "provider", provider, "error", err.Error())
+		}
+		writeError(w, http.StatusBadGateway, "failed to fetch profile")
 		return
 	}
+	profile.Email = strings.ToLower(strings.TrimSpace(profile.Email))
 	if profile.ID == "" {
 		writeError(w, http.StatusBadGateway, "provider did not return a user id")
 		return
@@ -212,7 +234,7 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 			}
 			user = existing
 		case existErr == store.ErrNotFound:
-			if !profile.EmailVerified {
+			if !profile.EmailVerified && !profile.RegisterUnverified {
 				writeError(w, http.StatusForbidden, "provider email is not verified")
 				return
 			}
@@ -236,7 +258,25 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 			if name == "" {
 				name = profile.Email
 			}
+			// OAuth must not bypass the first-account setup token.
+			// Providers are normally configured by an existing admin, but
+			// a restored/pre-seeded database could have one enabled on an
+			// instance with no users yet. Hold registerMu across the
+			// count + create so this cannot race password registration.
+			registerMu.Lock()
+			usersBefore, countErr := a.Store.CountUsers(r.Context())
+			if countErr != nil {
+				registerMu.Unlock()
+				mapStoreErr(w, countErr)
+				return
+			}
+			if a.setupTokenRequired(usersBefore) {
+				registerMu.Unlock()
+				writeSetupTokenRequired(w)
+				return
+			}
 			newUser, _, createErr := a.Store.CreateUserOAuth(r.Context(), profile.Email, name)
+			registerMu.Unlock()
 			if createErr != nil {
 				mapStoreErr(w, createErr)
 				return
@@ -256,7 +296,13 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if has, err := a.Store.UserHasTOTP(r.Context(), user.ID); err == nil && has {
+	hasTOTP, err := a.Store.UserHasTOTP(r.Context(), user.ID)
+	if err != nil {
+		// Fail closed: a store error must never skip the second factor.
+		mapStoreErr(w, err)
+		return
+	}
+	if hasTOTP {
 		challenge, err := a.Store.CreateAuthChallenge(r.Context(), user.ID, "totp", 5*time.Minute)
 		if err != nil {
 			mapStoreErr(w, err)
@@ -270,6 +316,7 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	a.recordAuth(r, user, user.Email, "login", "Signed in via "+provider, http.StatusOK)
 	http.Redirect(w, r, "/dashboard", http.StatusFound)
 }
 
@@ -280,6 +327,28 @@ type oauthProviderSpec struct {
 	TokenURL    string
 	UserInfoURL string
 	Scopes      []string
+	// TrustEmail marks providers whose email claim may be treated as
+	// verified for account linking even without an explicit verified
+	// flag (a single-tenant Azure app: the tenant admin controls mail).
+	TrustEmail bool
+}
+
+// validateOauthBaseURL checks an operator-configured provider base URL
+// before the client secret / access token are sent to it. Metadata and
+// link-local hosts are refused, as are embedded credentials, queries, and
+// fragments that would silently change the endpoint being called.
+func validateOauthBaseURL(base string) error {
+	u, err := url.Parse(base)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Errorf("oauth base url is not allowed")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("oauth base url is not allowed")
+	}
+	if git.BlockedFetchHost(u.Hostname()) {
+		return fmt.Errorf("oauth base url is not allowed")
+	}
+	return nil
 }
 
 func buildOauthProviderSpec(ctx context.Context, provider string, m *store.OauthMaterial) (*oauthProviderSpec, error) {
@@ -296,8 +365,7 @@ func buildOauthProviderSpec(ctx context.Context, provider string, m *store.Oauth
 		if base == "" {
 			base = "https://gitlab.com"
 		}
-		u, err := url.Parse(base)
-		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || git.BlockedFetchHost(u.Hostname()) {
+		if err := validateOauthBaseURL(base); err != nil {
 			return nil, fmt.Errorf("gitlab base url is not allowed")
 		}
 		return &oauthProviderSpec{
@@ -325,11 +393,20 @@ func buildOauthProviderSpec(ctx context.Context, provider string, m *store.Oauth
 		if tenant == "" {
 			tenant = "common"
 		}
+		if tenant != url.PathEscape(tenant) {
+			return nil, fmt.Errorf("azure tenant is not allowed")
+		}
+		// With a multi-tenant endpoint (common/organizations/consumers)
+		// anyone can register a tenant and set an arbitrary mail claim,
+		// so the email must not be trusted for linking to an existing
+		// account. A specific tenant's mail is admin-controlled.
+		trust := tenant != "common" && tenant != "organizations" && tenant != "consumers"
 		return &oauthProviderSpec{
 			AuthURL:     fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/authorize", tenant),
 			TokenURL:    fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", tenant),
 			UserInfoURL: "https://graph.microsoft.com/v1.0/me",
 			Scopes:      []string{"openid", "email", "profile", "User.Read"},
+			TrustEmail:  trust,
 		}, nil
 	case "discord":
 		return &oauthProviderSpec{
@@ -342,6 +419,9 @@ func buildOauthProviderSpec(ctx context.Context, provider string, m *store.Oauth
 		base := strings.TrimRight(strings.TrimSpace(m.BaseURL), "/")
 		if base == "" {
 			return nil, fmt.Errorf("base_url is not configured for %s", provider)
+		}
+		if err := validateOauthBaseURL(base); err != nil {
+			return nil, fmt.Errorf("base_url is not allowed for %s", provider)
 		}
 		// Keep hardcoded /oauth/* paths — these vendors often do not serve
 		// discovery at the configured base URL.
@@ -401,9 +481,13 @@ type oauthProfile struct {
 	Email         string
 	Name          string
 	EmailVerified bool
+	// RegisterUnverified allows creating a NEW account with an unverified
+	// provider email (never linking to an existing one). Used for Azure
+	// multi-tenant sign-in, where Graph returns no verified flag.
+	RegisterUnverified bool
 }
 
-func fetchOauthProfile(ctx context.Context, conf *oauth2.Config, tok *oauth2.Token, userInfoURL, provider string) (*oauthProfile, error) {
+func fetchOauthProfile(ctx context.Context, conf *oauth2.Config, tok *oauth2.Token, userInfoURL, provider string, trustEmail bool) (*oauthProfile, error) {
 	client := conf.Client(ctx, tok)
 	raw, err := fetchOauthJSON(ctx, client, userInfoURL, provider)
 	if err != nil {
@@ -446,7 +530,11 @@ func fetchOauthProfile(ctx context.Context, conf *oauth2.Config, tok *oauth2.Tok
 			profile.Email = rawOauthStr(raw, "userPrincipalName")
 		}
 		profile.Name = rawOauthStr(raw, "displayName")
-		profile.EmailVerified = profile.Email != ""
+		// Graph /me has no email-verified flag. Only a single-tenant app
+		// (trustEmail) may link by email; multi-tenant sign-in may create
+		// a fresh account but never take over an existing one.
+		profile.EmailVerified = trustEmail && profile.Email != ""
+		profile.RegisterUnverified = profile.Email != ""
 	case "oidc":
 		profile.ID = rawOauthStr(raw, "sub")
 		profile.Email = rawOauthStr(raw, "email")
@@ -504,7 +592,9 @@ func rawOauthStr(m map[string]any, key string) string {
 	case float64:
 		return fmt.Sprintf("%.0f", t)
 	default:
-		return fmt.Sprintf("%v", t)
+		// Booleans/objects/arrays are never a valid id, email, or name;
+		// stringifying them could collide distinct provider accounts.
+		return ""
 	}
 }
 
@@ -542,7 +632,7 @@ func fetchGithubPrimaryEmail(ctx context.Context, client *http.Client) string {
 		Primary  bool   `json:"primary"`
 		Verified bool   `json:"verified"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&emails); err != nil {
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&emails); err != nil {
 		return ""
 	}
 	for _, e := range emails {
@@ -578,7 +668,7 @@ func fetchBitbucketPrimaryEmail(ctx context.Context, client *http.Client) (strin
 			IsConfirmed bool   `json:"is_confirmed"`
 		} `json:"values"`
 	}
-	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&payload); err != nil {
 		return "", false
 	}
 	for _, e := range payload.Values {

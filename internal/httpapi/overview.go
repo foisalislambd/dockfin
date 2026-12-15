@@ -24,7 +24,16 @@ func (a *API) redactOverview(r *http.Request, ov *store.TeamOverview) *store.Tea
 		return ov
 	}
 	scope, err := a.Store.MemberAccess(r.Context(), currentTeamID(r), currentUser(r).ID, "")
-	if err != nil || scope.Unrestricted {
+	if err != nil {
+		// Fail closed: never return the unredacted overview on an ACL error.
+		return &store.TeamOverview{
+			RecentProjects:     []store.Project{},
+			Deployments:        []store.OverviewDeployment{},
+			Attention:          []store.AttentionItem{},
+			FrozenEnvironments: []store.FrozenEnvironment{},
+		}
+	}
+	if scope.Unrestricted {
 		return ov
 	}
 	allow := func(id *uuid.UUID) bool {
@@ -64,6 +73,7 @@ func (a *API) redactOverview(r *http.Request, ov *store.TeamOverview) *store.Tea
 	}
 	ov.FrozenEnvironments = frozen
 	ov.Counts.Projects = len(scope.Grants)
+	ov.Counts.Servers = 0
 	ov.Counts.Applications, ov.Counts.Databases, ov.Counts.Services = a.countScopedResources(r, scope)
 	ov.DeployWindow = store.DeployWindow{}
 	ov.Queue = store.DeployQueue{}

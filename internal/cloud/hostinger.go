@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -42,8 +44,21 @@ func (h Hostinger) base() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	host := strings.ToLower(u)
-	if !strings.HasPrefix(host, "https://developers.hostinger.com") && !strings.Contains(host, "://127.0.0.1") && !strings.Contains(host, "://localhost") {
+	// Exact hostname match: a prefix check would accept
+	// developers.hostinger.com.evil.example or 127.0.0.1.evil.example and
+	// leak the bearer token to that host.
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return "", fmt.Errorf("hostinger base URL is not allowed")
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "developers.hostinger.com":
+		if parsed.Scheme != "https" {
+			return "", fmt.Errorf("hostinger base URL is not allowed")
+		}
+	case "127.0.0.1", "localhost", "::1":
+		// local test servers only
+	default:
 		return "", fmt.Errorf("hostinger base URL is not allowed")
 	}
 	return u, nil
@@ -112,14 +127,14 @@ type VirtualMachine struct {
 }
 
 func (v VirtualMachine) PublicIP() string {
-	for _, ip := range v.IPv4 {
-		if strings.TrimSpace(ip.Address) != "" {
-			return ip.Address
-		}
-	}
-	for _, ip := range v.IPv6 {
-		if strings.TrimSpace(ip.Address) != "" {
-			return ip.Address
+	for _, list := range [][]struct {
+		Address string `json:"address"`
+	}{v.IPv4, v.IPv6} {
+		for _, ip := range list {
+			addr := strings.TrimSpace(ip.Address)
+			if parsed := net.ParseIP(addr); parsed != nil && !parsed.IsUnspecified() {
+				return parsed.String()
+			}
 		}
 	}
 	return ""
@@ -172,11 +187,17 @@ type PurchaseOrder struct {
 }
 
 func (h Hostinger) Purchase(ctx context.Context, order PurchaseOrder) (VirtualMachine, error) {
-	if strings.TrimSpace(order.ItemID) == "" || order.DataCenterID == 0 || order.TemplateID == 0 {
+	if strings.TrimSpace(order.ItemID) == "" || order.DataCenterID <= 0 || order.TemplateID <= 0 {
 		return VirtualMachine{}, fmt.Errorf("item_id, data_center_id, and template_id are required")
 	}
-	if strings.TrimSpace(order.PublicKey) == "" {
-		return VirtualMachine{}, fmt.Errorf("public key is required")
+	if !kvmPlan.MatchString(strings.TrimSpace(order.ItemID)) {
+		return VirtualMachine{}, fmt.Errorf("item_id is not a KVM VPS plan")
+	}
+	if err := validatePublicKey(order.PublicKey); err != nil {
+		return VirtualMachine{}, err
+	}
+	if order.Hostname != "" && !validHostname(order.Hostname) {
+		return VirtualMachine{}, fmt.Errorf("hostname is not a valid DNS name")
 	}
 	setup := map[string]any{
 		"data_center_id": order.DataCenterID,

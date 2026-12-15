@@ -39,3 +39,21 @@ func TestProvisionValidation(t *testing.T) {
 		t.Fatal("expected error for unsupported provider")
 	}
 }
+
+func TestProvisionRejectsBadNameAndKey(t *testing.T) {
+	base := ProvisionRequest{Provider: "hetzner", Token: "t", Name: "web-1",
+		PublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample"}
+	for _, mutate := range []func(*ProvisionRequest){
+		func(r *ProvisionRequest) { r.Name = "web 1; rm -rf" },
+		func(r *ProvisionRequest) { r.Name = "-bad-" },
+		func(r *ProvisionRequest) { r.PublicKey = "command=\"id\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample" },
+		func(r *ProvisionRequest) { r.PublicKey = "ssh-ed25519 not!base64!" },
+		func(r *ProvisionRequest) { r.Region = "nbg1 evil" },
+	} {
+		req := base
+		mutate(&req)
+		if _, err := Provision(context.Background(), req); err == nil {
+			t.Fatalf("accepted %+v", req)
+		}
+	}
+}

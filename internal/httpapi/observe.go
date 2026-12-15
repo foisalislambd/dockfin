@@ -32,6 +32,13 @@ func newHTTPMetrics() *httpMetrics {
 }
 
 func metricKey(method, route, status string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions:
+	default:
+		// Arbitrary method tokens must not create unbounded metric series.
+		method = "OTHER"
+	}
 	return method + "\x00" + route + "\x00" + status
 }
 

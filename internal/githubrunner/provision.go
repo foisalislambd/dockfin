@@ -10,10 +10,62 @@ import (
 	"github.com/dockfin/dockfin/internal/git/githubapp"
 	"github.com/dockfin/dockfin/internal/sshdial"
 	"github.com/dockfin/dockfin/internal/sshx"
+	"github.com/dockfin/dockfin/internal/storagemount"
 	"github.com/dockfin/dockfin/internal/store"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 )
+
+// prepareSecretsDir creates SecretsDir if missing and refuses a symlink or a
+// path resolving elsewhere: the JIT env file is written inside it, and a
+// planted symlink would redirect that secret (and the chmod) to another dir.
+func prepareSecretsDir(client *ssh.Client) error {
+	canonical, kind, err := storagemount.Inspect(client, SecretsDir)
+	if err != nil {
+		return err
+	}
+	if err := storagemount.AcceptCanonical(SecretsDir, canonical); err != nil {
+		return err
+	}
+	switch kind {
+	case "dir":
+	case "missing":
+		if _, _, err := sshx.RunArgs(client, "mkdir", "-p", SecretsDir); err != nil {
+			return err
+		}
+		canonical, kind, err = storagemount.Inspect(client, SecretsDir)
+		if err != nil {
+			return err
+		}
+		if err := storagemount.AcceptCanonical(SecretsDir, canonical); err != nil {
+			return err
+		}
+		if kind != "dir" {
+			return fmt.Errorf("%s is not a directory", SecretsDir)
+		}
+	default:
+		return fmt.Errorf("%s is not a directory", SecretsDir)
+	}
+	_, _, err = sshx.RunArgs(client, "chmod", "700", SecretsDir)
+	return err
+}
+
+// jitEnvFileContent renders the env file for one JIT config. The encoded
+// config is a single base64 token; anything else (a newline above all) would
+// inject extra variables into the runner container via docker --env-file.
+func jitEnvFileContent(encoded string) (string, error) {
+	if encoded == "" || len(encoded) > 65536 {
+		return "", fmt.Errorf("runner registration returned an invalid config")
+	}
+	for _, r := range encoded {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '+' || r == '/' || r == '=' || r == '-' || r == '_'
+		if !ok {
+			return "", fmt.Errorf("runner registration returned an invalid config")
+		}
+	}
+	return "ACTIONS_RUNNER_INPUT_JITCONFIG=" + encoded + "\n", nil
+}
 
 // Provision claims one queued execution and starts its container.
 // A nil result means another worker took it or no server had capacity.
@@ -34,10 +86,7 @@ func startReserved(ctx context.Context, st *store.Store, pool *sshx.Pool, reserv
 		return err
 	}
 	cfg := reserved.Config
-	if _, _, err := sshx.RunArgs(client, "mkdir", "-p", SecretsDir); err != nil {
-		return err
-	}
-	if _, _, err := sshx.RunArgs(client, "chmod", "700", SecretsDir); err != nil {
+	if err := prepareSecretsDir(client); err != nil {
 		return err
 	}
 	prepare, err := PrepareArgs(reserved.ExecutionID, cfg.RunnerImage, cfg.DockerMode, cfg.CPULimit, cfg.MemoryLimit)
@@ -56,7 +105,7 @@ func startReserved(ctx context.Context, st *store.Store, pool *sshx.Pool, reserv
 		}
 	}
 	if cfg.DockerMode == "dind" {
-		if err := waitForDocker(client, reserved.ExecutionID); err != nil {
+		if err := waitForDocker(ctx, client, reserved.ExecutionID); err != nil {
 			return err
 		}
 	}
@@ -83,12 +132,17 @@ func startReserved(ctx context.Context, st *store.Store, pool *sshx.Pool, reserv
 	if err != nil {
 		return err
 	}
+	jitEnv, err := jitEnvFileContent(jit.EncodedConfig)
+	if err != nil {
+		_ = app.DeleteRunner(sec.InstallationID, jit.ID)
+		return err
+	}
 	if err := st.SetRunnerResult(ctx, reserved.ExecutionID, jit.ID, "provisioning", ""); err != nil {
 		_ = app.DeleteRunner(sec.InstallationID, jit.ID)
 		return err
 	}
 	envPath := EnvPath(reserved.ExecutionID)
-	if err := sshx.WriteFile(client, envPath, []byte("ACTIONS_RUNNER_INPUT_JITCONFIG="+jit.EncodedConfig+"\n")); err != nil {
+	if err := sshx.WriteFile(client, envPath, []byte(jitEnv)); err != nil {
 		_ = app.DeleteRunner(sec.InstallationID, jit.ID)
 		return err
 	}
@@ -123,7 +177,13 @@ func startReserved(ctx context.Context, st *store.Store, pool *sshx.Pool, reserv
 		_ = app.DeleteRunner(sec.InstallationID, jit.ID)
 		return err
 	}
-	_, _, _ = sshx.RunArgs(client, "rm", "-f", envPath)
+	// The JIT secret must not stay on disk for the life of the job. If it
+	// cannot be removed, fail the start so cleanup removes the container
+	// and the secret files together.
+	if _, stderr, err := sshx.RunArgs(client, "rm", "-f", envPath); err != nil {
+		_ = app.DeleteRunner(sec.InstallationID, jit.ID)
+		return fmt.Errorf("remove runner secret: %s", strings.TrimSpace(stderr))
+	}
 	idle, err := st.MarkRunnerIdle(ctx, reserved.ExecutionID, jit.ID)
 	if err != nil {
 		return err
@@ -145,6 +205,9 @@ func startReserved(ctx context.Context, st *store.Store, pool *sshx.Pool, reserv
 func failStart(ctx context.Context, st *store.Store, pool *sshx.Pool, reserved *store.ReservedRunner, cause error) error {
 	cleanupExecution(ctx, st, pool, reserved.TeamID, reserved.ServerID, reserved.GitSourceID, reserved.ExecutionID)
 	msg := cause.Error()
+	if len(msg) > 500 {
+		msg = msg[:500]
+	}
 	if reserved.Attempts >= MaxAttempts {
 		return st.SetRunnerResult(ctx, reserved.ExecutionID, 0, "failed", fmt.Sprintf("could not start a runner after %d attempts: %s", reserved.Attempts, msg))
 	}
@@ -189,7 +252,7 @@ func Reconcile(ctx context.Context, st *store.Store, pool *sshx.Pool, logger *sl
 		exec := item.Execution
 		switch exec.Status {
 		case "queued":
-			if exec.QueuedAt != nil && now.Sub(*exec.QueuedAt) > time.Duration(exec.QueueWaitMinutes)*time.Minute {
+			if exec.QueueWaitMinutes > 0 && exec.QueuedAt != nil && now.Sub(*exec.QueuedAt) > time.Duration(exec.QueueWaitMinutes)*time.Minute {
 				_ = st.SetRunnerResult(ctx, exec.ID, 0, "timed_out", "the job waited too long for a free runner")
 				continue
 			}
@@ -206,12 +269,12 @@ func Reconcile(ctx context.Context, st *store.Store, pool *sshx.Pool, logger *sl
 				finishCleanup(ctx, st, pool, exec)
 			}
 		case "idle":
-			if exec.ReadyAt != nil && now.Sub(*exec.ReadyAt) > time.Duration(item.IdleTimeoutMinutes)*time.Minute {
+			if item.IdleTimeoutMinutes > 0 && exec.ReadyAt != nil && now.Sub(*exec.ReadyAt) > time.Duration(item.IdleTimeoutMinutes)*time.Minute {
 				_ = st.SetRunnerResult(ctx, exec.ID, 0, "timed_out", "the runner received no job")
 				finishCleanup(ctx, st, pool, exec)
 			}
 		case "running":
-			if exec.StartedAt != nil && now.Sub(*exec.StartedAt) > time.Duration(item.JobTimeoutMinutes)*time.Minute {
+			if item.JobTimeoutMinutes > 0 && exec.StartedAt != nil && now.Sub(*exec.StartedAt) > time.Duration(item.JobTimeoutMinutes)*time.Minute {
 				_ = st.SetRunnerResult(ctx, exec.ID, 0, "timed_out", "the job ran longer than the limit")
 				finishCleanup(ctx, st, pool, exec)
 			}
@@ -277,14 +340,18 @@ func runDocker(client *ssh.Client, argv []string) error {
 	return fmt.Errorf("%s", msg)
 }
 
-func waitForDocker(client *ssh.Client, id uuid.UUID) error {
+func waitForDocker(ctx context.Context, client *ssh.Client, id uuid.UUID) error {
 	argv := DockerReadyArgs(id)
 	for i := 0; i < 60; i++ {
 		out, _, err := sshx.RunArgs(client, argv...)
 		if err == nil && strings.TrimSpace(out) != "" {
 			return nil
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
 	return fmt.Errorf("the Docker sidecar did not start within 60 seconds")
 }

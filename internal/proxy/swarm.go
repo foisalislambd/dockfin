@@ -23,7 +23,7 @@ func SwarmManager(client *ssh.Client) bool {
 }
 
 func safeStackToken(s string) bool {
-	if s == "" || len(s) > 200 {
+	if s == "" || len(s) > 200 || strings.HasPrefix(s, "-") || strings.HasPrefix(s, ".") {
 		return false
 	}
 	for _, r := range s {
@@ -92,7 +92,7 @@ func TraefikStackCompose(image, network, acmeEmail string) (string, error) {
 	if acmeEmail == "" {
 		acmeEmail = "admin@sslip.io"
 	}
-	if !safeStackToken(image) || !safeStackToken(network) || strings.ContainsAny(acmeEmail, "\n\r'\"") {
+	if !safeStackToken(image) || !safeStackToken(network) || !validACMEEmail(acmeEmail) {
 		return "", fmt.Errorf("invalid swarm traefik settings")
 	}
 	return fmt.Sprintf(`services:
@@ -183,7 +183,9 @@ func syncSwarmMaintenance(client *ssh.Client, network string, cfg MaintenanceCon
 }
 
 func reloadSwarmCaddy(client *ssh.Client) {
-	out, _, err := sshx.RunArgs(client, "docker", "ps", "-q", "--filter", "name=dockfin-proxy")
+	// Swarm names tasks dockfin-proxy_<service>.1.<id>; a bare substring
+	// filter could exec into an unrelated tenant container.
+	out, _, err := sshx.RunArgs(client, "docker", "ps", "-q", "--filter", "name=dockfin-proxy_")
 	if err != nil {
 		return
 	}

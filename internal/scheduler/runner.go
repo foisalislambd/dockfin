@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dockfin/dockfin/internal/backup"
@@ -27,6 +29,12 @@ type Runner struct {
 	DataDir     string
 	DatabaseURL string
 	cancel      context.CancelFunc
+	started     atomic.Bool
+	// Guards so a slow health/proxy/reconcile pass cannot stack up or
+	// block the minute tick (which would skip cron minutes entirely).
+	healthMu    sync.Mutex
+	repairMu    sync.Mutex
+	reconcileMu sync.Mutex
 }
 
 func New(st *store.Store, pool *sshx.Pool, logger *slog.Logger, dataDir, databaseURL string) *Runner {
@@ -37,6 +45,9 @@ func New(st *store.Store, pool *sshx.Pool, logger *slog.Logger, dataDir, databas
 }
 
 func (r *Runner) Start(ctx context.Context) {
+	if !r.started.CompareAndSwap(false, true) {
+		return
+	}
 	ctx, r.cancel = context.WithCancel(ctx)
 	go r.loop(ctx)
 }
@@ -47,24 +58,41 @@ func (r *Runner) Stop() {
 	}
 }
 
-func (r *Runner) loop(ctx context.Context) {
-	// Align to next local-minute boundary, then tick every minute.
-	now := time.Now()
-	wait := time.Until(now.Truncate(time.Minute).Add(time.Minute))
+// minuteWait is the delay until the next local-minute boundary.
+func minuteWait(now time.Time) time.Duration {
+	wait := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
 	if wait <= 0 {
-		wait = time.Minute
+		return time.Minute
 	}
-	timer := time.NewTimer(wait)
+	return wait
+}
+
+func (r *Runner) loop(ctx context.Context) {
+	timer := time.NewTimer(minuteWait(time.Now()))
 	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			r.tick(ctx)
-			timer.Reset(time.Minute)
+			r.tickSafe(ctx)
+			// Re-align to the wall-clock minute instead of Reset(minute):
+			// a fixed reset drifts by the tick duration every minute and
+			// eventually skips a cron minute altogether.
+			timer.Reset(minuteWait(time.Now()))
 		}
 	}
+}
+
+// tickSafe runs one tick; a panic in any job must not kill the scheduler
+// (and with it every other tenant's backups and tasks).
+func (r *Runner) tickSafe(ctx context.Context) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.Logger.Error("scheduler tick panic", "panic", rec)
+		}
+	}()
+	r.tick(ctx)
 }
 
 func (r *Runner) tick(ctx context.Context) {
@@ -76,9 +104,46 @@ func (r *Runner) tick(ctx context.Context) {
 	r.runInstanceBackup(ctx, minute)
 	r.runDockerCleanups(ctx, minute)
 	r.runAutoUpdate(ctx, minute)
-	r.repairProxyNetworks(ctx)
-	r.runServerHealth(ctx)
-	githubrunner.Reconcile(ctx, r.Store, r.SSH, r.Logger)
+	// Slow SSH passes run off-tick (guarded against overlap) so they
+	// cannot delay or skip the next minute's cron jobs.
+	go r.guarded(ctx, &r.repairMu, "proxy repair", r.repairProxyNetworks)
+	go r.guarded(ctx, &r.healthMu, "server health", r.runServerHealth)
+	go r.guarded(ctx, &r.reconcileMu, "runner reconcile", func(ctx context.Context) {
+		githubrunner.Reconcile(ctx, r.Store, r.SSH, r.Logger)
+	})
+}
+
+func (r *Runner) guarded(ctx context.Context, mu *sync.Mutex, name string, fn func(context.Context)) {
+	if !mu.TryLock() {
+		return
+	}
+	defer mu.Unlock()
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.Logger.Error("scheduler job panic", "job", name, "panic", rec)
+		}
+	}()
+	fn(ctx)
+}
+
+// finishTask/finishBackup record a terminal state even when the scheduler
+// context was cancelled mid-job; otherwise executions stick in "running".
+func (r *Runner) finishTask(ctx context.Context, execID uuid.UUID, status, out string) {
+	if ctx.Err() != nil {
+		ctx = context.Background()
+	}
+	if err := r.Store.FinishTaskExecution(ctx, execID, status, out); err != nil {
+		r.Logger.Error("finish task execution", "exec", execID, "err", err)
+	}
+}
+
+func (r *Runner) finishBackup(ctx context.Context, execID uuid.UUID, status string, size int64, msg string) {
+	if ctx.Err() != nil {
+		ctx = context.Background()
+	}
+	if err := r.Store.FinishBackupExecution(ctx, execID, status, size, msg); err != nil {
+		r.Logger.Error("finish backup execution", "exec", execID, "err", err)
+	}
 }
 
 func (r *Runner) runTasks(ctx context.Context, minute time.Time) {
@@ -117,6 +182,9 @@ func (r *Runner) ExecuteTaskNow(ctx context.Context, t store.ScheduledTaskRow, e
 func (r *Runner) executeTask(ctx context.Context, t store.ScheduledTaskRow, execID uuid.UUID) {
 	done := false
 	defer func() {
+		if rec := recover(); rec != nil {
+			r.Logger.Error("scheduled task panic", "task", t.ID, "panic", rec)
+		}
 		if !done {
 			_ = r.Store.FinishTaskExecution(context.Background(), execID, "failed", "interrupted")
 		}
@@ -124,14 +192,18 @@ func (r *Runner) executeTask(ctx context.Context, t store.ScheduledTaskRow, exec
 
 	client, container, err := r.dialForResource(ctx, t.TeamID, t.ResourceType, t.ResourceID)
 	if err != nil {
-		_ = r.Store.FinishTaskExecution(ctx, execID, "failed", err.Error())
+		r.finishTask(ctx, execID, "failed", err.Error())
 		done = true
 		return
 	}
-	if t.Container != "" {
+	// Always resolve ownership, including the default container: a custom
+	// consistent name is not proof the container belongs to this resource
+	// (another tenant may own a container with the same name), so it needs
+	// the compose-project label check like any named container.
+	{
 		resolved, owned := resolveOwnedContainer(t.ResourceType, t.ResourceID, t.Container, container)
 		if resolved == "" {
-			_ = r.Store.FinishTaskExecution(ctx, execID, "failed", "container is not part of this resource")
+			r.finishTask(ctx, execID, "failed", "container is not part of this resource")
 			done = true
 			return
 		}
@@ -139,7 +211,7 @@ func (r *Runner) executeTask(ctx context.Context, t store.ScheduledTaskRow, exec
 			project := taskComposeProject(t.ResourceType, t.ResourceID)
 			label, err := composeProjectLabel(client, resolved)
 			if err != nil || project == "" || label != project {
-				_ = r.Store.FinishTaskExecution(ctx, execID, "failed", "container is not part of this resource")
+				r.finishTask(ctx, execID, "failed", "container is not part of this resource")
 				done = true
 				return
 			}
@@ -149,15 +221,17 @@ func (r *Runner) executeTask(ctx context.Context, t store.ScheduledTaskRow, exec
 	// Always run inside a container — never fall through to a raw host shell
 	// (that would execute arbitrary cron commands on the VPS).
 	if container == "" || reservedTaskContainer(container) {
-		_ = r.Store.FinishTaskExecution(ctx, execID, "failed", "no container resolved for scheduled task")
+		r.finishTask(ctx, execID, "failed", "no container resolved for scheduled task")
 		done = true
 		return
 	}
 	cmd := fmt.Sprintf("docker exec %s sh -lc %s", shellQuote(container), shellQuote(t.Command))
-	stdout, stderr, err := sshx.Run(client, cmd)
+	// Context-bound so Stop/shutdown can interrupt a hung task instead of
+	// leaking the goroutine (and the remote command) forever.
+	stdout, stderr, err := sshx.RunArgsContext(ctx, client, "sh", "-lc", cmd)
 	out := strings.TrimSpace(stdout + "\n" + stderr)
 	if len(out) > 8000 {
-		out = out[:8000] + "…"
+		out = strings.ToValidUTF8(out[:8000], "") + "…"
 	}
 	status := "finished"
 	if err != nil {
@@ -168,7 +242,7 @@ func (r *Runner) executeTask(ctx context.Context, t store.ScheduledTaskRow, exec
 			out = out + "\n" + err.Error()
 		}
 	}
-	_ = r.Store.FinishTaskExecution(ctx, execID, status, out)
+	r.finishTask(ctx, execID, status, out)
 	done = true
 	r.Logger.Info("scheduled task ran", "task", t.ID, "name", t.Name, "status", status)
 }
@@ -216,15 +290,32 @@ func (r *Runner) runInstanceBackup(ctx context.Context, minute time.Time) {
 		r.Logger.Error("instance backup execution", "err", err)
 		return
 	}
-	_, size, err := backup.DumpInstanceLocal(r.DataDir, container, user, password, dbName, filename)
-	if err != nil {
-		_ = r.Store.FinishBackupExecution(ctx, execRow.ID, "failed", 0, err.Error())
-		r.Logger.Error("instance backup dump", "err", err)
-		return
-	}
-	_ = r.Store.FinishBackupExecution(ctx, execRow.ID, "finished", size, "")
-	_ = backup.EnforceLocalRetention(r.DataDir, cfg.Retention)
-	r.Logger.Info("instance backup finished", "file", filename, "bytes", size)
+	// The execution row claims this minute; dump off-tick so a slow
+	// pg_dump cannot block or skip other cron jobs.
+	go func() {
+		done := false
+		defer func() {
+			if rec := recover(); rec != nil {
+				r.Logger.Error("instance backup panic", "panic", rec)
+			}
+			if !done {
+				_ = r.Store.FinishBackupExecution(context.Background(), execRow.ID, "failed", 0, "interrupted")
+			}
+		}()
+		_, size, err := backup.DumpInstanceLocal(r.DataDir, container, user, password, dbName, filename)
+		if err != nil {
+			r.finishBackup(ctx, execRow.ID, "failed", 0, err.Error())
+			done = true
+			r.Logger.Error("instance backup dump", "err", err)
+			return
+		}
+		r.finishBackup(ctx, execRow.ID, "finished", size, "")
+		done = true
+		if err := backup.EnforceLocalRetention(r.DataDir, cfg.Retention); err != nil {
+			r.Logger.Error("instance backup retention", "err", err)
+		}
+		r.Logger.Info("instance backup finished", "file", filename, "bytes", size)
+	}()
 }
 
 func (r *Runner) runBackups(ctx context.Context, minute time.Time) {
@@ -269,7 +360,7 @@ func (r *Runner) runBackups(ctx context.Context, minute time.Time) {
 		if b.ResourceType != "database" {
 			exec, err := r.Store.CreateBackupExecutionScheduled(ctx, b.TeamID, &sid, b.ResourceType, b.ResourceID, "skipped")
 			if err == nil {
-				_ = r.Store.FinishBackupExecution(ctx, exec.ID, "failed", 0, "unsupported resource_type")
+				r.finishBackup(ctx, exec.ID, "failed", 0, "unsupported resource_type")
 			}
 			continue
 		}
@@ -277,14 +368,14 @@ func (r *Runner) runBackups(ctx context.Context, minute time.Time) {
 		if err != nil {
 			exec, cerr := r.Store.CreateBackupExecutionScheduled(ctx, b.TeamID, &sid, "database", b.ResourceID, "skipped")
 			if cerr == nil {
-				_ = r.Store.FinishBackupExecution(ctx, exec.ID, "failed", 0, err.Error())
+				r.finishBackup(ctx, exec.ID, "failed", 0, err.Error())
 			}
 			continue
 		}
 		if !backup.DumpSupported(db.Engine) {
 			exec, err := r.Store.CreateBackupExecutionScheduled(ctx, b.TeamID, &sid, "database", db.ID, "skipped")
 			if err == nil {
-				_ = r.Store.FinishBackupExecution(ctx, exec.ID, "failed", 0, fmt.Sprintf("scheduled backup does not support engine %q", db.Engine))
+				r.finishBackup(ctx, exec.ID, "failed", 0, fmt.Sprintf("scheduled backup does not support engine %q", db.Engine))
 			}
 			continue
 		}
@@ -301,6 +392,9 @@ func (r *Runner) runBackups(ctx context.Context, minute time.Time) {
 func (r *Runner) executeBackup(ctx context.Context, db *store.Database, execID uuid.UUID, filename string, destinations []uuid.UUID, retention int) {
 	done := false
 	defer func() {
+		if rec := recover(); rec != nil {
+			r.Logger.Error("backup panic", "exec", execID, "panic", rec)
+		}
 		if !done {
 			_ = r.Store.FinishBackupExecution(context.Background(), execID, "failed", 0, "interrupted")
 		}
@@ -308,22 +402,24 @@ func (r *Runner) executeBackup(ctx context.Context, db *store.Database, execID u
 
 	client, password, err := r.dialDatabase(ctx, db)
 	if err != nil {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, err.Error())
+		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return
 	}
 	path := backup.DumpPath(filename)
 	container := "dockfin-db-" + db.ID.String()
 	if err := backup.DumpDatabase(client, db.Engine, container, password, path); err != nil {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, err.Error())
+		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return
 	}
 	size := backup.FileSize(client, path)
-	_ = r.Store.FinishBackupExecution(ctx, execID, "finished", size, "")
+	r.finishBackup(ctx, execID, "finished", size, "")
 	done = true
 	r.Logger.Info("scheduled backup finished", "db", db.ID, "file", filename, "bytes", size)
-	_ = backup.EnforceRemoteRetention(client, db.Engine, db.ID.String(), retention)
+	if err := backup.EnforceRemoteRetention(client, db.Engine, db.ID.String(), retention); err != nil {
+		r.Logger.Error("backup retention", "db", db.ID, "err", err)
+	}
 
 	r.replicateBackup(ctx, client, db.TeamID, execID, path, "backups/"+db.ID.String()+"/"+filename, destinations)
 }
@@ -331,6 +427,9 @@ func (r *Runner) executeBackup(ctx context.Context, db *store.Database, execID u
 func (r *Runner) executeApplicationBackup(ctx context.Context, b store.ScheduledBackupRow, execID uuid.UUID, filename string) {
 	done := false
 	defer func() {
+		if rec := recover(); rec != nil {
+			r.Logger.Error("backup panic", "exec", execID, "panic", rec)
+		}
 		if !done {
 			_ = r.Store.FinishBackupExecution(context.Background(), execID, "failed", 0, "interrupted")
 		}
@@ -338,30 +437,40 @@ func (r *Runner) executeApplicationBackup(ctx context.Context, b store.Scheduled
 
 	app, err := r.Store.GetApplication(ctx, b.TeamID, b.ResourceID)
 	if err != nil {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, err.Error())
+		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return
 	}
 	if app.DestinationID == nil {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, "application has no destination")
+		r.finishBackup(ctx, execID, "failed", 0, "application has no destination")
 		done = true
 		return
 	}
 	client, err := r.dialDestination(ctx, b.TeamID, *app.DestinationID)
 	if err != nil {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, err.Error())
+		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return
 	}
 
 	path := backup.AppVolumeArchivePath(app.ID.String(), filename)
 	var paths []string
-	vols, _ := r.Store.ListVolumes(ctx, b.TeamID, "application", app.ID)
+	vols, err := r.Store.ListVolumes(ctx, b.TeamID, "application", app.ID)
+	if err != nil {
+		r.finishBackup(ctx, execID, "failed", 0, err.Error())
+		done = true
+		return
+	}
 	if b.VolumeID != nil {
 		for _, v := range vols {
 			if v.ID == *b.VolumeID {
 				host := strings.TrimSpace(v.HostPath)
 				if host == "" {
+					if !backup.SafeFilename(v.Name) {
+						r.finishBackup(ctx, execID, "failed", 0, "invalid volume name")
+						done = true
+						return
+					}
 					host = "/data/dockfin/applications/" + app.ID.String() + "/volumes/" + v.Name
 				}
 				paths = append(paths, host)
@@ -369,7 +478,7 @@ func (r *Runner) executeApplicationBackup(ctx context.Context, b store.Scheduled
 			}
 		}
 		if len(paths) == 0 {
-			_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, "volume not found")
+			r.finishBackup(ctx, execID, "failed", 0, "volume not found")
 			done = true
 			return
 		}
@@ -398,20 +507,22 @@ func (r *Runner) executeApplicationBackup(ctx context.Context, b store.Scheduled
 	}
 	paths = backup.FilterExistingPaths(client, paths)
 	if len(paths) == 0 {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, "no volume paths found on server — deploy first or add volumes")
+		r.finishBackup(ctx, execID, "failed", 0, "no volume paths found on server — deploy first or add volumes")
 		done = true
 		return
 	}
 	if err := backup.TarHostPaths(client, path, paths); err != nil {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, err.Error())
+		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return
 	}
 	size := backup.FileSize(client, path)
-	_ = r.Store.FinishBackupExecution(ctx, execID, "finished", size, "")
+	r.finishBackup(ctx, execID, "finished", size, "")
 	done = true
 	r.Logger.Info("application backup finished", "app", app.ID, "file", filename, "bytes", size)
-	_ = backup.EnforceAppBackupRetention(client, app.ID.String(), b.Retention)
+	if err := backup.EnforceAppBackupRetention(client, app.ID.String(), b.Retention); err != nil {
+		r.Logger.Error("app backup retention", "app", app.ID, "err", err)
+	}
 
 	r.replicateBackup(ctx, client, app.TeamID, execID, path, "backups/applications/"+app.ID.String()+"/"+filename, store.DestinationIDs(b.S3StorageID, b.S3StorageIDs))
 }
@@ -419,13 +530,16 @@ func (r *Runner) executeApplicationBackup(ctx context.Context, b store.Scheduled
 func (r *Runner) executeServiceBackup(ctx context.Context, b store.ScheduledBackupRow, execID uuid.UUID, filename string) {
 	done := false
 	defer func() {
+		if rec := recover(); rec != nil {
+			r.Logger.Error("backup panic", "exec", execID, "panic", rec)
+		}
 		if !done {
 			_ = r.Store.FinishBackupExecution(context.Background(), execID, "failed", 0, "interrupted")
 		}
 	}()
 	svc, err := r.Store.GetService(ctx, b.TeamID, b.ResourceID)
 	if err != nil {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, err.Error())
+		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return
 	}
@@ -433,7 +547,7 @@ func (r *Runner) executeServiceBackup(ctx context.Context, b store.ScheduledBack
 	if svc.DestinationID != nil {
 		dest, derr := r.Store.GetDestination(ctx, b.TeamID, *svc.DestinationID)
 		if derr != nil {
-			_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, derr.Error())
+			r.finishBackup(ctx, execID, "failed", 0, derr.Error())
 			done = true
 			return
 		}
@@ -441,33 +555,35 @@ func (r *Runner) executeServiceBackup(ctx context.Context, b store.ScheduledBack
 	} else if svc.ServerID != nil {
 		serverID = *svc.ServerID
 	} else {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, "service has no server or destination")
+		r.finishBackup(ctx, execID, "failed", 0, "service has no server or destination")
 		done = true
 		return
 	}
 	client, err := r.dialServer(ctx, b.TeamID, serverID)
 	if err != nil {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, err.Error())
+		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return
 	}
 	hostDir := "/data/dockfin/services/" + svc.ID.String()
 	paths := backup.FilterExistingPaths(client, []string{hostDir})
 	if len(paths) == 0 {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, "no service files found on server — deploy first")
+		r.finishBackup(ctx, execID, "failed", 0, "no service files found on server — deploy first")
 		done = true
 		return
 	}
 	out := backup.ServiceVolumeArchivePath(svc.ID.String(), filename)
 	if err := backup.TarHostPaths(client, out, paths); err != nil {
-		_ = r.Store.FinishBackupExecution(ctx, execID, "failed", 0, err.Error())
+		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return
 	}
 	size := backup.FileSize(client, out)
-	_ = r.Store.FinishBackupExecution(ctx, execID, "finished", size, "")
+	r.finishBackup(ctx, execID, "finished", size, "")
 	done = true
-	_ = backup.EnforceServiceBackupRetention(client, svc.ID.String(), b.Retention)
+	if err := backup.EnforceServiceBackupRetention(client, svc.ID.String(), b.Retention); err != nil {
+		r.Logger.Error("service backup retention", "service", svc.ID, "err", err)
+	}
 	r.replicateBackup(ctx, client, svc.TeamID, execID, out, "backups/services/"+svc.ID.String()+"/"+filename, store.DestinationIDs(b.S3StorageID, b.S3StorageIDs))
 }
 
@@ -627,14 +743,14 @@ func sanitizeTaskContainer(s string) string {
 	}
 	out := strings.Trim(b.String(), "-")
 	if len(out) > 63 {
-		out = out[:63]
+		out = strings.Trim(out[:63], "-")
 	}
 	return out
 }
 
 func reservedTaskContainer(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "dockfin", "dockfin-proxy", "dockfin-sentinel", "dockfin-maintenance", "dockfin-cloudflared", "dockfin-db", "dockfin-buildkit":
+	case "dockfin", "dockfin-proxy", "dockfin-sentinel", "dockfin-maintenance", "dockfin-cloudflared", "dockfin-db", "dockfin-buildkit", "compose-postgres-1", "dockfin-postgres-1", "coolify-db", "postgres":
 		return true
 	default:
 		return false
@@ -670,7 +786,10 @@ func resolveOwnedContainer(resourceType string, resourceID uuid.UUID, named, fal
 		}
 		return named, false
 	case "application":
-		if named == "dockfin-"+id || strings.HasPrefix(named, "dockfin-"+id+"-") || strings.HasPrefix(named, "dockfin-"+id[:8]+"-") || named == fallback {
+		// Only the full-id names are statically owned. A custom consistent
+		// name (fallback) or an 8-char id prefix can belong to another
+		// resource, so those fall through to the compose label check.
+		if named == "dockfin-"+id || strings.HasPrefix(named, "dockfin-"+id+"-") {
 			return named, true
 		}
 		return named, false
@@ -724,9 +843,10 @@ func (r *Runner) dialDatabase(ctx context.Context, db *store.Database) (*ssh.Cli
 			return nil, "", fmt.Errorf("decrypt credentials")
 		}
 		var creds map[string]string
-		if json.Unmarshal(plain, &creds) == nil {
-			password = creds["password"]
+		if err := json.Unmarshal(plain, &creds); err != nil {
+			return nil, "", fmt.Errorf("decode database credentials")
 		}
+		password = creds["password"]
 	}
 	return client, password, nil
 }
@@ -774,7 +894,11 @@ func (r *Runner) runDockerCleanups(ctx context.Context, minute time.Time) {
 		}
 		// Skip if already started this minute.
 		recent, err := r.Store.ListDockerCleanupExecutions(ctx, s.TeamID, s.ServerID, 1)
-		if err == nil && len(recent) > 0 && recent[0].StartedAt.Truncate(time.Minute).Equal(minute) {
+		if err != nil {
+			r.Logger.Error("docker cleanup ran check", "server", s.ServerID, "err", err)
+			continue
+		}
+		if len(recent) > 0 && recent[0].StartedAt.Truncate(time.Minute).Equal(minute) {
 			continue
 		}
 		ops, err := r.Store.GetServerOpsSettings(ctx, s.TeamID, s.ServerID)
@@ -787,6 +911,12 @@ func (r *Runner) runDockerCleanups(ctx context.Context, minute time.Time) {
 			continue
 		}
 		go func(teamID, serverID, execID uuid.UUID, force bool, threshold int) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					r.Logger.Error("docker cleanup panic", "exec", execID, "panic", rec)
+					_ = r.Store.FinishDockerCleanupExecution(context.Background(), execID, "failed", "interrupted")
+				}
+			}()
 			client, err := r.dialServer(ctx, teamID, serverID)
 			if err != nil {
 				_ = r.Store.FinishDockerCleanupExecution(context.Background(), execID, "failed", err.Error())
@@ -811,14 +941,18 @@ func scheduledDockerCleanup(client *ssh.Client, force bool, threshold int) (stri
 	var parts []string
 	if !force && threshold > 0 {
 		out, _, err := sshx.Run(client, `df -P / | awk 'NR==2 {gsub(/%/,"",$5); print $5}'`)
-		if err == nil {
-			used := 0
-			fmt.Sscanf(strings.TrimSpace(out), "%d", &used)
-			if used > 0 && used < threshold {
-				return fmt.Sprintf("skipped: disk usage %d%% below threshold %d%%", used, threshold), nil
-			}
-			parts = append(parts, fmt.Sprintf("disk usage %d%%", used))
+		if err != nil {
+			// Fail closed: never prune when disk usage is unknown.
+			return "", fmt.Errorf("disk usage check: %w", err)
 		}
+		used, ok := parseDiskUsed(out)
+		if !ok {
+			return "", fmt.Errorf("disk usage check: unparseable output %q", strings.TrimSpace(out))
+		}
+		if used < threshold {
+			return fmt.Sprintf("skipped: disk usage %d%% below threshold %d%%", used, threshold), nil
+		}
+		parts = append(parts, fmt.Sprintf("disk usage %d%%", used))
 	}
 	if _, errOut, err := sshx.RunArgs(client, "docker", "image", "prune", "-af"); err != nil {
 		return strings.Join(parts, "; "), fmt.Errorf("image prune: %v %s", err, errOut)
@@ -828,9 +962,19 @@ func scheduledDockerCleanup(client *ssh.Client, force bool, threshold int) (stri
 		return strings.Join(parts, "; "), fmt.Errorf("builder prune: %v %s", err, errOut)
 	}
 	parts = append(parts, "builder prune ok")
-	_, _, _ = sshx.RunArgs(client, "docker", "container", "prune", "-f")
+	if _, errOut, err := sshx.RunArgs(client, "docker", "container", "prune", "-f"); err != nil {
+		return strings.Join(parts, "; "), fmt.Errorf("container prune: %v %s", err, errOut)
+	}
 	parts = append(parts, "container prune ok")
 	return strings.Join(parts, "; "), nil
+}
+
+func parseDiskUsed(out string) (int, bool) {
+	used := -1
+	if _, err := fmt.Sscanf(strings.TrimSpace(out), "%d", &used); err != nil || used < 0 || used > 100 {
+		return 0, false
+	}
+	return used, true
 }
 
 func shellQuote(s string) string {

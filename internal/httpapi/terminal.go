@@ -81,7 +81,10 @@ func (a *API) handleCreateTerminal(w http.ResponseWriter, r *http.Request) {
 // allowing every team member; owners and admins always bypass the list.
 func (a *API) terminalACLAllows(r *http.Request, serverID uuid.UUID) bool {
 	ops, err := a.Store.GetServerOpsSettings(r.Context(), currentTeamID(r), serverID)
-	if err != nil || len(ops.TerminalACLUserIDs) == 0 {
+	if err != nil {
+		return false // fail closed
+	}
+	if len(ops.TerminalACLUserIDs) == 0 {
 		return true
 	}
 	me := currentUser(r).ID.String()
@@ -103,8 +106,10 @@ func (a *API) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid session id")
 		return
 	}
-	ls, err := a.Terminals.Get(sessionID, currentTeamID(r))
+	ls, err := a.Terminals.GetForUser(sessionID, currentTeamID(r), currentUser(r).ID)
 	if err != nil {
+		// Sessions are bound to the user who created them; another team
+		// member who learns the UUID must not attach to their shell.
 		writeError(w, http.StatusNotFound, "session not found")
 		return
 	}

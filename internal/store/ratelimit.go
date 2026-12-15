@@ -12,6 +12,8 @@ func (s *Store) AllowRateLimit(ctx context.Context, key string, limit int, windo
 	if limit <= 0 || window <= 0 {
 		return true, 0, nil
 	}
+	// Keys can embed emails/IPs; store only a hash.
+	key = HashToken(key)
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, 0, err

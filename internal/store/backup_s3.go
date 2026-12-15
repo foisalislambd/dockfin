@@ -62,15 +62,22 @@ func KeepPrimary(current *uuid.UUID, ids []uuid.UUID) *uuid.UUID {
 }
 
 func (s *Store) replaceBackupDestinations(ctx context.Context, teamID, backupID uuid.UUID, ids []uuid.UUID) error {
-	ids, err := DedupeDestinationIDs(ids)
-	if err != nil {
-		return err
-	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if err := s.replaceBackupDestinationsTx(ctx, tx, teamID, backupID, ids); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) replaceBackupDestinationsTx(ctx context.Context, tx pgx.Tx, teamID, backupID uuid.UUID, ids []uuid.UUID) error {
+	ids, err := DedupeDestinationIDs(ids)
+	if err != nil {
+		return err
+	}
 
 	var current *uuid.UUID
 	err = tx.QueryRow(ctx, `
@@ -108,7 +115,7 @@ func (s *Store) replaceBackupDestinations(ctx context.Context, teamID, backupID 
 	`, backupID, teamID, primary); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (s *Store) attachBackupDestinations(ctx context.Context, backups []ScheduledBackup) error {
@@ -163,7 +170,7 @@ func (s *Store) destinationIDsByBackup(ctx context.Context, backupIDs []uuid.UUI
 		SELECT p.scheduled_backup_id, p.s3_storage_id, (p.s3_storage_id IS NOT DISTINCT FROM b.s3_storage_id) AS is_primary
 		FROM scheduled_backup_s3_storages p
 		JOIN scheduled_backups b ON b.id = p.scheduled_backup_id
-		JOIN s3_storages st ON st.id = p.s3_storage_id
+		JOIN s3_storages st ON st.id = p.s3_storage_id AND st.team_id = b.team_id
 		WHERE p.scheduled_backup_id = ANY($1)
 		ORDER BY p.scheduled_backup_id, is_primary DESC, st.name, p.s3_storage_id
 	`, backupIDs)
@@ -185,13 +192,21 @@ func (s *Store) destinationIDsByBackup(ctx context.Context, backupIDs []uuid.UUI
 
 // RecordBackupS3Replica stores the result of copying one execution to one storage.
 func (s *Store) RecordBackupS3Replica(ctx context.Context, execID, storageID uuid.UUID, name string, uploaded bool, objectKey, message string) error {
-	if len(message) > 500 {
-		message = message[:500]
+	// Execution and storage must belong to the same team.
+	var teamID uuid.UUID
+	err := s.Pool.QueryRow(ctx, `SELECT team_id FROM backup_executions WHERE id=$1`, execID).Scan(&teamID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
 	}
-	if len(name) > 200 {
-		name = name[:200]
+	if err != nil {
+		return err
 	}
-	_, err := s.Pool.Exec(ctx, `
+	if err := verifyOwned(ctx, s.Pool, "s3_storages", teamID, storageID); err != nil {
+		return err
+	}
+	message = redactTruncate(message, 500)
+	name = truncate(name, 200)
+	_, err = s.Pool.Exec(ctx, `
 		INSERT INTO backup_s3_replicas (execution_id, s3_storage_id, storage_name, uploaded, object_key, message)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (execution_id, s3_storage_id) WHERE s3_storage_id IS NOT NULL
@@ -229,9 +244,7 @@ func (s *Store) MarkBackupS3Incomplete(ctx context.Context, execID uuid.UUID) er
 
 // NoteBackupS3Failure records destination errors on a finished execution without changing its status.
 func (s *Store) NoteBackupS3Failure(ctx context.Context, execID uuid.UUID, message string) error {
-	if len(message) > 500 {
-		message = message[:500]
-	}
+	message = redactTruncate(message, 500)
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE backup_executions
 		SET error_message = CASE WHEN error_message = '' THEN $2 ELSE error_message END

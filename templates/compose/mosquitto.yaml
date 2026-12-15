@@ -12,7 +12,7 @@ services:
       - MQTT_USERNAME=${SERVICE_USER_MOSQUITTO}
       - MQTT_PASSWORD=${SERVICE_PASSWORD_MOSQUITTO}
       - REQUIRE_CERTIFICATE=${REQUIRE_CERTIFICATE:-false}
-      - ALLOW_ANONYMOUS=${ALLOW_ANONYMOUS:-true}
+      - ALLOW_ANONYMOUS=${ALLOW_ANONYMOUS:-false}
     volumes:
       - "./mosquitto/config:/mosquitto/config"
       - "./certs:/certs"

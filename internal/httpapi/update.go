@@ -27,6 +27,7 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	origFQDN := app.FQDN
 	var body struct {
 		Name                             *string                         `json:"name"`
 		Description                      *string                         `json:"description"`
@@ -136,7 +137,32 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 			stringPtrChanged(body.PostDeploymentCommandContainer, app.PostDeploymentCommandContainer) ||
 			stringPtrChanged(body.CustomDockerRunOptions, app.CustomDockerRunOptions) ||
 			stringPtrChanged(body.DockerComposeCustomBuildCommand, app.DockerComposeCustomBuildCommand) ||
-			stringPtrChanged(body.DockerComposeCustomStartCommand, app.DockerComposeCustomStartCommand) {
+			stringPtrChanged(body.DockerComposeCustomStartCommand, app.DockerComposeCustomStartCommand) ||
+			// Host-shell / host-impacting fields (worker 2 blocker 10):
+			// static install/build/start commands run on the host as the
+			// SSH user; port mappings, labels, nginx config, health-check
+			// command, GPU/swarm, internal name and credential/destination
+			// reassignment are server-admin territory.
+			stringPtrChanged(body.InstallCommand, app.InstallCommand) ||
+			stringPtrChanged(body.BuildCommand, app.BuildCommand) ||
+			stringPtrChanged(body.StartCommand, app.StartCommand) ||
+			stringPtrChanged(body.PortsMappings, app.PortsMappings) ||
+			stringPtrChanged(body.CustomLabels, app.CustomLabels) ||
+			stringPtrChanged(body.CustomNginxConfiguration, app.CustomNginxConfiguration) ||
+			stringPtrChanged(body.HealthCheckCommand, app.HealthCheckCommand) ||
+			stringPtrChanged(body.CustomInternalName, app.CustomInternalName) ||
+			stringPtrChanged(body.GPUDriver, app.GPUDriver) ||
+			stringPtrChanged(body.GPUDeviceIDs, app.GPUDeviceIDs) ||
+			stringPtrChanged(body.GPUOptions, app.GPUOptions) ||
+			stringPtrChanged(body.SwarmPlacementConstraints, app.SwarmPlacementConstraints) ||
+			(body.ComposePrepare != nil && *body.ComposePrepare != app.ComposePrepare) ||
+			(body.IsGPUEnabled != nil && *body.IsGPUEnabled != app.IsGPUEnabled) ||
+			(body.GPUCount != nil && *body.GPUCount != app.GPUCount) ||
+			(body.SwarmReplicas != nil && *body.SwarmReplicas != app.SwarmReplicas) ||
+			uuidPtrChanged(body.DestinationID, app.DestinationID) ||
+			uuidPtrChanged(body.GitSourceID, app.GitSourceID) ||
+			uuidPtrChanged(body.PrivateKeyID, app.PrivateKeyID) ||
+			uuidPtrChanged(body.DockerRegistryID, app.DockerRegistryID) {
 			writeError(w, http.StatusForbidden, "host-impacting deploy commands require admin or owner role")
 			return
 		}
@@ -153,6 +179,9 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		app.FQDN = proxy.NormalizeDomains(*body.FQDN)
+		if !a.checkDomainClaim(w, r, app.FQDN, "application", appID) {
+			return
+		}
 	}
 	if body.GitRepository != nil {
 		app.GitRepository = *body.GitRepository
@@ -277,6 +306,9 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 		app.DockerComposeDomains = b
 		// Keep top-level fqdn in sync with aggregated per-service domains.
 		if agg := aggregateComposeDomains(body.DockerComposeDomains); agg != "" {
+			if !a.checkDomainClaim(w, r, agg, "application", appID) {
+				return
+			}
 			if !isValidHostnameList(agg) {
 				writeError(w, http.StatusBadRequest, "invalid fqdn in docker_compose_domains")
 				return
@@ -480,7 +512,36 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 			app.DockerRegistryID = &rid
 		}
 	}
+	// Consistent container name must be unique per server (all teams):
+	// a shared name lets one app's deploy recreate another's container.
+	if body.CustomInternalName != nil || body.IsConsistentContainerNameEnabled != nil || body.DestinationID != nil {
+		effName, effEnabled := app.CustomInternalName, app.IsConsistentContainerNameEnabled
+		if body.CustomInternalName != nil {
+			effName = strings.TrimSpace(*body.CustomInternalName)
+		}
+		if body.IsConsistentContainerNameEnabled != nil {
+			effEnabled = *body.IsConsistentContainerNameEnabled
+		}
+		if effEnabled && effName != "" {
+			taken, err := a.customInternalNameTaken(r.Context(), appID, app.DestinationID, effName)
+			if err != nil {
+				mapStoreErr(w, err)
+				return
+			}
+			if taken {
+				writeError(w, http.StatusConflict, "custom_internal_name is already in use on this server")
+				return
+			}
+		}
+	}
+	domainTouched := body.FQDN != nil || body.DockerComposeDomains != nil
+	if domainTouched && !a.claimDomains(w, r, teamID, "application", appID, app.FQDN) {
+		return
+	}
 	if err := a.Store.UpdateApplication(r.Context(), app); err != nil {
+		if domainTouched {
+			_ = a.claimDomainsErr(r.Context(), teamID, "application", appID, origFQDN)
+		}
 		mapStoreErr(w, err)
 		return
 	}
@@ -769,6 +830,17 @@ func (a *API) handleRollbackApplication(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusAccepted, dep)
+}
+
+func uuidPtrChanged(newVal *string, current *uuid.UUID) bool {
+	if newVal == nil {
+		return false
+	}
+	v := strings.TrimSpace(*newVal)
+	if current == nil {
+		return v != ""
+	}
+	return !strings.EqualFold(v, current.String())
 }
 
 func stringPtrChanged(newVal *string, current string) bool {

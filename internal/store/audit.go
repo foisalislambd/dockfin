@@ -4,7 +4,9 @@ import (
 	"context"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/dockfin/dockfin/internal/redact"
 	"github.com/google/uuid"
 )
 
@@ -27,8 +29,12 @@ type AuditLog struct {
 	CreatedAt    time.Time  `json:"created_at"`
 }
 
-// AuditQuery filters a team's audit log. IncludeUnscopedAuth also returns
-// auth rows that could not be attached to a team (unknown account).
+// AuditQuery filters a team's audit log.
+//
+// IncludeUnscopedAuth is retained for call-site compatibility but no longer
+// widens the result: auth rows that could not be attached to a team (unknown
+// account) contain other tenants' login emails/IPs and must never be visible
+// to a team's admins.
 type AuditQuery struct {
 	TeamID              uuid.UUID
 	Action              string
@@ -61,15 +67,15 @@ func (s *Store) InsertAuditLog(ctx context.Context, row AuditLog) error {
 			resource_type, resource_id, status_code, ip, user_agent
 		)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-	`, team, row.UserID, truncate(row.Method, 16), truncate(row.Path, 500), truncate(row.Action, 120),
-		truncate(row.Category, 32), truncate(row.Summary, 240), truncate(row.ActorEmail, 240),
+	`, team, row.UserID, truncate(row.Method, 16), truncate(redact.Secrets(row.Path), 500), truncate(row.Action, 120),
+		truncate(row.Category, 32), truncate(redact.Secrets(row.Summary), 240), truncate(row.ActorEmail, 240),
 		truncate(row.ResourceType, 64), truncate(row.ResourceID, 64), row.StatusCode,
 		truncate(row.IP, 64), truncate(row.UserAgent, 240))
 	return err
 }
 
 func (s *Store) ListAuditLogs(ctx context.Context, teamID uuid.UUID, limit int) ([]AuditLog, error) {
-	page, err := s.QueryAuditLogs(ctx, AuditQuery{TeamID: teamID, Limit: limit, IncludeUnscopedAuth: true})
+	page, err := s.QueryAuditLogs(ctx, AuditQuery{TeamID: teamID, Limit: limit})
 	if err != nil {
 		return nil, err
 	}
@@ -83,26 +89,28 @@ func (s *Store) QueryAuditLogs(ctx context.Context, q AuditQuery) (AuditPage, er
 	if q.Offset < 0 {
 		q.Offset = 0
 	}
+	if q.Offset > 100000 {
+		q.Offset = 100000
+	}
 	q.Action = strings.TrimSpace(q.Action)
 	q.Category = strings.TrimSpace(q.Category)
 	q.ResourceType = strings.TrimSpace(q.ResourceType)
 	q.Query = escapeLike(strings.TrimSpace(q.Query))
+	// Strictly team-scoped: unscoped (team_id IS NULL) auth rows are never
+	// returned to a team, whatever IncludeUnscopedAuth says.
 	where := `
-		WHERE (
-			a.team_id = $1
-			OR ($2 AND a.team_id IS NULL AND a.category = 'auth')
-		)
-		AND ($3 = '' OR a.action = $3)
-		AND ($4 = '' OR a.category = $4)
-		AND ($5 = '' OR a.resource_type = $5)
+		WHERE a.team_id = $1
+		AND ($2 = '' OR a.action = $2)
+		AND ($3 = '' OR a.category = $3)
+		AND ($4 = '' OR a.resource_type = $4)
 		AND (
-			$6 = ''
-			OR a.summary ILIKE '%' || $6 || '%'
-			OR a.actor_email ILIKE '%' || $6 || '%'
-			OR COALESCE(u.email, '') ILIKE '%' || $6 || '%'
-			OR a.path ILIKE '%' || $6 || '%'
+			$5 = ''
+			OR a.summary ILIKE '%' || $5 || '%'
+			OR a.actor_email ILIKE '%' || $5 || '%'
+			OR COALESCE(u.email, '') ILIKE '%' || $5 || '%'
+			OR a.path ILIKE '%' || $5 || '%'
 		)`
-	args := []any{q.TeamID, q.IncludeUnscopedAuth, q.Action, q.Category, q.ResourceType, q.Query}
+	args := []any{q.TeamID, q.Action, q.Category, q.ResourceType, q.Query}
 	var total int
 	if err := s.Pool.QueryRow(ctx, `
 		SELECT COUNT(*)
@@ -119,7 +127,7 @@ func (s *Store) QueryAuditLogs(ctx context.Context, q AuditQuery) (AuditPage, er
 		LEFT JOIN users u ON u.id = a.user_id
 	`+where+`
 		ORDER BY a.created_at DESC
-		LIMIT $7 OFFSET $8
+		LIMIT $6 OFFSET $7
 	`, append(args, q.Limit, q.Offset)...)
 	if err != nil {
 		return AuditPage{}, err
@@ -172,10 +180,25 @@ func escapeLike(s string) string {
 	return s
 }
 
+// truncate caps s at n bytes without splitting a UTF-8 rune (a split rune
+// makes Postgres reject the whole insert) and drops any invalid UTF-8.
 func truncate(s string, n int) string {
 	s = strings.TrimSpace(s)
 	if len(s) <= n {
-		return s
+		if utf8.ValidString(s) {
+			return s
+		}
+		return strings.ToValidUTF8(s, "")
 	}
-	return s[:n]
+	s = s[:n]
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+// redactTruncate redacts credentials then caps length; used for error/log
+// text persisted in execution rows.
+func redactTruncate(s string, n int) string {
+	return truncate(redact.Secrets(s), n)
 }

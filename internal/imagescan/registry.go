@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
+
+	"github.com/dockfin/dockfin/internal/netsafe"
+	"github.com/dockfin/dockfin/internal/notify"
 )
 
 // dockerHubBase is replaced in tests.
@@ -22,7 +24,8 @@ func ListTags(ctx context.Context, client *http.Client, imageRef string) ([]stri
 		return nil, fmt.Errorf("image reference is not a registry image")
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		// Default to the SSRF-safe client: a registry host is user input.
+		client = notify.Client(notify.URLPolicy{})
 	}
 	if strings.HasPrefix(repo, "docker.io/") {
 		return ociTags(ctx, client, "registry-1.docker.io", strings.TrimPrefix(repo, "docker.io/"))
@@ -42,7 +45,7 @@ func registryRoot(host string) string {
 }
 
 func ociTags(ctx context.Context, client *http.Client, host, repo string) ([]string, error) {
-	endpoint := registryRoot(host) + "/v2/" + repo + "/tags/list"
+	endpoint := registryRoot(host) + "/v2/" + escapeRepoPath(repo) + "/tags/list"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -70,6 +73,7 @@ func ociTags(ctx context.Context, client *http.Client, host, repo string) ([]str
 	}
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	if res.StatusCode != http.StatusOK {
+		res.Body.Close()
 		return nil, fmt.Errorf("registry returned %d", res.StatusCode)
 	}
 	var doc struct {
@@ -80,7 +84,7 @@ func ociTags(ctx context.Context, client *http.Client, host, repo string) ([]str
 	}
 	out := append([]string{}, doc.Tags...)
 	for pages := 0; pages < 10; pages++ {
-		next := nextLink(res.Header.Get("Link"))
+		next := nextPageURL(res.Request.URL, res.Header.Get("Link"))
 		if next == "" {
 			break
 		}
@@ -117,6 +121,76 @@ func ociTags(ctx context.Context, client *http.Client, host, repo string) ([]str
 	return out, nil
 }
 
+// escapeRepoPath escapes each repository path segment.
+func escapeRepoPath(repo string) string {
+	parts := strings.Split(repo, "/")
+	for i := range parts {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	return strings.Join(parts, "/")
+}
+
+// validDigest reports a sha256 digest in canonical form.
+func validDigest(digest string) bool {
+	hexPart, ok := strings.CutPrefix(digest, "sha256:")
+	if !ok || len(hexPart) != 64 {
+		return false
+	}
+	for _, r := range hexPart {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// validateTokenRealm refuses a token realm a registry could use for SSRF:
+// it must be https (http only to a loopback test/dev registry), carry no
+// credentials, and not name a metadata or private literal address.
+func validateTokenRealm(realm string) error {
+	u, err := url.Parse(realm)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("registry token realm is not allowed")
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if netsafe.BlockedMetadataHost(host) {
+		return fmt.Errorf("registry token realm is not allowed")
+	}
+	if ip := netsafe.ParseIPLoose(host); ip != nil {
+		if u.Scheme == "http" && ip.IsLoopback() {
+			return nil
+		}
+		if err := netsafe.CheckIP(ip, false); err != nil {
+			return fmt.Errorf("registry token realm is not allowed")
+		}
+	} else if netsafe.LooksLikeIP(host) {
+		return fmt.Errorf("registry token realm is not allowed")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1") {
+		return nil
+	}
+	return fmt.Errorf("registry token realm is not allowed")
+}
+
+// nextPageURL resolves a Link rel="next" target against the current request
+// and refuses anything off-origin, so a registry cannot bounce the bearer
+// token (or an SSRF request) to another host.
+func nextPageURL(current *url.URL, header string) string {
+	next := nextLink(header)
+	if next == "" || current == nil {
+		return ""
+	}
+	u, err := current.Parse(next)
+	if err != nil || u.User != nil || !strings.EqualFold(u.Scheme, current.Scheme) ||
+		!strings.EqualFold(u.Host, current.Host) {
+		return ""
+	}
+	return u.String()
+}
+
 func nextLink(header string) string {
 	for _, part := range strings.Split(header, ",") {
 		part = strings.TrimSpace(part)
@@ -133,13 +207,16 @@ func nextLink(header string) string {
 }
 
 func anonymousToken(ctx context.Context, client *http.Client, challenge, repo string) (string, error) {
-	realm, service, scope := parseChallenge(challenge)
+	realm, service, _ := parseChallenge(challenge)
 	if realm == "" {
 		return "", fmt.Errorf("registry did not offer an anonymous token")
 	}
-	if scope == "" {
-		scope = "repository:" + repo + ":pull"
+	if err := validateTokenRealm(realm); err != nil {
+		return "", err
 	}
+	// Pin the scope to this repository: a registry-supplied challenge must
+	// not talk the token server into a broader grant (catalog, other repos).
+	scope := "repository:" + repo + ":pull"
 	u, err := url.Parse(realm)
 	if err != nil {
 		return "", err
@@ -180,15 +257,35 @@ func anonymousToken(ctx context.Context, client *http.Client, challenge, repo st
 }
 
 func parseChallenge(h string) (realm, service, scope string) {
-	h = strings.TrimSpace(strings.TrimPrefix(h, "Bearer"))
-	for _, part := range strings.Split(h, ",") {
+	h = strings.TrimSpace(h)
+	if len(h) >= 6 && strings.EqualFold(h[:6], "Bearer") {
+		h = strings.TrimSpace(h[6:])
+	}
+	// Split on commas outside quoted strings: a realm or scope may contain one.
+	var parts []string
+	var cur strings.Builder
+	inQuote := false
+	for _, r := range h {
+		switch {
+		case r == '"':
+			inQuote = !inQuote
+			cur.WriteRune(r)
+		case r == ',' && !inQuote:
+			parts = append(parts, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	parts = append(parts, cur.String())
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		k, v, ok := strings.Cut(part, "=")
 		if !ok {
 			continue
 		}
-		v = strings.Trim(v, `"`)
-		switch strings.ToLower(k) {
+		v = strings.Trim(strings.TrimSpace(v), `"`)
+		switch strings.ToLower(strings.TrimSpace(k)) {
 		case "realm":
 			realm = v
 		case "service":
@@ -207,7 +304,7 @@ func TagDigests(ctx context.Context, client *http.Client, imageRef string, tags 
 		return nil
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 12 * time.Second}
+		client = notify.Client(notify.URLPolicy{})
 	}
 	out := map[string]string{}
 	limit := len(tags)
@@ -215,7 +312,7 @@ func TagDigests(ctx context.Context, client *http.Client, imageRef string, tags 
 		limit = 4
 	}
 	for _, tag := range tags[:limit] {
-		if tag == "" {
+		if !validTag.MatchString(tag) {
 			continue
 		}
 		digest := ""
@@ -226,7 +323,7 @@ func TagDigests(ctx context.Context, client *http.Client, imageRef string, tags 
 			host, path, _ := strings.Cut(repo, "/")
 			digest, err = ociDigest(ctx, client, host, path, tag)
 		}
-		if err == nil && strings.HasPrefix(digest, "sha256:") {
+		if err == nil && validDigest(digest) {
 			out[tag] = digest
 		}
 	}
@@ -237,7 +334,7 @@ func TagDigests(ctx context.Context, client *http.Client, imageRef string, tags 
 }
 
 func dockerHubDigest(ctx context.Context, client *http.Client, repo, tag string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dockerHubBase+"/v2/repositories/"+repo+"/tags/"+url.PathEscape(tag), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dockerHubBase+"/v2/repositories/"+escapeRepoPath(repo)+"/tags/"+url.PathEscape(tag), nil)
 	if err != nil {
 		return "", err
 	}
@@ -259,11 +356,11 @@ func dockerHubDigest(ctx context.Context, client *http.Client, repo, tag string)
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return "", err
 	}
-	if strings.HasPrefix(doc.Digest, "sha256:") {
+	if validDigest(doc.Digest) {
 		return doc.Digest, nil
 	}
 	for _, img := range doc.Images {
-		if strings.HasPrefix(img.Digest, "sha256:") {
+		if validDigest(img.Digest) {
 			return img.Digest, nil
 		}
 	}
@@ -271,7 +368,7 @@ func dockerHubDigest(ctx context.Context, client *http.Client, repo, tag string)
 }
 
 func ociDigest(ctx context.Context, client *http.Client, host, repo, tag string) (string, error) {
-	endpoint := "https://" + host + "/v2/" + repo + "/manifests/" + tag
+	endpoint := "https://" + host + "/v2/" + escapeRepoPath(repo) + "/manifests/" + url.PathEscape(tag)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", err
@@ -305,7 +402,7 @@ func ociDigest(ctx context.Context, client *http.Client, host, repo, tag string)
 		return "", fmt.Errorf("registry returned %d", res.StatusCode)
 	}
 	digest := res.Header.Get("Docker-Content-Digest")
-	if !strings.HasPrefix(digest, "sha256:") {
+	if !validDigest(digest) {
 		return "", fmt.Errorf("no digest")
 	}
 	return digest, nil

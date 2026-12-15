@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue" /></a>
-  <a href="VERSION.md"><img alt="Version 2.1.0" src="https://img.shields.io/badge/version-2.1.0-6E56CF" /></a>
+  <a href="VERSION.md"><img alt="Version 2.3.0" src="https://img.shields.io/badge/version-2.3.0-6E56CF" /></a>
   <img alt="Go 1.26" src="https://img.shields.io/badge/go-1.26-00ADD8?logo=go&logoColor=white" />
   <img alt="React 19" src="https://img.shields.io/badge/react-19-149ECA?logo=react&logoColor=white" />
   <img alt="PostgreSQL" src="https://img.shields.io/badge/postgres-16-336791?logo=postgresql&logoColor=white" />
@@ -50,7 +50,7 @@ The clip is a local dashboard: sign in, the fleet pulse, a project with an appli
 - **Projects and environments.** Group applications, databases, and services. Freeze an environment when deploys should wait.
 - **Applications.** Build packs are Dockerfile, Compose, a registry image, Railpack, or static files. Deploys queue, stream logs over SSE, and can roll back.
 - **Databases.** PostgreSQL, MySQL, MariaDB, MongoDB, Redis, KeyDB, Dragonfly, ClickHouse, and SQLite, with backups and a configuration UI.
-- **One-click services.** 436 Compose templates in [`templates/compose`](templates/compose), Coolify-style metadata (`# name:`, `# port:`, `# logo:`), with magic env keys such as `SERVICE_URL_*` filled in at deploy time.
+- **One-click services.** 436 Compose templates in [`templates/compose`](templates/compose) (408 listed in the catalog; 28 carry `# ignore: true` upstream and are hidden until ready), Coolify-style metadata (`# name:`, `# port:`, `# logo:`), with magic env keys such as `SERVICE_URL_*` filled in at deploy time.
 - **Git and secrets.** Webhooks (GitHub, GitLab, Gitea, Bitbucket), per-resource env vars, and optional Doppler, Infisical, or Vault references resolved only at deploy.
 - **Operations.** Audit log, notifications, scheduled tasks, Prometheus metrics, OpenAPI, and the `dfin` CLI.
 
@@ -138,12 +138,14 @@ A Ubuntu or Debian VPS with a public IP is enough. The script installs Docker if
 curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/main/scripts/install.sh | sudo bash
 ```
 
-Open `http://YOUR_SERVER_IP:8000/`, register the first admin, then create a project. The install registers that VPS as a server when `DOCKFIN_BOOTSTRAP_SELF` is on (the default).
+The installer generates a one-time **setup token**, stores it as `DOCKFIN_SETUP_TOKEN` in `/data/dockfin/.env`, and prints it once. Open `http://YOUR_SERVER_IP:8000/`, register the first admin, and enter that token — the first registration is refused without it, so a scanner that reaches the panel before you cannot claim the instance. The token only gates that first registration; after it succeeds you can remove `DOCKFIN_SETUP_TOKEN` from `.env` (or rotate it — it has no effect once a user exists). Still register promptly, and set a panel domain with HTTPS (Settings → Domain) before inviting anyone: until then credentials and the session cookie cross the network in plain HTTP. The install registers that VPS as a server when `DOCKFIN_BOOTSTRAP_SELF` is on (the default).
+
+> **Trust boundary:** the panel container runs as root and mounts the host Docker socket and SSH keys. Anyone who compromises the panel — or an account that can deploy to that host — effectively has root on it. Run Dockfin on a host you are willing to trust that far, keep the panel behind HTTPS, and back up `/data/dockfin/.env` (it holds `DOCKFIN_MASTER_KEY`; without it, stored secrets cannot be decrypted) somewhere encrypted and off-server. See [docs/PRODUCTION.md](docs/PRODUCTION.md).
 
 Pin a release:
 
 ```bash
-sudo DOCKFIN_VERSION=2.1.0 \
+sudo DOCKFIN_VERSION=2.3.0 \
   bash -c 'curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/main/scripts/install.sh | bash'
 ```
 
@@ -225,12 +227,13 @@ Copy [`.env.example`](.env.example). Do not commit `.env`. Service public domain
 | `DOCKFIN_CORS_ORIGINS` | Include `http://localhost:5173` for the dev UI |
 | `DOCKFIN_COOKIE_SECURE` | Set `0` when the panel is plain HTTP |
 | `DOCKFIN_BOOTSTRAP_SELF` | Register this machine as a server on the first signup |
+| `DOCKFIN_SETUP_TOKEN` | One-time token the first registration must present. The installer generates and prints it; remove it after registering |
 | `DOCKFIN_TRUST_PROXY` | Honor `X-Forwarded-*` only when `1` |
 | `DOCKFIN_RATE_LIMIT_PER_MINUTE` | Per-IP API budget. Default 600. `0` disables it. |
 | `DOCKFIN_AUTH_RATE_LIMIT_PER_15M` | Auth attempts per IP. Default 30. |
 | `DOCKFIN_WEBHOOK_RATE_LIMIT_PER_MINUTE` | Webhook calls per IP. Default 120. |
 | `DOCKFIN_RATE_LIMIT_STORE` | `memory` (default) or `postgres` to share a budget across replicas |
-| `DOCKFIN_METRICS_TOKEN` | If set, `GET /metrics` requires `Authorization: Bearer` |
+| `DOCKFIN_METRICS_TOKEN` | `GET /metrics` bearer token. Required in production (401 without it) |
 | `DOCKFIN_AUDIT_RETENTION_DAYS` | Audit history to keep. Default 90. `0` keeps rows. |
 | `DOCKFIN_TRAEFIK_IMAGE` | Default `traefik:v3.6` |
 | `DOCKFIN_CADDY_IMAGE` | Default `lucaslorentz/caddy-docker-proxy:2.9-alpine` |
@@ -294,7 +297,7 @@ HTTP surface worth knowing:
 | `make build` | API, CLI, and sentinel binaries |
 | `scripts/install.sh` | Production install |
 | `scripts/install-dev.sh` | Build `dockfin:local` and start it |
-| `scripts/e2e-smoke.sh` | Smoke checks against a running API |
+| `scripts/e2e-smoke.sh` | Boots dev Postgres + API and smoke-checks health, CSP, metrics auth, registration |
 | `cd apps/web && npm run build` | Typecheck and production bundle |
 | `cd apps/web && npm run lint` | oxlint |
 

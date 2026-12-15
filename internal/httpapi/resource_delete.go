@@ -43,7 +43,14 @@ func (a *API) scheduleDelete(ctx context.Context, teamID uuid.UUID, kind string,
 	if applicationID != uuid.Nil {
 		payload.ApplicationID = applicationID.String()
 	}
-	return a.Store.MarkDeleting(ctx, teamID, kind, id, store.MarshalDeletionPayload(payload))
+	job, err := a.Store.MarkDeleting(ctx, teamID, kind, id, store.MarshalDeletionPayload(payload))
+	if err != nil {
+		return nil, err
+	}
+	// Tombstoned resources no longer serve their FQDN (assertDomainAvailable
+	// already excludes them): release the atomic claims for reuse.
+	a.releaseDomainClaims(ctx, kind, id)
+	return job, nil
 }
 
 func (a *API) deleteServerID(ctx context.Context, teamID uuid.UUID, kind string, id uuid.UUID) (string, error) {
@@ -124,6 +131,7 @@ func (a *API) jobResourceDelete(ctx context.Context, job *store.BackgroundJob) (
 	if err != nil {
 		return nil, err
 	}
+	a.releaseDomainClaims(ctx, p.ResourceType, id) // backstop; scheduleDelete already released
 	return json.Marshal(map[string]string{"status": "deleted", "resource_type": p.ResourceType, "resource_id": id.String()})
 }
 
@@ -376,12 +384,58 @@ func (a *API) handleListDeletions(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	if !isTeamAdmin(r) {
+		scope, err := a.Store.MemberAccess(r.Context(), currentTeamID(r), currentUser(r).ID, "")
+		if err != nil {
+			mapStoreErr(w, err)
+			return
+		}
+		if !scope.Unrestricted {
+			filtered := list[:0]
+			for _, d := range list {
+				if d.ProjectID != nil {
+					if _, ok := scope.Grants[*d.ProjectID]; ok {
+						filtered = append(filtered, d)
+					}
+				}
+			}
+			list = filtered
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"deletions": list})
 }
 
+// requirePendingDeletion gates retry/forget: team admin only, and the
+// resource must already be tombstoned. Without the tombstone check these
+// endpoints deleted live resources, bypassing the admin + confirmation
+// requirements on the DELETE routes.
+func (a *API) requirePendingDeletion(w http.ResponseWriter, r *http.Request, kind string, id uuid.UUID) bool {
+	if !requireTeamAdmin(w, r) {
+		return false
+	}
+	list, err := a.Store.ListPendingDeletions(r.Context(), currentTeamID(r))
+	if err != nil {
+		mapStoreErr(w, err)
+		return false
+	}
+	for _, d := range list {
+		if d.ResourceType == kind && d.ResourceID == id {
+			return true
+		}
+	}
+	writeError(w, http.StatusNotFound, "not found")
+	return false
+}
+
 func (a *API) handleRetryDeletion(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	kind, id, ok := deletionTarget(w, r)
 	if !ok {
+		return
+	}
+	if !a.requirePendingDeletion(w, r, kind, id) {
 		return
 	}
 	teamID := currentTeamID(r)
@@ -414,8 +468,14 @@ func (a *API) handleRetryDeletion(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleForgetDeletion(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	kind, id, ok := deletionTarget(w, r)
 	if !ok {
+		return
+	}
+	if !a.requirePendingDeletion(w, r, kind, id) {
 		return
 	}
 	teamID := currentTeamID(r)
@@ -454,6 +514,7 @@ func (a *API) handleForgetDeletion(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	a.releaseDomainClaims(r.Context(), kind, id)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "forgotten"})
 }
 

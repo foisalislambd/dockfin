@@ -126,6 +126,7 @@ func (s *Store) ListAdditionalDestinations(ctx context.Context, teamID, appID uu
 		SELECT ad.destination_id
 		FROM additional_destinations ad
 		JOIN applications a ON a.id = ad.application_id
+		JOIN destinations d ON d.id = ad.destination_id AND d.team_id = a.team_id
 		WHERE ad.application_id=$1 AND a.team_id=$2
 		ORDER BY ad.destination_id
 	`, appID, teamID)
@@ -149,11 +150,16 @@ func (s *Store) SetAdditionalDestinations(ctx context.Context, teamID, appID uui
 	if err != nil {
 		return err
 	}
+	if len(destinationIDs) > 32 {
+		return fmt.Errorf("%w: at most 32 additional destinations", ErrConflict)
+	}
 	var primaryServer uuid.UUID
 	if app.DestinationID != nil {
-		if primary, err := s.GetDestination(ctx, teamID, *app.DestinationID); err == nil {
-			primaryServer = primary.ServerID
+		primary, err := s.GetDestination(ctx, teamID, *app.DestinationID)
+		if err != nil {
+			return err
 		}
+		primaryServer = primary.ServerID
 	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {

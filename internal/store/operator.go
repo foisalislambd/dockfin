@@ -41,11 +41,11 @@ func (s *Store) GetResourceControl(ctx context.Context, teamID uuid.UUID, resour
 }
 
 func (s *Store) UpsertResourceControl(ctx context.Context, c ResourceControl) error {
-	msg := strings.TrimSpace(c.MaintenanceMessage)
-	if len(msg) > 500 {
-		msg = msg[:500]
+	if err := verifyResourceOwned(ctx, s.Pool, c.TeamID, c.ResourceType, c.ResourceID); err != nil {
+		return err
 	}
-	_, err := s.Pool.Exec(ctx, `
+	msg := truncate(c.MaintenanceMessage, 500)
+	tag, err := s.Pool.Exec(ctx, `
 		INSERT INTO resource_controls (team_id, resource_type, resource_id, maintenance_enabled, maintenance_message, redirect_permanent)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (resource_type, resource_id) DO UPDATE SET
@@ -53,8 +53,15 @@ func (s *Store) UpsertResourceControl(ctx context.Context, c ResourceControl) er
 			maintenance_message=$5,
 			redirect_permanent=$6,
 			updated_at=NOW()
+		WHERE resource_controls.team_id = EXCLUDED.team_id
 	`, c.TeamID, c.ResourceType, c.ResourceID, c.MaintenanceEnabled, msg, c.RedirectPermanent)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // MaintenanceTarget is a resource on one server that should show the maintenance page.
@@ -172,10 +179,16 @@ func scanServerHealth(row pgx.Row) (*ServerHealth, error) {
 }
 
 func (s *Store) SaveServerHealth(ctx context.Context, h ServerHealth) error {
+	if err := verifyOwned(ctx, s.Pool, "servers", h.TeamID, h.ServerID); err != nil {
+		return err
+	}
 	if h.DiskMount == "" {
 		h.DiskMount = "/"
 	}
-	_, err := s.Pool.Exec(ctx, `
+	h.LastError = redactTruncate(h.LastError, 1000)
+	h.DiskMount = truncate(h.DiskMount, 255)
+	h.TraefikImage = truncate(h.TraefikImage, 255)
+	tag, err := s.Pool.Exec(ctx, `
 		INSERT INTO server_health (
 			server_id, team_id, reachable, consecutive_failures, disk_used_percent, disk_mount,
 			traefik_image, traefik_outdated, patch_count, last_checked_at, last_reachable_at,
@@ -188,11 +201,18 @@ func (s *Store) SaveServerHealth(ctx context.Context, h ServerHealth) error {
 			last_reachable_at=$11, last_patch_check_at=$12, last_error=$13,
 			unreachable_notified=$14, disk_notified=$15, traefik_notified_image=$16,
 			patch_notified_count=$17
+		WHERE server_health.team_id = EXCLUDED.team_id
 	`, h.ServerID, h.TeamID, h.Reachable, h.ConsecutiveFailures, h.DiskUsedPercent, h.DiskMount,
 		h.TraefikImage, h.TraefikOutdated, h.PatchCount, h.LastCheckedAt, h.LastReachableAt,
 		h.LastPatchCheckAt, h.LastError, h.UnreachableNotified, h.DiskNotified,
 		h.TraefikNotifiedImage, h.PatchNotifiedCount)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ServerHealthCandidate is a server the scheduler should probe.
@@ -207,9 +227,7 @@ type ServerHealthCandidate struct {
 }
 
 func (s *Store) ListServersDueForHealth(ctx context.Context, olderThan time.Duration, limit int) ([]ServerHealthCandidate, error) {
-	if limit <= 0 {
-		limit = 20
-	}
+	limit = clampListLimit(limit, 20, 200)
 	cutoff := time.Now().UTC().Add(-olderThan)
 	rows, err := s.Pool.Query(ctx, `
 		SELECT s.team_id, s.id, s.name, COALESCE(s.proxy_type,'traefik'),
@@ -243,37 +261,26 @@ func (s *Store) ListServersDueForHealth(ctx context.Context, olderThan time.Dura
 // UpdateApiToken changes the description, abilities, expiry, or pause state.
 // A nil expiresAt clears expiry when clearExpiry is true.
 func (s *Store) UpdateApiToken(ctx context.Context, userID, teamID, tokenID uuid.UUID, name string, abilities []string, expiresAt *time.Time, clearExpiry bool, paused *bool) (*ApiToken, error) {
-	cur, err := s.getApiToken(ctx, userID, teamID, tokenID)
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(name) != "" {
-		cur.Name = strings.TrimSpace(name)
-	}
+	var normAbilities []string
 	if len(abilities) > 0 {
-		cur.Abilities = abilities
-	}
-	if clearExpiry {
-		cur.ExpiresAt = nil
-	} else if expiresAt != nil {
-		cur.ExpiresAt = expiresAt
-	}
-	var pausedAt *time.Time
-	if paused != nil {
-		if *paused {
-			now := time.Now().UTC()
-			pausedAt = &now
+		var err error
+		normAbilities, err = normalizeAbilities(abilities)
+		if err != nil {
+			return nil, err
 		}
-	} else {
-		pausedAt = cur.PausedAt
 	}
+	// Single UPDATE with keep/set/clear sentinels: no read-modify-write race
+	// where two concurrent edits silently overwrite each other.
 	var t ApiToken
-	err = s.Pool.QueryRow(ctx, `
+	err := s.Pool.QueryRow(ctx, `
 		UPDATE api_tokens
-		SET name=$4, abilities=$5, expires_at=$6, paused_at=$7
+		SET name = CASE WHEN $4 <> '' THEN $4 ELSE name END,
+		    abilities = CASE WHEN $5::text[] IS NOT NULL THEN $5 ELSE abilities END,
+		    expires_at = CASE WHEN $7 THEN NULL WHEN $6::timestamptz IS NOT NULL THEN $6 ELSE expires_at END,
+		    paused_at = CASE WHEN $8::bool IS NULL THEN paused_at WHEN $8 THEN NOW() ELSE NULL END
 		WHERE id=$1 AND user_id=$2 AND team_id=$3
 		RETURNING id, user_id, team_id, name, token_prefix, abilities, last_used_at, expires_at, paused_at, created_at
-	`, tokenID, userID, teamID, cur.Name, cur.Abilities, cur.ExpiresAt, pausedAt).Scan(
+	`, tokenID, userID, teamID, strings.TrimSpace(name), normAbilities, expiresAt, clearExpiry, paused).Scan(
 		&t.ID, &t.UserID, &t.TeamID, &t.Name, &t.TokenPrefix, &t.Abilities, &t.LastUsedAt, &t.ExpiresAt, &t.PausedAt, &t.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {

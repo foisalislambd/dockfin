@@ -97,18 +97,18 @@ func (a *API) Router() http.Handler {
 		r.Post("/auth/login/2fa", a.handleLogin2FA)
 		r.Post("/auth/forgot-password", a.handleForgotPassword)
 		r.Post("/auth/reset-password", a.handleResetPassword)
-		r.With(a.requireAuth).Post("/auth/logout", a.handleLogout)
+		r.With(a.requireAuth, a.requireSession).Post("/auth/logout", a.handleLogout)
 		r.With(a.requireAuth).Get("/auth/me", a.handleMe)
-		r.With(a.requireAuth).Post("/auth/switch-team", a.handleSwitchTeam)
-		r.With(a.requireAuth).Post("/auth/2fa/setup", a.handleTOTPSetup)
-		r.With(a.requireAuth).Post("/auth/2fa/enable", a.handleTOTPEnable)
-		r.With(a.requireAuth).Post("/auth/2fa/disable", a.handleTOTPDisable)
-		r.With(a.requireAuth).Get("/auth/2fa/status", a.handleTOTPStatus)
-		r.With(a.requireAuth).Get("/auth/passkeys", a.handleListPasskeys)
-		r.With(a.requireAuth).Post("/auth/passkeys/register/begin", a.handlePasskeyRegisterBegin)
-		r.With(a.requireAuth).Post("/auth/passkeys/register/finish", a.handlePasskeyRegisterFinish)
-		r.With(a.requireAuth).Patch("/auth/passkeys/{passkeyID}", a.handleRenamePasskey)
-		r.With(a.requireAuth).Delete("/auth/passkeys/{passkeyID}", a.handleDeletePasskey)
+		r.With(a.requireAuth, a.requireSession).Post("/auth/switch-team", a.handleSwitchTeam)
+		r.With(a.requireAuth, a.requireSession).Post("/auth/2fa/setup", a.handleTOTPSetup)
+		r.With(a.requireAuth, a.requireSession).Post("/auth/2fa/enable", a.handleTOTPEnable)
+		r.With(a.requireAuth, a.requireSession).Post("/auth/2fa/disable", a.handleTOTPDisable)
+		r.With(a.requireAuth, a.requireSession).Get("/auth/2fa/status", a.handleTOTPStatus)
+		r.With(a.requireAuth, a.requireSession).Get("/auth/passkeys", a.handleListPasskeys)
+		r.With(a.requireAuth, a.requireSession).Post("/auth/passkeys/register/begin", a.handlePasskeyRegisterBegin)
+		r.With(a.requireAuth, a.requireSession).Post("/auth/passkeys/register/finish", a.handlePasskeyRegisterFinish)
+		r.With(a.requireAuth, a.requireSession).Patch("/auth/passkeys/{passkeyID}", a.handleRenamePasskey)
+		r.With(a.requireAuth, a.requireSession).Delete("/auth/passkeys/{passkeyID}", a.handleDeletePasskey)
 
 		// Public OAuth login endpoints (no session cookie yet).
 		r.Get("/auth/oauth/providers", a.handleOauthProviders)
@@ -158,10 +158,12 @@ func (a *API) Router() http.Handler {
 
 			r.Route("/api-tokens", func(r chi.Router) {
 				r.Get("/", a.handleListApiTokens)
-				r.Post("/", a.handleCreateApiToken)
-				r.Patch("/{tokenID}", a.handlePatchApiToken)
-				r.Post("/{tokenID}/roll", a.handleRollApiToken)
-				r.Delete("/{tokenID}", a.handleDeleteApiToken)
+				// Minting/rolling tokens needs a browser session so a leaked
+				// write token cannot create fresh credentials for itself.
+				r.With(a.requireSession).Post("/", a.handleCreateApiToken)
+				r.With(a.requireSession).Patch("/{tokenID}", a.handlePatchApiToken)
+				r.With(a.requireSession).Post("/{tokenID}/roll", a.handleRollApiToken)
+				r.With(a.requireSession).Delete("/{tokenID}", a.handleDeleteApiToken)
 			})
 
 			r.Route("/private-keys", func(r chi.Router) {
@@ -242,7 +244,7 @@ func (a *API) Router() http.Handler {
 				r.Post("/bootstrap-self", a.handleBootstrapSelf)
 				r.With(a.requireAdmin).Post("/provision", a.handleProvisionServer)
 				r.Get("/{serverID}", a.handleGetServer)
-				r.Post("/{serverID}/transfer", a.handleTransferServer)
+				r.With(a.requireSession).Post("/{serverID}/transfer", a.handleTransferServer)
 				r.Get("/{serverID}/export", a.handleExportServer)
 				r.Post("/{serverID}/bundle", a.handleExportBundle)
 				r.With(a.requireAdmin).Delete("/{serverID}", a.handleDeleteServer)
@@ -368,12 +370,14 @@ func (a *API) Router() http.Handler {
 			r.Route("/env-vars", func(r chi.Router) {
 				r.Get("/", a.handleListEnvVars)
 				r.Post("/", a.handleUpsertEnvVar)
+				r.Get("/{varID}/value", a.handleRevealEnvVar)
 				r.Post("/{varID}/lock", a.handleLockEnvVar)
 				r.Delete("/{varID}", a.handleDeleteEnvVar)
 			})
 			r.Route("/shared-env-vars", func(r chi.Router) {
 				r.Get("/", a.handleListSharedEnv)
 				r.Post("/", a.handleUpsertSharedEnv)
+				r.Get("/{varID}/value", a.handleRevealSharedEnvVar)
 			})
 
 			r.Route("/databases", func(r chi.Router) {
@@ -573,6 +577,10 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 func decodeJSON(r *http.Request, v any) error {
+	if ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))); ct != "" &&
+		!strings.HasPrefix(ct, "application/json") && !strings.HasSuffix(strings.Split(ct, ";")[0], "+json") {
+		return errors.New("content-type must be application/json")
+	}
 	defer r.Body.Close()
 	if r.Body == nil {
 		return io.EOF
@@ -628,6 +636,22 @@ func (a *API) requireAuth(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, ctxSession, synth)
 		ctx = withAPIAbilities(ctx, apiTok.Abilities)
 		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// requireSession rejects API-token authentication. Account-management routes
+// (passkeys, TOTP, team switching) must need a real browser session: a
+// leaked read-only API token must not be able to enrol an attacker's passkey
+// or reset two-factor authentication. API tokens carry a synthetic session
+// with a nil ID (see requireAuth).
+func (a *API) requireSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sess, _ := r.Context().Value(ctxSession).(*store.Session)
+		if sess == nil || sess.ID == uuid.Nil {
+			writeError(w, http.StatusForbidden, "a browser session is required for this action")
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

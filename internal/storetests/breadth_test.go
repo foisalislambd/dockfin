@@ -239,21 +239,19 @@ func TestAuditFiltersAndPrune(t *testing.T) {
 	if err != nil || scoped.Total != 3 {
 		t.Fatalf("scoped %+v %v", scoped, err)
 	}
+	// Unscoped auth rows (other tenants' failed logins: emails/IPs) must
+	// never be visible to a team.
 	listed, err := st.ListAuditLogs(ctx, w.team.ID, 20)
-	if err != nil || len(listed) != 4 {
+	if err != nil || len(listed) != 3 {
 		t.Fatalf("listed %d %v", len(listed), err)
 	}
 	if listed[0].Summary == "" {
 		t.Fatalf("listed %+v", listed)
 	}
-	foundUnknown := false
 	for _, log := range listed {
-		if log.Summary == "unknown login" && log.TeamID == uuid.Nil && log.Category == "auth" {
-			foundUnknown = true
+		if log.Summary == "unknown login" || log.TeamID == uuid.Nil {
+			t.Fatalf("unscoped auth leaked to team %+v", listed)
 		}
-	}
-	if !foundUnknown {
-		t.Fatalf("unscoped auth missing %+v", listed)
 	}
 
 	tag, err := st.Pool.Exec(ctx, `UPDATE audit_logs SET created_at = NOW() - INTERVAL '30 days' WHERE summary = 'old event'`)

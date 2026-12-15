@@ -33,8 +33,14 @@ func TestDockerArgsStripShellAbuse(t *testing.T) {
 	if restartPolicy(nil) != "unless-stopped" {
 		t.Fatal(restartPolicy(nil))
 	}
+	// Shell metacharacters in GPU device ids are rejected outright now,
+	// not passed through as a --gpus value.
+	if gpus := (&Pipeline{}).gpuArgs(app); gpus != nil {
+		t.Fatal(gpus)
+	}
+	app.GPUDeviceIDs = "0,1"
 	gpus := (&Pipeline{}).gpuArgs(app)
-	if len(gpus) != 2 || !strings.HasPrefix(gpus[1], "device=") {
+	if len(gpus) != 2 || gpus[1] != "device=0,1" {
 		t.Fatal(gpus)
 	}
 	ports := portsMappingArgs(app)

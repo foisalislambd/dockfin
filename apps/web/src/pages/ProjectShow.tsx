@@ -12,6 +12,7 @@ import { Btn } from '../components/ui/Button'
 import { Header } from '../components/ui/Header'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
+import { storageSet } from '../lib/storage'
 
 export function ProjectShowPage() {
   const { projectId } = useParams({ strict: false }) as { projectId: string }
@@ -34,7 +35,7 @@ export function ProjectShowPage() {
     const list = envs.data?.environments
     if (!list || list.length !== 1) return
     const env = list[0]
-    localStorage.setItem(LAST_ENV_KEY, env.id)
+    storageSet(LAST_ENV_KEY, env.id)
     void nav({
       to: '/projects/$projectId/environments/$envId',
       params: { projectId, envId: env.id },
@@ -45,7 +46,7 @@ export function ProjectShowPage() {
   const create = useMutation({
     mutationFn: () => api.createEnvironment(projectId, name, description),
     onSuccess: (env) => {
-      localStorage.setItem(LAST_ENV_KEY, env.id)
+      storageSet(LAST_ENV_KEY, env.id)
       void qc.invalidateQueries({ queryKey: ['environments', projectId] })
       void qc.invalidateQueries({ queryKey: ['all-environments'] })
       setShow(false)
@@ -171,7 +172,7 @@ function EnvironmentGrid({
             to="/projects/$projectId/environments/$envId"
             params={{ projectId, envId: env.id }}
             className="panel-card group flex items-center gap-4 p-5 transition hover:border-brand-300 dark:hover:border-brand-500/40"
-            onClick={() => localStorage.setItem(LAST_ENV_KEY, env.id)}
+            onClick={() => storageSet(LAST_ENV_KEY, env.id)}
           >
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gray-50 text-gray-500 dark:bg-white/5 dark:text-gray-400">
               <Layers className="h-5 w-5" strokeWidth={1.75} />

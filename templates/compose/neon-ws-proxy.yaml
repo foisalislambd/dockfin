@@ -4,7 +4,6 @@
 # tags: proxy, neon, postgresql
 # logo: svgs/neon.svg
 # port: 2112
-# port: 80, 2112
 
 services:
   neon-proxy:

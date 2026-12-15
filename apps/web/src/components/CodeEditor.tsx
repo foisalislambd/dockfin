@@ -1,4 +1,14 @@
-import Editor, { type OnMount } from '@monaco-editor/react'
+import Editor, { loader, type OnMount } from '@monaco-editor/react'
+import * as monaco from 'monaco-editor'
+import editorWorker from 'monaco-editor/editor/editor.worker?worker'
+
+// Bundle Monaco locally. The @monaco-editor/react default loads it from the
+// jsDelivr CDN at runtime — third-party JS executing in the admin panel
+// origin, and a broken editor on offline/air-gapped installs.
+self.MonacoEnvironment = {
+  getWorker: () => new editorWorker(),
+}
+loader.config({ monaco })
 import { useTheme } from 'next-themes'
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import { Skeleton } from './ui/Skeleton'

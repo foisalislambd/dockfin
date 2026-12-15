@@ -130,7 +130,7 @@ func TestSendSMTPBuildsMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"From: Dockfin Ops <ops@example.com>\r\n",
+		`From: "Dockfin Ops" <ops@example.com>` + "\r\n",
 		"To: a@example.com, b@example.com\r\n",
 		"Subject: Backup finished\r\n",
 		"Content-Type: text/plain; charset=UTF-8\r\n",
@@ -208,17 +208,17 @@ func TestSendSMTPTLSRequired(t *testing.T) {
 	}
 }
 
-func TestSendSMTPStartTLSSkippedWhenUnavailable(t *testing.T) {
+func TestSendSMTPStartTLSRefusedWhenUnavailable(t *testing.T) {
 	script := &smtpScript{}
 	host, port := serveSMTP(t, script)
 	err := SendSMTP(context.Background(), SMTPConfig{Host: host, Port: port, Encryption: "starttls", TimeoutSec: 5}, Message{
 		From: "a@b.c", To: []string{"d@e.f"}, Subject: "s", Body: "b",
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), "STARTTLS") {
+		t.Fatalf("expected STARTTLS refusal, got %v", err)
 	}
-	if !strings.Contains(script.data, "Subject: s\r\n") {
-		t.Fatalf("%s", script.data)
+	if script.data != "" {
+		t.Fatalf("message was sent in plaintext: %s", script.data)
 	}
 }
 
@@ -240,5 +240,30 @@ func TestSendResendRequiresKeyAndHonorsCancel(t *testing.T) {
 	err := SendResend(ctx, "re_test", Message{FromName: "Dockfin", From: "a@b.c", To: []string{"d@e.f"}, Subject: "s", Body: "b"})
 	if err == nil {
 		t.Fatal("expected canceled request")
+	}
+}
+
+func TestSendSMTPRejectsHeaderInjection(t *testing.T) {
+	script := &smtpScript{}
+	host, port := serveSMTP(t, script)
+	for _, msg := range []Message{
+		{From: "a@b.c", To: []string{"d@e.f"}, Subject: "hi\r\nBcc: victim@example.com"},
+		{FromName: "Ops\r\nBcc: victim@example.com", From: "a@b.c", To: []string{"d@e.f"}},
+		{From: "a@b.c\r\nDATA", To: []string{"d@e.f"}},
+		{From: "not-an-address", To: []string{"d@e.f"}},
+		{From: "a@b.c", To: []string{"d@e.f", "bad addr"}},
+	} {
+		if err := SendSMTP(context.Background(), SMTPConfig{Host: host, Port: port, TimeoutSec: 5}, msg); err == nil {
+			t.Fatalf("accepted %+v", msg)
+		}
+	}
+	if script.data != "" {
+		t.Fatalf("injected message was sent: %s", script.data)
+	}
+	if err := SendSMTP(context.Background(), SMTPConfig{Host: host, Port: 70000}, Message{From: "a@b.c", To: []string{"d@e.f"}}); err == nil {
+		t.Fatal("accepted out-of-range port")
+	}
+	if err := SendSMTP(context.Background(), SMTPConfig{Host: host, Port: port, Encryption: "ssl-ish"}, Message{From: "a@b.c", To: []string{"d@e.f"}}); err == nil {
+		t.Fatal("accepted unknown encryption (would silently send plaintext)")
 	}
 }

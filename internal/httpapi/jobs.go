@@ -175,13 +175,62 @@ func (a *API) jobInstanceBackup(ctx context.Context, job *store.BackgroundJob) (
 	return json.Marshal(map[string]any{"execution_id": exec.ID, "status": exec.Status})
 }
 
+// jobAllowed scopes background jobs to the caller: instance-backup jobs are
+// instance-admin only, docker-cleanup is team-admin, and resource jobs follow
+// the project ACL of the resource in the payload. Unknown kinds are admin-only.
+func (a *API) jobAllowed(r *http.Request, job *store.BackgroundJob, write bool) bool {
+	switch job.Kind {
+	case "instance_backup":
+		return a.isInstanceAdmin(r)
+	case "docker_cleanup":
+		return isTeamAdmin(r)
+	case "resource_delete", "resource_power", "image_scan":
+		var p struct {
+			ResourceType string `json:"resource_type"`
+			ResourceID   string `json:"resource_id"`
+		}
+		if err := json.Unmarshal(job.Payload, &p); err != nil {
+			return isTeamAdmin(r)
+		}
+		id, err := uuid.Parse(p.ResourceID)
+		if err != nil {
+			return isTeamAdmin(r)
+		}
+		kind := p.ResourceType
+		if kind == "preview" {
+			// Previews have no project mapping in ProjectIDForResource; the
+			// deletion itself was admin-gated, keep its job admin-visible.
+			return isTeamAdmin(r)
+		}
+		action := store.ActionRead
+		if write {
+			action = store.ActionWrite
+			switch job.Kind {
+			case "resource_delete":
+				action = store.ActionDelete
+			case "resource_power":
+				action = store.ActionDeploy
+			}
+		}
+		return a.requireResourceAction(r, kind, id, action) == nil
+	default:
+		return isTeamAdmin(r)
+	}
+}
+
 func (a *API) handleListJobs(w http.ResponseWriter, r *http.Request) {
 	list, err := a.Store.ListJobs(r.Context(), currentTeamID(r), 30)
 	if err != nil {
 		mapStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": list})
+	filtered := make([]store.BackgroundJob, 0, len(list))
+	for i := range list {
+		if a.jobAllowed(r, &list[i], false) {
+			filtered = append(filtered, list[i])
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": filtered})
 }
 
 func (a *API) handleGetJob(w http.ResponseWriter, r *http.Request) {
@@ -195,6 +244,10 @@ func (a *API) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	if !a.jobAllowed(r, job, false) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	writeJSON(w, http.StatusOK, job)
 }
 
@@ -202,6 +255,15 @@ func (a *API) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "jobID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid job")
+		return
+	}
+	job, err := a.Store.GetJob(r.Context(), currentTeamID(r), id)
+	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if !a.jobAllowed(r, job, true) {
+		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
 	if err := a.Store.CancelJob(r.Context(), currentTeamID(r), id); err != nil {

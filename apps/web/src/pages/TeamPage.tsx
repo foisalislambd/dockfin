@@ -62,9 +62,17 @@ function MemberScope({ userId, scope }: { userId: string; scope: string }) {
           <option value="all">Every project</option>
           <option value="projects">Selected projects</option>
         </select>
-        <button type="button" className="text-brand-600 hover:underline dark:text-brand-400" onClick={() => save.mutate()}>
+        <button
+          type="button"
+          className="text-brand-600 hover:underline disabled:opacity-50 dark:text-brand-400"
+          disabled={save.isPending || (mode === 'projects' && !grants.data)}
+          onClick={() => save.mutate()}
+        >
           {save.isPending ? 'Saving…' : 'Save access'}
         </button>
+        {mode === 'projects' && grants.isError ? (
+          <span className="text-error-500">Could not load current access.</span>
+        ) : null}
       </div>
       {mode === 'projects' ? (
         <div className="mt-2 space-y-1">
@@ -130,6 +138,7 @@ export function TeamPage() {
   const createTeam = useMutation({
     mutationFn: () => api.createTeam(newTeamName.trim(), newTeamDesc.trim()),
     onSuccess: async (res) => {
+      setCreatedInvite(null)
       setNewTeamName('')
       setNewTeamDesc('')
       await api.switchTeam(res.team.id)
@@ -143,6 +152,7 @@ export function TeamPage() {
     if (busy || teamId === team?.id) return
     setError('')
     setBusy(true)
+    setCreatedInvite(null)
     try {
       await api.switchTeam(teamId)
       await refresh()
@@ -260,6 +270,14 @@ export function TeamPage() {
                     value={m.role}
                     onChange={async (e) => {
                       const role = e.target.value
+                      if (role === m.role) return
+                      const ok = await confirm({
+                        title: 'Change role',
+                        message: `Change ${m.email} from ${m.role} to ${role}?${role === 'owner' ? ' Owners have full control of this team.' : ''}`,
+                        confirmLabel: 'Change role',
+                        danger: role === 'owner',
+                      })
+                      if (!ok) return
                       try {
                         await api.updateMemberRole(m.user_id, role)
                         toast.success(`Role set to ${role}`)
@@ -289,8 +307,12 @@ export function TeamPage() {
                         danger: true,
                       })
                       if (!ok) return
-                      await api.removeTeamMember(m.user_id)
-                      void qc.invalidateQueries({ queryKey: ['team-members'] })
+                      try {
+                        await api.removeTeamMember(m.user_id)
+                        void qc.invalidateQueries({ queryKey: ['team-members'] })
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Could not remove member')
+                      }
                     }}
                   >
                     Remove
@@ -330,7 +352,7 @@ export function TeamPage() {
             {createTeam.error ? (
               <p className="text-sm text-error-500">{createTeam.error.message}</p>
             ) : null}
-            <Btn primary type="submit">
+            <Btn primary type="submit" disabled={createTeam.isPending}>
               <span className="inline-flex items-center gap-1">
                 <Plus className="h-3.5 w-3.5" />
                 {createTeam.isPending ? 'Creating…' : 'Create'}
@@ -348,13 +370,16 @@ export function TeamPage() {
           >
             <h2 className="text-sm font-semibold text-gray-900 dark:text-white">Join with token</h2>
             <input
+              type="password"
+              autoComplete="off"
+              aria-label="Invite token"
               value={acceptToken}
               onChange={(e) => setAcceptToken(e.target.value)}
               placeholder="Invite token"
               className="panel-field h-9 w-full rounded-md px-3 font-mono text-sm"
             />
             {accept.error ? <p className="text-sm text-error-500">{accept.error.message}</p> : null}
-            <Btn primary type="submit">
+            <Btn primary type="submit" disabled={accept.isPending}>
               {accept.isPending ? 'Joining…' : 'Accept'}
             </Btn>
           </form>
@@ -393,7 +418,7 @@ export function TeamPage() {
                 <option value="member">Member</option>
                 <option value="admin">Admin</option>
               </select>
-              <Btn primary type="submit">
+              <Btn primary type="submit" disabled={invite.isPending}>
                 {invite.isPending ? 'Sending…' : 'Invite'}
               </Btn>
             </form>
@@ -445,8 +470,12 @@ export function TeamPage() {
                         danger: true,
                       })
                       if (!ok) return
-                      await api.deleteInvitation(inv.id)
-                      void qc.invalidateQueries({ queryKey: ['team-invitations'] })
+                      try {
+                        await api.deleteInvitation(inv.id)
+                        void qc.invalidateQueries({ queryKey: ['team-invitations'] })
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : 'Could not revoke invitation')
+                      }
                     }}
                   >
                     Revoke

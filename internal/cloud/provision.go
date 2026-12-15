@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -75,6 +76,9 @@ func Provision(ctx context.Context, req ProvisionRequest) (*ProvisionResult, err
 	req.Token = strings.TrimSpace(req.Token)
 	req.Name = strings.TrimSpace(req.Name)
 	req.PublicKey = strings.TrimSpace(req.PublicKey)
+	req.Region = strings.TrimSpace(req.Region)
+	req.Size = strings.TrimSpace(req.Size)
+	req.Image = strings.TrimSpace(req.Image)
 	if req.Token == "" {
 		return nil, fmt.Errorf("cloud token is empty")
 	}
@@ -83,6 +87,20 @@ func Provision(ctx context.Context, req ProvisionRequest) (*ProvisionResult, err
 	}
 	if req.PublicKey == "" {
 		return nil, fmt.Errorf("private key has no public key material")
+	}
+	if err := validatePublicKey(req.PublicKey); err != nil {
+		return nil, err
+	}
+	if !validHostname(req.Name) {
+		return nil, fmt.Errorf("name must be a valid hostname (letters, digits, hyphens, dots)")
+	}
+	for _, field := range []string{req.Region, req.Size, req.Image} {
+		if strings.ContainsAny(field, " \t\r\n") {
+			return nil, fmt.Errorf("region, size and image must not contain whitespace")
+		}
+	}
+	if len(req.UserData) > 64<<10 {
+		return nil, fmt.Errorf("user data is too large")
 	}
 	defRegion, defSize, defImage := Defaults(req.Provider)
 	if req.Region == "" {
@@ -184,8 +202,8 @@ func waitForIP(ctx context.Context, fetch func(context.Context) (string, error))
 		ip, err := fetch(ctx)
 		if err != nil {
 			lastErr = err
-		} else if ip != "" && ip != "0.0.0.0" {
-			return ip, nil
+		} else if parsed := net.ParseIP(strings.TrimSpace(ip)); parsed != nil && !parsed.IsUnspecified() {
+			return parsed.String(), nil
 		}
 		if time.Now().After(deadline) {
 			if lastErr != nil {
@@ -232,6 +250,9 @@ func provisionHetzner(ctx context.Context, req ProvisionRequest) (*ProvisionResu
 			return nil, fmt.Errorf("upload ssh key: %w", err)
 		}
 		keyID = created.SSHKey.ID
+		if keyID == 0 {
+			return nil, fmt.Errorf("upload ssh key: provider returned no key id")
+		}
 	}
 
 	var createdSrv struct {
@@ -255,6 +276,9 @@ func provisionHetzner(ctx context.Context, req ProvisionRequest) (*ProvisionResu
 	}
 	if err := doJSON(ctx, http.MethodPost, base+"/servers", req.Token, body, &createdSrv); err != nil {
 		return nil, fmt.Errorf("create server: %w", err)
+	}
+	if createdSrv.Server.ID == 0 {
+		return nil, fmt.Errorf("create server: provider returned no server id")
 	}
 	instanceID := strconv.FormatInt(createdSrv.Server.ID, 10)
 	ip := createdSrv.Server.PublicNet.IPv4.IP
@@ -321,6 +345,9 @@ func provisionDigitalOcean(ctx context.Context, req ProvisionRequest) (*Provisio
 			return nil, fmt.Errorf("upload ssh key: %w", err)
 		}
 		keyID = created.SSHKey.ID
+		if keyID == 0 {
+			return nil, fmt.Errorf("upload ssh key: provider returned no key id")
+		}
 	}
 
 	var created struct {
@@ -338,6 +365,9 @@ func provisionDigitalOcean(ctx context.Context, req ProvisionRequest) (*Provisio
 	}
 	if err := doJSON(ctx, http.MethodPost, base+"/droplets", req.Token, body, &created); err != nil {
 		return nil, fmt.Errorf("create droplet: %w", err)
+	}
+	if created.Droplet.ID == 0 {
+		return nil, fmt.Errorf("create droplet: provider returned no droplet id")
 	}
 	instanceID := strconv.FormatInt(created.Droplet.ID, 10)
 	ip, err := waitForIP(ctx, func(ctx context.Context) (string, error) {
@@ -406,6 +436,9 @@ func provisionVultr(ctx context.Context, req ProvisionRequest) (*ProvisionResult
 			return nil, fmt.Errorf("upload ssh key: %w", err)
 		}
 		keyID = created.SSHKey.ID
+		if keyID == "" {
+			return nil, fmt.Errorf("upload ssh key: provider returned no key id")
+		}
 	}
 
 	body := map[string]any{
@@ -433,6 +466,9 @@ func provisionVultr(ctx context.Context, req ProvisionRequest) (*ProvisionResult
 		return nil, fmt.Errorf("create instance: %w", err)
 	}
 	instanceID := created.Instance.ID
+	if instanceID == "" {
+		return nil, fmt.Errorf("create instance: provider returned no instance id")
+	}
 	ip, err := waitForIP(ctx, func(ctx context.Context) (string, error) {
 		var got struct {
 			Instance struct {
@@ -456,4 +492,48 @@ func provisionVultr(ctx context.Context, req ProvisionRequest) (*ProvisionResult
 		Size:       req.Size,
 		Image:      req.Image,
 	}, nil
+}
+
+// validatePublicKey accepts exactly one OpenSSH authorized_keys line:
+// "<algo> <base64> [comment]". Extra lines or option prefixes
+// (command=..., from=...) are refused so a key field cannot smuggle in
+// a second key or a forced command.
+func validatePublicKey(key string) error {
+	key = strings.TrimSpace(key)
+	if key == "" || strings.ContainsAny(key, "\r\n") {
+		return fmt.Errorf("public key must be a single line")
+	}
+	fields := strings.Fields(key)
+	if len(fields) < 2 {
+		return fmt.Errorf("public key is malformed")
+	}
+	switch fields[0] {
+	case "ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
+		"ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com":
+	default:
+		return fmt.Errorf("public key type %q is not supported", fields[0])
+	}
+	if _, err := base64.StdEncoding.DecodeString(fields[1]); err != nil {
+		return fmt.Errorf("public key body is not valid base64")
+	}
+	return nil
+}
+
+// validHostname reports whether s is a DNS hostname (single label allowed).
+func validHostname(s string) bool {
+	s = strings.TrimSuffix(strings.TrimSpace(s), ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }

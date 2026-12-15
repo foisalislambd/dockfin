@@ -1,4 +1,5 @@
 FROM docker:27-cli
+# Placeholder helper; runs as root only inside throwaway build containers.
 RUN apk add --no-cache git curl bash
 # Placeholder helper image for remote builds (railpack CLI installs on the host)
 WORKDIR /workdir

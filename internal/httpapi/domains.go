@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -224,19 +225,24 @@ func dnsInstructions(hosts []string, serverIP string) []map[string]string {
 }
 
 func (a *API) handleCloudflareDNS(w http.ResponseWriter, r *http.Request) {
+	// Writing DNS records with the team's Cloudflare token can hijack any
+	// hostname in the zone; team admin only.
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	var body struct {
-		Hostname    string `json:"hostname"`
-		ServerID    string `json:"server_id"`
-		TokenID     string `json:"token_id"`
-		IPv4        string `json:"ipv4"`
+		Hostname string `json:"hostname"`
+		ServerID string `json:"server_id"`
+		TokenID  string `json:"token_id"`
+		IPv4     string `json:"ipv4"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	host := proxy.HostFromDomainEntry(body.Hostname)
-	if host == "" {
-		writeError(w, http.StatusBadRequest, "hostname required")
+	if host == "" || !isValidHostnameList(host) {
+		writeError(w, http.StatusBadRequest, "valid hostname required")
 		return
 	}
 	teamID := currentTeamID(r)
@@ -257,7 +263,7 @@ func (a *API) handleCloudflareDNS(w http.ResponseWriter, r *http.Request) {
 			ipv4 = strings.TrimSpace(srv.IP)
 		}
 	}
-	if ipv4 == "" || proxy.IsUnusableMagicIP(ipv4) {
+	if ipv4 == "" || proxy.IsUnusableMagicIP(ipv4) || net.ParseIP(ipv4) == nil || net.ParseIP(ipv4).To4() == nil {
 		writeError(w, http.StatusBadRequest, "usable ipv4 required (set public_ip on the server)")
 		return
 	}

@@ -4,17 +4,26 @@ export function Input({
   onChange,
   onBlur,
   required = true,
+  type = 'text',
+  autoComplete,
+  disabled,
 }: {
   label: string
   value: string
   onChange: (v: string) => void
   onBlur?: () => void
   required?: boolean
+  type?: string
+  autoComplete?: string
+  disabled?: boolean
 }) {
   return (
     <label className="block text-sm">
       <span className="mb-1.5 block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</span>
       <input
+        type={type}
+        autoComplete={autoComplete}
+        disabled={disabled}
         required={required}
         value={value}
         onChange={(e) => onChange(e.target.value)}

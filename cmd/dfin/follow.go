@@ -52,7 +52,7 @@ func terminalDeployStatus(status string) bool {
 }
 
 func followStream(stdout, stderr io.Writer, base, token, team, id string, asJSON bool) int {
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(base, "/")+"/api/v1/deployments/"+id+"/logs/stream", nil)
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(base, "/")+"/api/v1/deployments/"+escapePath(id)+"/logs/stream", nil)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -64,7 +64,9 @@ func followStream(stdout, stderr io.Writer, base, token, team, id string, asJSON
 		req.Header.Set("X-Team-ID", team)
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	client := &http.Client{Timeout: 0}
+	client := &http.Client{Timeout: 0, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Fprintln(stderr, err)

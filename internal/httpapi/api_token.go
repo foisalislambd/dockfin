@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/dockfin/dockfin/internal/store"
+	"github.com/google/uuid"
 )
 
 const ctxAPIAbilities ctxKey = "api_abilities"
@@ -54,7 +54,11 @@ func clientIPAllowed(r *http.Request, allowlist string) bool {
 	if ip == nil {
 		return false
 	}
-	for _, part := range strings.Split(allowlist, ",") {
+	// Accept comma-, semicolon-, or whitespace-separated entries; operators
+	// paste allowlists in all three shapes.
+	for _, part := range strings.FieldsFunc(allowlist, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -124,6 +128,11 @@ func abilitySet(abilities []string) map[string]bool {
 	return out
 }
 
+// isSensitiveAPIPath lists GET surfaces that can disclose secrets or
+// credential material. A plain "read" token must not reach them; they need
+// "read:sensitive" (or write/root). Keep this in step with the router:
+// instance settings live under /settings (including /settings/backup and
+// /settings/oauth), not the older /instance/backup spelling.
 func isSensitiveAPIPath(path string) bool {
 	p := strings.ToLower(path)
 	switch {
@@ -131,9 +140,24 @@ func isSensitiveAPIPath(path string) bool {
 		strings.Contains(p, "/shared-env-vars"),
 		strings.Contains(p, "/private-keys"),
 		strings.Contains(p, "/cloud-tokens"),
+		strings.Contains(p, "/integration-tokens"),
+		strings.Contains(p, "/secret-manager"),
+		strings.Contains(p, "/api-tokens"),
 		strings.Contains(p, "/webhook-secret"),
-		strings.Contains(p, "/settings/email"),
-		strings.Contains(p, "/instance/backup"):
+		strings.Contains(p, "/settings"),
+		strings.Contains(p, "/instance/backup"),
+		strings.Contains(p, "/files/content"), // arbitrary container file read
+		strings.HasSuffix(p, "/export"),       // server bundle export
+		strings.Contains(p, "/team/invitations"),
+		strings.Contains(p, "/audit-logs"),
+		strings.Contains(p, "/proxy/dynamic"),
+		strings.Contains(p, "/cloud-init-scripts"),
+		strings.Contains(p, "/scheduled-tasks"),
+		strings.Contains(p, "/notifications"),
+		strings.Contains(p, "/s3-storages"),
+		strings.Contains(p, "/docker-registries"),
+		strings.Contains(p, "/install-url"),
+		strings.HasSuffix(p, "/manifest"):
 		return true
 	default:
 		return false
@@ -142,10 +166,7 @@ func isSensitiveAPIPath(path string) bool {
 
 func isDeployAPIPath(path string) bool {
 	p := strings.ToLower(path)
-	if strings.HasSuffix(p, "/deploy") || strings.Contains(p, "/deploy/") {
-		return true
-	}
-	if strings.HasSuffix(p, "/rollback") {
+	if strings.HasSuffix(p, "/deploy") || strings.HasSuffix(p, "/rollback") {
 		return true
 	}
 	if strings.Contains(p, "/deployments/") && strings.HasSuffix(p, "/cancel") {

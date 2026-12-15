@@ -26,7 +26,7 @@ func (r *Runner) runServerHealth(ctx context.Context) {
 
 func (r *Runner) probeServer(ctx context.Context, c store.ServerHealthCandidate) {
 	prev, err := r.Store.GetServerHealth(ctx, c.TeamID, c.ServerID)
-	if err != nil {
+	if err != nil || prev == nil {
 		r.Logger.Error("get server health", "server", c.ServerID, "err", err)
 		return
 	}
@@ -50,7 +50,9 @@ func (r *Runner) probeServer(ctx context.Context, c store.ServerHealthCandidate)
 			Message: n.Message,
 		})
 	}
-	_ = r.Store.UpdateServerReachability(ctx, c.ServerID, next.Reachable)
+	if err := r.Store.UpdateServerReachability(ctx, c.ServerID, next.Reachable); err != nil {
+		r.Logger.Error("update server reachability", "server", c.ServerID, "err", err)
+	}
 }
 
 func (r *Runner) syncProxyEdge(ctx context.Context, client *ssh.Client, teamID, serverID uuid.UUID, proxyType string) error {
@@ -66,7 +68,9 @@ func (r *Runner) syncProxyEdge(ctx context.Context, client *ssh.Client, teamID, 
 		}
 		domains, err := r.Store.ListServiceDomains(ctx, teamID, t.ResourceID)
 		if err != nil {
-			continue
+			// Fail closed: syncing without these hosts would drop the
+			// maintenance page for them.
+			return err
 		}
 		for _, d := range domains {
 			hosts = append(hosts, maintenanceHosts(t.ResourceID.String(), d.Host, t.Message, d.ForceHTTPS)...)

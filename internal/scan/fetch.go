@@ -23,7 +23,7 @@ type Repo struct {
 // ParseRepo accepts owner/name and https git URLs.
 func ParseRepo(raw string) (Repo, error) {
 	raw = strings.TrimSpace(raw)
-	raw = strings.TrimSuffix(raw, ".git")
+	raw = strings.TrimSuffix(strings.TrimSuffix(raw, "/"), ".git")
 	if strings.HasPrefix(raw, "git@") {
 		// git@host:owner/name becomes an ssh URL without touching the colon in https://.
 		raw = "ssh://" + strings.Replace(raw, ":", "/", 1)
@@ -33,36 +33,88 @@ func ParseRepo(raw string) (Repo, error) {
 		if err != nil || u.Hostname() == "" {
 			return Repo{}, fmt.Errorf("could not parse repository")
 		}
-		if git.BlockedFetchHost(u.Hostname()) {
+		scheme := strings.ToLower(u.Scheme)
+		switch scheme {
+		case "https", "http", "ssh", "git":
+		default:
+			return Repo{}, fmt.Errorf("could not parse repository")
+		}
+		// Userinfo is how a URL disguises its host (https://github.com@evil
+		// is host evil, and the scan token would go there). Only the plain
+		// ssh user is accepted, and never a password.
+		if u.User != nil {
+			if _, hasPassword := u.User.Password(); hasPassword || u.User.Username() != "git" ||
+				(scheme != "ssh" && scheme != "git") {
+				return Repo{}, fmt.Errorf("could not parse repository")
+			}
+		}
+		// A non-default port cannot be carried into the API base, and
+		// silently dropping it would send the token to a different service
+		// on the same host.
+		if port := u.Port(); port != "" {
+			def := map[string]string{"https": "443", "http": "80", "ssh": "22", "git": "9418"}[scheme]
+			if port != def {
+				return Repo{}, fmt.Errorf("repository port is not supported")
+			}
+		}
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if strings.HasPrefix(host, "-") || git.BlockedFetchHost(host) {
 			return Repo{}, fmt.Errorf("repository host is not allowed")
 		}
-		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		if len(parts) < 2 || parts[0] == "" || parts[1] == "" || parts[0] == ".." || parts[1] == ".." {
+		// Split the escaped path so %2F cannot shift owner/name boundaries.
+		parts := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
+		if len(parts) < 2 {
 			return Repo{}, fmt.Errorf("repository needs an owner and a name")
 		}
-		return Repo{Host: u.Hostname(), Owner: parts[0], Name: parts[1]}, nil
+		owner, err1 := url.PathUnescape(parts[0])
+		name, err2 := url.PathUnescape(parts[1])
+		if err1 != nil || err2 != nil || !validRepoPart(owner) || !validRepoPart(name) {
+			return Repo{}, fmt.Errorf("repository needs an owner and a name")
+		}
+		return Repo{Host: host, Owner: owner, Name: name}, nil
 	}
 	if strings.HasPrefix(raw, "/") || strings.Contains(raw, `\`) {
 		return Repo{}, fmt.Errorf("repository must look like owner/name")
 	}
 	parts := strings.Split(strings.Trim(raw, "/"), "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.Contains(parts[0], "..") || strings.Contains(parts[1], "..") {
+	if len(parts) != 2 || !validRepoPart(parts[0]) || !validRepoPart(parts[1]) {
 		return Repo{}, fmt.Errorf("repository must look like owner/name")
 	}
 	return Repo{Host: "github.com", Owner: parts[0], Name: parts[1]}, nil
 }
 
+// validRepoPart is one owner or repository path segment.
+func validRepoPart(s string) bool {
+	if s == "" || len(s) > 128 || s == "." || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '.' || r == '_' || r == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // ListPaths returns file paths at ref. GitHub uses the trees API. GitLab uses the repository tree API.
 func ListPaths(ctx context.Context, repo Repo, ref, token string) ([]string, error) {
+	repo.Host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(repo.Host)), ".")
+	if repo.Host == "" || strings.ContainsAny(repo.Host, "@/\\ \t\r\n") || !validRepoPart(repo.Owner) || !validRepoPart(repo.Name) {
+		return nil, fmt.Errorf("could not parse repository")
+	}
 	if err := (notify.URLPolicy{}).ValidateHTTPURL("https://" + repo.Host); err != nil {
 		return nil, err
 	}
+	// notify.Client re-checks every dial (DNS rebinding, redirects to
+	// private addresses) and strips token headers on cross-host redirects.
 	client := notify.Client(notify.URLPolicy{})
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		ref = "HEAD"
 	}
-	switch strings.ToLower(repo.Host) {
+	switch repo.Host {
 	case "github.com":
 		return githubTree(ctx, client, repo, ref, token)
 	default:
@@ -86,7 +138,10 @@ func githubTree(ctx context.Context, client *http.Client, repo Repo, ref, token 
 		return nil, err
 	}
 	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
+	if len(raw) > 8<<20 {
+		return nil, fmt.Errorf("github tree response too large")
+	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return nil, fmt.Errorf("github tree returned HTTP %d", res.StatusCode)
 	}
@@ -127,8 +182,11 @@ func gitlabTree(ctx context.Context, client *http.Client, repo Repo, ref, token 
 		if err != nil {
 			return nil, err
 		}
-		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, (4<<20)+1))
 		res.Body.Close()
+		if len(raw) > 4<<20 {
+			return nil, fmt.Errorf("gitlab tree response too large")
+		}
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			return nil, fmt.Errorf("gitlab tree returned HTTP %d", res.StatusCode)
 		}

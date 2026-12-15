@@ -109,3 +109,28 @@ func TestInspectScriptFollowsNoSymlink(t *testing.T) {
 		t.Fatalf("output %s", text)
 	}
 }
+
+func TestValidateResourceHostRejectsControlPlaneAndSystem(t *testing.T) {
+	id := "11111111-1111-1111-1111-111111111111"
+	for _, host := range []string{
+		"/data", "/data/dockfin", "/data/dockfin/.env",
+		"/data/dockfin/applications", "/data/dockfin/database-files",
+		"/data/dockfin/sentinel/traffic.env",
+		"/data/dockfin/github-runners", "/data/dockfin/github-runners/secret",
+		"/etc", "/etc/shadow", "/root/.ssh", "/proc/1/root",
+		"/var/run/docker.sock", "/srv/docker.sock",
+		"/srv/data:ro", "/srv/data\n/etc",
+	} {
+		if err := ValidateResourceHost("application", id, host); err == nil {
+			t.Fatalf("host %q accepted", host)
+		}
+	}
+	if err := ValidateResourceHost("application", id, "/srv/app-data"); err != nil {
+		t.Fatalf("legitimate host path refused: %v", err)
+	}
+	// A traversing resource id cannot escape its own directory.
+	host := DefaultHost("application", "../../etc", "x", true)
+	if strings.Contains(host, "..") || !strings.HasPrefix(host, "/data/dockfin/applications/") {
+		t.Fatalf("traversing id escaped: %s", host)
+	}
+}

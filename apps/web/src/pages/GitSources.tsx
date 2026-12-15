@@ -9,6 +9,7 @@ import { api } from '../lib/api'
 import { Btn } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
+import { safeExternalHref } from '../lib/url'
 
 function randomSourceName() {
   const words = ['calm', 'bright', 'swift', 'quiet', 'bold', 'clear', 'noble', 'keen']
@@ -193,7 +194,7 @@ function GitLabSystemHooks() {
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <Input label="GitLab URL" value={url} onChange={setUrl} />
-        <Input label="Personal access token" value={token} onChange={setToken} required={false} />
+        <Input label="Personal access token" value={token} onChange={setToken} required={false} type="password" autoComplete="off" />
       </div>
       <Btn onClick={() => create.mutate()} disabled={create.isPending || !token}>
         {create.isPending ? 'Installing…' : 'Install system hook'}
@@ -327,6 +328,10 @@ export function GitSourceDetailPage() {
         preview: previewPerms,
       }),
     onSuccess: (data) => {
+      if (!safeExternalHref(data.action_url)) {
+        setError('The server returned an invalid GitHub registration URL.')
+        return
+      }
       const formEl = document.createElement('form')
       formEl.method = 'post'
       formEl.action = data.action_url
@@ -344,7 +349,12 @@ export function GitSourceDetailPage() {
   const install = useMutation({
     mutationFn: () => api.gitSourceInstallURL(sourceId),
     onSuccess: (data) => {
-      window.location.href = data.install_url
+      const url = safeExternalHref(data.install_url)
+      if (!url) {
+        setError('The server returned an invalid install URL.')
+        return
+      }
+      window.location.href = url
     },
     onError: (e: Error) => setError(e.message),
   })

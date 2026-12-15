@@ -159,7 +159,7 @@ func (s *Store) secretDocument(ctx context.Context, teamID, serverID uuid.UUID) 
 		if err != nil {
 			return nil, err
 		}
-		pem, err := s.Box.DecryptString(enc)
+		pem, err := s.decryptString(enc)
 		if err != nil {
 			return nil, err
 		}
@@ -233,16 +233,22 @@ func (s *Store) secretDocument(ctx context.Context, teamID, serverID uuid.UUID) 
 			DestinationNetwork: netByDest[*app.DestinationID], HTTPBasicAuthUsername: app.HTTPBasicAuthUsername,
 		}
 		if app.HTTPBasicAuthPasswordEnc != "" {
-			if plain, err := s.Box.DecryptString(app.HTTPBasicAuthPasswordEnc); err == nil {
-				item.HTTPBasicAuthPassword = plain
+			plain, err := s.decryptString(app.HTTPBasicAuthPasswordEnc)
+			if err != nil {
+				return nil, err
 			}
+			item.HTTPBasicAuthPassword = plain
 		}
 		var hook string
-		_ = s.Pool.QueryRow(ctx, `SELECT webhook_secret_enc FROM applications WHERE id=$1`, app.ID).Scan(&hook)
+		if err := s.Pool.QueryRow(ctx, `SELECT webhook_secret_enc FROM applications WHERE id=$1 AND team_id=$2`, app.ID, teamID).Scan(&hook); err != nil {
+			return nil, err
+		}
 		if hook != "" {
-			if plain, err := s.Box.DecryptString(hook); err == nil {
-				item.WebhookSecret = plain
+			plain, err := s.decryptString(hook)
+			if err != nil {
+				return nil, err
 			}
+			item.WebhookSecret = plain
 		}
 		vars, err := s.ListEnvVars(ctx, teamID, "application", app.ID, true)
 		if err != nil {
@@ -270,7 +276,7 @@ func (s *Store) secretDocument(ctx context.Context, teamID, serverID uuid.UUID) 
 		if err != nil {
 			return nil, err
 		}
-		cred, err := s.Box.DecryptString(enc)
+		cred, err := s.decryptString(enc)
 		if err != nil {
 			return nil, err
 		}
@@ -320,10 +326,14 @@ func (s *Store) secretDocument(ctx context.Context, teamID, serverID uuid.UUID) 
 	for _, k := range order {
 		g := groups[k]
 		var pname string
-		_ = s.Pool.QueryRow(ctx, `SELECT name FROM projects WHERE id=$1`, k.project).Scan(&pname)
-		if i, ok := projIndex[pname]; ok {
-			doc.Projects[i].Environments = append(doc.Projects[i].Environments, *g)
+		if err := s.Pool.QueryRow(ctx, `SELECT name FROM projects WHERE id=$1 AND team_id=$2`, k.project, teamID).Scan(&pname); err != nil {
+			return nil, err
 		}
+		i, ok := projIndex[pname]
+		if !ok {
+			return nil, ErrNotFound
+		}
+		doc.Projects[i].Environments = append(doc.Projects[i].Environments, *g)
 	}
 	shared, err := s.ListSharedEnv(ctx, teamID, "team", nil, true)
 	if err != nil {
@@ -333,10 +343,11 @@ func (s *Store) secretDocument(ctx context.Context, teamID, serverID uuid.UUID) 
 		doc.Shared = append(doc.Shared, SecretShared{Scope: "team", Key: v.Key, Value: v.Value})
 	}
 	serverShared, err := s.ListSharedEnv(ctx, teamID, "server", &serverID, true)
-	if err == nil {
-		for _, v := range serverShared {
-			doc.Shared = append(doc.Shared, SecretShared{Scope: "server", Key: v.Key, Value: v.Value})
-		}
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range serverShared {
+		doc.Shared = append(doc.Shared, SecretShared{Scope: "server", Key: v.Key, Value: v.Value})
 	}
 	return doc, nil
 }
@@ -352,6 +363,9 @@ func secretVars(in []EnvVar) []SecretVar {
 }
 
 func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passphrase, envelope string) (*ImportResult, error) {
+	if len(envelope) > 32<<20 {
+		return nil, fmt.Errorf("bundle is too large")
+	}
 	plain, err := bundle.Open(passphrase, envelope)
 	if err != nil {
 		return nil, err
@@ -366,13 +380,26 @@ func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passph
 	if strings.TrimSpace(doc.PrivateKey.PrivatePEM) == "" {
 		return nil, fmt.Errorf("bundle has no private key")
 	}
+	if len(doc.Projects) > 200 || len(doc.Shared) > 1000 || len(doc.Server.Destinations) > 64 {
+		return nil, fmt.Errorf("bundle has too many entries")
+	}
+	for _, p := range doc.Projects {
+		if len(p.Environments) > 100 {
+			return nil, fmt.Errorf("bundle has too many entries")
+		}
+		for _, e := range p.Environments {
+			if len(e.Applications)+len(e.Databases)+len(e.Services) > 1000 {
+				return nil, fmt.Errorf("bundle has too many entries")
+			}
+		}
+	}
 	signer, err := ssh.ParsePrivateKey([]byte(doc.PrivateKey.PrivatePEM))
 	if err != nil {
 		return nil, fmt.Errorf("bundle private key is invalid")
 	}
 	pub := string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
 	fp := sshx.FingerprintSHA256(signer.PublicKey())
-	enc, err := s.Box.EncryptString(doc.PrivateKey.PrivatePEM)
+	enc, err := s.encryptString(doc.PrivateKey.PrivatePEM)
 	if err != nil {
 		return nil, err
 	}
@@ -415,6 +442,7 @@ func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passph
 			INSERT INTO destinations (team_id, server_id, name, kind, network)
 			VALUES ($1,$2,$3,$4,$5)
 			ON CONFLICT (server_id, network) DO UPDATE SET name=EXCLUDED.name
+			WHERE destinations.team_id = EXCLUDED.team_id
 			RETURNING id
 		`, teamID, srv.ID, d.Name, kind, network).Scan(&id)
 		if err != nil {
@@ -473,22 +501,32 @@ func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passph
 				if err != nil {
 					return nil, err
 				}
+				// Imported FQDN must not steal another resource's domain.
+				if err := s.ClaimFQDN(ctx, teamID, "application", createdApp.ID, app.FQDN); err != nil {
+					return nil, err
+				}
 				if app.HTTPBasicAuthPassword != "" {
-					penc, err := s.Box.EncryptString(app.HTTPBasicAuthPassword)
+					penc, err := s.encryptString(app.HTTPBasicAuthPassword)
 					if err != nil {
 						return nil, err
 					}
-					_, _ = s.Pool.Exec(ctx, `UPDATE applications SET http_basic_auth_password_enc=$2 WHERE id=$1`, createdApp.ID, penc)
+					if _, err := s.Pool.Exec(ctx, `UPDATE applications SET http_basic_auth_password_enc=$2 WHERE id=$1 AND team_id=$3`, createdApp.ID, penc, teamID); err != nil {
+						return nil, err
+					}
 				}
 				if app.WebhookSecret != "" {
-					wenc, err := s.Box.EncryptString(app.WebhookSecret)
+					wenc, err := s.encryptString(app.WebhookSecret)
 					if err != nil {
 						return nil, err
 					}
-					_, _ = s.Pool.Exec(ctx, `UPDATE applications SET webhook_secret_enc=$2 WHERE id=$1`, createdApp.ID, wenc)
+					if _, err := s.Pool.Exec(ctx, `UPDATE applications SET webhook_secret_enc=$2 WHERE id=$1 AND team_id=$3`, createdApp.ID, wenc, teamID); err != nil {
+						return nil, err
+					}
 				}
 				if app.DockerComposeRaw != "" {
-					_, _ = s.Pool.Exec(ctx, `UPDATE applications SET docker_compose_raw=$2 WHERE id=$1`, createdApp.ID, app.DockerComposeRaw)
+					if _, err := s.Pool.Exec(ctx, `UPDATE applications SET docker_compose_raw=$2 WHERE id=$1 AND team_id=$3`, createdApp.ID, app.DockerComposeRaw, teamID); err != nil {
+						return nil, err
+					}
 				}
 				if err := s.importVars(ctx, teamID, "application", createdApp.ID, app.Env); err != nil {
 					return nil, err
@@ -500,7 +538,7 @@ func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passph
 				if id, ok := netID[db.DestinationNetwork]; ok {
 					dest = &id
 				}
-				cenc, err := s.Box.EncryptString(db.Credentials)
+				cenc, err := s.encryptString(db.Credentials)
 				if err != nil {
 					return nil, err
 				}
@@ -531,6 +569,9 @@ func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passph
 				if err != nil {
 					return nil, err
 				}
+				if err := s.ClaimFQDN(ctx, teamID, "service", createdSvc.ID, svc.FQDN); err != nil {
+					return nil, err
+				}
 				if err := s.importVars(ctx, teamID, "service", createdSvc.ID, svc.Env); err != nil {
 					return nil, err
 				}
@@ -554,6 +595,9 @@ func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passph
 }
 
 func (s *Store) importVars(ctx context.Context, teamID uuid.UUID, kind string, id uuid.UUID, vars []SecretVar) error {
+	if len(vars) > 1000 {
+		return fmt.Errorf("bundle has too many environment variables")
+	}
 	for _, v := range vars {
 		if strings.TrimSpace(v.Key) == "" {
 			continue

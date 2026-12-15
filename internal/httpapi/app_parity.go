@@ -45,6 +45,10 @@ func (a *API) handleRunApplicationBackup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	teamID := currentTeamID(r)
+	if err := a.requireManageAccess(r, "application", id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	app, err := a.Store.GetApplication(r.Context(), teamID, id)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -85,7 +89,9 @@ func (a *API) handleRunApplicationBackup(w http.ResponseWriter, r *http.Request)
 		if allUnderParent {
 			paths = []string{parent}
 		} else {
-			paths = leafs
+			// Never tar arbitrary host paths: only this application's
+			// own volume root may be archived.
+			paths = []string{parent}
 		}
 	} else {
 		paths = []string{"/data/dockfin/applications/" + id.String() + "/volumes"}

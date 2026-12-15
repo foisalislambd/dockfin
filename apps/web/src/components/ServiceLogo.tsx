@@ -58,8 +58,12 @@ function logoBasename(src: string): string {
 export function catalogLogoUrl(logo?: string | null): string | undefined {
   const s = (logo || '').trim()
   if (!s) return undefined
-  if (/^https?:\/\//i.test(s) || s.startsWith('/')) return s
-  return `/svgs/${s.replace(/^svgs\//, '')}`
+  // Same-origin catalog assets only. An absolute or protocol-relative logo URL
+  // from template metadata would make every admin's browser phone home to a
+  // third party (IP + panel referrer) just for opening the catalog.
+  const rel = s.replace(/^\/+/, '').replace(/^(?:svgs|svg)\//, '')
+  if (!rel || rel.includes('..') || rel.includes('\\') || /^[a-z][a-z0-9+.-]*:/i.test(rel)) return undefined
+  return `/svgs/${rel}`
 }
 
 export function logoForServiceType(
@@ -79,7 +83,7 @@ export function logoForServiceType(
 export function logoSrcCandidates(src?: string | null): string[] {
   const s = (src || '').trim()
   if (!s) return []
-  if (/^https?:\/\//i.test(s)) return [s]
+  if (/^(?:https?:)?\/\//i.test(s)) return []
   const path = s.split('?')[0] || s
   const m = path.match(/^(.*)\.(svg|png|webp|jpg|jpeg|gif)$/i)
   if (!m) return [s]
@@ -180,6 +184,7 @@ export function ServiceLogo({ src, name, className, imgClassName, priority }: Pr
         loading={priority ? 'eager' : 'lazy'}
         fetchPriority={priority ? 'high' : 'low'}
         decoding="async"
+        referrerPolicy="no-referrer"
         className={cn(
           'h-full w-full object-contain p-1 transition-opacity duration-200',
           loaded ? 'opacity-100' : 'opacity-0',

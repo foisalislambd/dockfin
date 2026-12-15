@@ -18,6 +18,7 @@ import { Btn } from '../components/ui/Button'
 import { Header } from '../components/ui/Header'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
+import { storageSet } from '../lib/storage'
 
 type ResourceKind = 'application' | 'database' | 'service'
 
@@ -347,7 +348,7 @@ export function EnvironmentResourcesPage() {
               aria-label="Environment"
               onChange={(e) => {
                 const next = e.target.value
-                localStorage.setItem(LAST_ENV_KEY, next)
+                storageSet(LAST_ENV_KEY, next)
                 void nav({
                   to: '/projects/$projectId/environments/$envId',
                   params: { projectId, envId: next },
@@ -383,7 +384,7 @@ export function EnvironmentResourcesPage() {
               <Link
                 to="/projects/$projectId/environments/$envId/new"
                 params={{ projectId, envId }}
-                onClick={() => localStorage.setItem(LAST_ENV_KEY, envId)}
+                onClick={() => storageSet(LAST_ENV_KEY, envId)}
                 className="inline-flex h-8 items-center rounded-md bg-brand-500 px-2.5 text-xs font-medium text-white hover:bg-brand-600"
               >
                 + New
@@ -431,7 +432,7 @@ export function EnvironmentResourcesPage() {
             <Link
               to="/projects/$projectId/environments/$envId/new"
               params={{ projectId, envId }}
-              onClick={() => localStorage.setItem(LAST_ENV_KEY, envId)}
+              onClick={() => storageSet(LAST_ENV_KEY, envId)}
               className="inline-flex h-8 items-center rounded-md bg-brand-500 px-3 text-xs font-medium text-white hover:bg-brand-600"
             >
               + Add Resource

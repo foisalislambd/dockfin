@@ -39,7 +39,8 @@ func IsUnusableMagicIP(ip string) bool {
 	if parsed == nil {
 		return true
 	}
-	return parsed.IsLoopback() || parsed.IsUnspecified() || parsed.IsLinkLocalUnicast()
+	return parsed.IsLoopback() || parsed.IsUnspecified() || parsed.IsLinkLocalUnicast() ||
+		parsed.IsLinkLocalMulticast() || parsed.IsMulticast()
 }
 
 // PreferMagicIP picks a publicly reachable IP for free domains.
@@ -105,7 +106,8 @@ func FQDNUsesUnusableMagicIP(fqdn string) bool {
 	if i := strings.IndexByte(fqdn, '/'); i >= 0 {
 		fqdn = fqdn[:i]
 	}
-	if strings.Contains(fqdn, ".127.0.0.1.") ||
+	if embeddedLoopback(fqdn) ||
+		strings.Contains(fqdn, ".127.0.0.1.") ||
 		strings.Contains(fqdn, ".0.0.0.0.") ||
 		strings.Contains(fqdn, ".localhost.") ||
 		strings.Contains(fqdn, ".--1.") || // IPv6 ::1 → --1 in sslip/nip form
@@ -116,6 +118,33 @@ func FQDNUsesUnusableMagicIP(fqdn string) bool {
 		strings.HasSuffix(fqdn, ".0.0.0.0") || fqdn == "0.0.0.0" ||
 		fqdn == "localhost" {
 		return true
+	}
+	return false
+}
+
+// embeddedLoopback reports an sslip/nip hostname embedding any 127.0.0.0/8
+// address (app.127.0.0.2.sslip.io resolves to loopback just like .127.0.0.1.).
+func embeddedLoopback(fqdn string) bool {
+	parts := strings.Split(fqdn, ".")
+	for i := 0; i+3 < len(parts); i++ {
+		if parts[i] != "127" {
+			continue
+		}
+		ok := true
+		for _, octet := range parts[i+1 : i+4] {
+			if octet == "" || len(octet) > 3 {
+				ok = false
+				break
+			}
+			for _, c := range octet {
+				if c < '0' || c > '9' {
+					ok = false
+				}
+			}
+		}
+		if ok {
+			return true
+		}
 	}
 	return false
 }
@@ -131,7 +160,14 @@ func WildcardHost(wildcard string) string {
 	if i := strings.IndexByte(w, '/'); i >= 0 {
 		w = w[:i]
 	}
-	return strings.ToLower(w)
+	if i := strings.IndexByte(w, ':'); i >= 0 {
+		w = w[:i] // strip :port — a wildcard base is a hostname, not host:port
+	}
+	w = strings.ToLower(w)
+	if !validHostname(w) {
+		return ""
+	}
+	return w
 }
 
 // GenerateFQDN builds a Coolify-style free hostname.
@@ -263,7 +299,7 @@ func NormalizeDomainEntry(entry string) string {
 		return ""
 	}
 	host := HostFromDomainEntry(entry)
-	if !validHostname(host) {
+	if !validHostname(strings.TrimPrefix(host, "*.")) {
 		return ""
 	}
 	lower := strings.ToLower(entry)
@@ -325,7 +361,14 @@ func validHostSuffix(s string) bool {
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 			i++
 		}
-		if i == 1 {
+		if i == 1 || i-1 > 5 {
+			return false
+		}
+		port := 0
+		for _, c := range s[1:i] {
+			port = port*10 + int(c-'0')
+		}
+		if port < 1 || port > 65535 {
 			return false
 		}
 		s = s[i:]
@@ -340,6 +383,11 @@ func validHostSuffix(s string) bool {
 		if s[i] < 0x20 || s[i] == 0x7f {
 			return false
 		}
+	}
+	// Backslash, braces, $ and friends have no place in a stored domain path;
+	// they are how a path breaks out of proxy config or a redirect template.
+	if strings.ContainsAny(s, "\\{}$`^|") {
+		return false
 	}
 	return true
 }
@@ -372,7 +420,7 @@ func WantAutoHTTPS(domains string) bool {
 		return false
 	}
 	for _, h := range hosts {
-		if h == "" || h == "localhost" || h == "127.0.0.1" {
+		if h == "" || h == "localhost" || h == "127.0.0.1" || strings.HasPrefix(h, "*.") {
 			return false
 		}
 		if IsMagicDomainHost(h) {
@@ -499,10 +547,15 @@ func sanitizeSlug(name string) string {
 // TraefikComposeLabels returns a map suitable for compose `labels:` on a service.
 func TraefikComposeLabels(routerName, fqdn, port, dockerNetwork string) map[string]string {
 	router := sanitize(routerName)
+	if router == "" || !validProxyPort(port) {
+		return nil
+	}
 	rule := TraefikHostRule(HostsFromDomainList(fqdn))
 	if rule == "" {
-		if h := HostFromDomainEntry(fqdn); h != "" {
+		if h := HostFromDomainEntry(fqdn); safeTraefikHost(h) {
 			rule = fmt.Sprintf("Host(`%s`)", h)
+		} else {
+			return nil
 		}
 	}
 	out := map[string]string{
@@ -511,7 +564,7 @@ func TraefikComposeLabels(routerName, fqdn, port, dockerNetwork string) map[stri
 		fmt.Sprintf("traefik.http.routers.%s.entrypoints", router):               "http",
 		fmt.Sprintf("traefik.http.services.%s.loadbalancer.server.port", router): port,
 	}
-	if dockerNetwork != "" {
+	if dockerNetwork != "" && validDockerNetworkName(dockerNetwork) {
 		out["traefik.docker.network"] = dockerNetwork
 	}
 	return out

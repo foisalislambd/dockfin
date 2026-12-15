@@ -69,10 +69,14 @@ func (s *Store) SaveServerCA(ctx context.Context, teamID, serverID uuid.UUID, ce
 			key_enc=EXCLUDED.key_enc,
 			common_name=EXCLUDED.common_name,
 			valid_until=EXCLUDED.valid_until
+		WHERE ssl_certificates.team_id = EXCLUDED.team_id
 		RETURNING id, team_id, server_id, common_name, subject_alternative_names, valid_until, is_ca
 	`, teamID, serverID, certEnc, keyEnc, commonName, validUntil).Scan(
 		&row.ID, &row.TeamID, &row.ServerID, &row.CommonName, &sans, &row.ValidUntil, &row.IsCA,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +97,9 @@ func (s *Store) SaveServerCA(ctx context.Context, teamID, serverID uuid.UUID, ce
 
 func (s *Store) SaveResourceCertificate(ctx context.Context, teamID, serverID, resourceID uuid.UUID, resourceType, certEnc, keyEnc, commonName string, sans []string, validUntil time.Time) (*SSLCertificate, error) {
 	if _, err := s.GetServer(ctx, teamID, serverID); err != nil {
+		return nil, err
+	}
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, resourceID); err != nil {
 		return nil, err
 	}
 	if sans == nil {
@@ -116,10 +123,14 @@ func (s *Store) SaveResourceCertificate(ctx context.Context, teamID, serverID, r
 			common_name=EXCLUDED.common_name,
 			subject_alternative_names=EXCLUDED.subject_alternative_names,
 			valid_until=EXCLUDED.valid_until
+		WHERE ssl_certificates.team_id = EXCLUDED.team_id
 		RETURNING id, team_id, server_id, resource_type, resource_id, common_name, subject_alternative_names, valid_until, is_ca
 	`, teamID, serverID, resourceType, resourceID, certEnc, keyEnc, commonName, raw, validUntil).Scan(
 		&row.ID, &row.TeamID, &row.ServerID, &row.Resource, &row.ResourceID, &row.CommonName, &stored, &row.ValidUntil, &row.IsCA,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -160,11 +171,11 @@ func (s *Store) loadSSL(ctx context.Context, query string, args ...any) (*SSLMat
 	}
 	row.ResourceID = resourceID
 	row.SANs = decodeSANs(sans)
-	row.CertPEM, err = s.Box.DecryptString(certEnc)
+	row.CertPEM, err = s.decryptString(certEnc)
 	if err != nil {
 		return nil, err
 	}
-	row.KeyPEM, err = s.Box.DecryptString(keyEnc)
+	row.KeyPEM, err = s.decryptString(keyEnc)
 	if err != nil {
 		return nil, err
 	}

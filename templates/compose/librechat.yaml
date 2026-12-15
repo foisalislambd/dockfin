@@ -111,7 +111,6 @@ services:
       - POSTGRES_DB=rag
       - POSTGRES_USER=${SERVICE_USER_POSTGRES}
       - POSTGRES_PASSWORD=${SERVICE_PASSWORD_POSTGRES}
-      - POSTGRES_HOST_AUTH_METHOD=trust
     volumes:
       - vectordb-data:/var/lib/postgresql/data
     healthcheck:

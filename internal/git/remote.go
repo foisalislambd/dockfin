@@ -3,6 +3,7 @@ package git
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/dockfin/dockfin/internal/netsafe"
@@ -17,7 +18,9 @@ func ValidateRemote(raw string) error {
 	if raw == "" || strings.ContainsAny(raw, " \t\r\n'\\") {
 		return fmt.Errorf("invalid git repository")
 	}
-	if strings.HasPrefix(raw, "-") || strings.Contains(raw, "..") || strings.ContainsAny(raw, ";|&$`(){}<>") {
+	if strings.HasPrefix(raw, "-") || strings.Contains(raw, "..") || strings.ContainsAny(raw, ";|&$`(){}<>") ||
+		strings.Contains(strings.ToLower(raw), "%00") || strings.Contains(strings.ToLower(raw), "%0a") ||
+		strings.Contains(strings.ToLower(raw), "%0d") {
 		return fmt.Errorf("invalid git repository")
 	}
 	lower := strings.ToLower(raw)
@@ -25,12 +28,25 @@ func ValidateRemote(raw string) error {
 	case strings.HasPrefix(lower, "https://"), strings.HasPrefix(lower, "http://"),
 		strings.HasPrefix(lower, "ssh://"), strings.HasPrefix(lower, "git://"):
 		u, err := url.Parse(raw)
-		if err != nil || u.Hostname() == "" {
+		if err != nil || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
 			return fmt.Errorf("invalid git repository")
+		}
+		// A host or user starting with '-' is handed to ssh/curl as an
+		// option (ssh://-oProxyCommand=... is the classic form).
+		if strings.HasPrefix(u.Hostname(), "-") || strings.Contains(u.Hostname(), "%") {
+			return fmt.Errorf("invalid git repository")
+		}
+		if port := u.Port(); port != "" {
+			if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+				return fmt.Errorf("invalid git repository")
+			}
 		}
 		if u.User != nil {
 			user := u.User.Username()
-			if strings.ContainsAny(user, " \t\r\n") {
+			if user == "" || strings.HasPrefix(user, "-") || strings.ContainsAny(user, " \t\r\n@") {
+				return fmt.Errorf("invalid git repository")
+			}
+			if strings.HasPrefix(lower, "ssh://") && !ValidSSHUser(user) {
 				return fmt.Errorf("invalid git repository")
 			}
 		}
@@ -41,7 +57,19 @@ func ValidateRemote(raw string) error {
 	case strings.HasPrefix(raw, "git@"):
 		rest := strings.TrimPrefix(raw, "git@")
 		host, path, ok := strings.Cut(rest, ":")
-		if !ok || host == "" || path == "" || strings.HasPrefix(path, "-") {
+		if strings.HasPrefix(rest, "[") {
+			// git@[fd00:ec2::254]:path — the first colon is inside the
+			// IPv6 literal, not the host/path separator.
+			if end := strings.Index(rest, "]:"); end >= 0 {
+				host, path, ok = rest[1:end], rest[end+2:], true
+			} else {
+				ok = false
+			}
+		}
+		// A second '@' would move the real host (git@github.com@evil:path
+		// is user git@github.com on host evil); a leading '-' is an ssh option.
+		if !ok || host == "" || path == "" || strings.HasPrefix(path, "-") ||
+			strings.HasPrefix(host, "-") || strings.ContainsAny(host, "@/\\%") || strings.Contains(path, "%") {
 			return fmt.Errorf("invalid git repository")
 		}
 		if BlockedFetchHost(host) {
@@ -70,14 +98,29 @@ func ValidateRemote(raw string) error {
 	}
 }
 
-// ValidateRef rejects branch and commit values git would treat as options.
+// ValidateRef rejects branch and commit values git would treat as options or
+// as refspec/revision syntax (a ':' would turn a fetch into a ref update).
 func ValidateRef(ref string) error {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return nil
 	}
-	if strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") || strings.ContainsAny(ref, " \t\r\n'\"\\") {
+	if strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") ||
+		strings.ContainsAny(ref, " \t\r\n'\"\\~^:?*[") ||
+		strings.Contains(ref, "@{") || strings.Contains(ref, "//") ||
+		ref == "@" || strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") ||
+		strings.HasSuffix(ref, ".") || strings.HasSuffix(ref, ".lock") {
 		return fmt.Errorf("invalid git ref")
+	}
+	for _, r := range ref {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid git ref")
+		}
+	}
+	for _, part := range strings.Split(ref, "/") {
+		if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return fmt.Errorf("invalid git ref")
+		}
 	}
 	return nil
 }
@@ -118,22 +161,23 @@ func ValidSSHUser(user string) bool {
 	return true
 }
 
-// BlockedFetchHost reports cloud metadata names and link-local addresses.
+// BlockedFetchHost reports cloud metadata names and addresses that must never
+// be fetched, in any literal form (2852039166, 0xa9fea9fe, 0251.0376.0251.0376,
+// [fd00:ec2::254], metadata.google.internal. with a root dot). Private and
+// loopback hosts stay allowed: a self-hosted git server is a normal target.
 func BlockedFetchHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	h = strings.Trim(h, "[]")
-	if strings.Contains(h, "169.254.169.254") {
-		return true
+	if h == "" || strings.Contains(h, "%") {
+		return true // zone ids and encoded hosts are never a fetch target
 	}
-	switch h {
-	case "169.254.169.254", "metadata", "metadata.google.internal", "metadata.goog", "metadata.internal":
+	if netsafe.BlockedMetadataHost(h) {
 		return true
 	}
 	if ip := netsafe.ParseIPLoose(h); ip != nil {
-		if v4 := ip.To4(); v4 != nil {
-			ip = v4
-		}
-		return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+		return netsafe.AlwaysBlockedIP(ip)
 	}
-	return false
+	// A numeric form too large to be an address must not fall through as a
+	// hostname some resolver reads differently.
+	return netsafe.LooksLikeIP(h)
 }

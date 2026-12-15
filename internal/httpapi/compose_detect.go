@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -185,11 +186,13 @@ func (a *API) composeDetectCloneAuth(r *http.Request, teamID uuid.UUID, body det
 			}
 		}
 		if !git.ValidSSHUser(user) {
+			_ = os.Remove(keyPath)
 			return "", nil, nil, fmt.Errorf("invalid git ssh user")
 		}
 		repo = normalizeDetectRepo(repo, "https://github.com")
 		sshURL := githubapp.ToSSHURL(repo, user)
 		if !strings.HasPrefix(sshURL, "git@") && !strings.HasPrefix(sshURL, "ssh://") {
+			_ = os.Remove(keyPath)
 			return "", nil, nil, fmt.Errorf("could not build SSH clone URL from %q", body.GitRepository)
 		}
 		knownHosts := filepath.Join(a.Cfg.DataDir, "ssh", "known_hosts")
@@ -226,6 +229,9 @@ func (a *API) composeDetectCloneAuth(r *http.Request, teamID uuid.UUID, body det
 				return "", nil, nil, fmt.Errorf("github installation token: %w", err)
 			}
 			repo = normalizeDetectRepo(repo, sec.HTMLURL)
+			if err := requireRepoHostMatchesSource(repo, sec.HTMLURL); err != nil {
+				return "", nil, nil, err
+			}
 			return githubapp.CloneURL(repo, tok), nil, nil, nil
 		}
 	}
@@ -260,4 +266,25 @@ func truncateOut(b []byte) string {
 		return s[:400] + "…"
 	}
 	return s
+}
+
+// requireRepoHostMatchesSource refuses to embed a GitHub App installation
+// token into a clone URL for any host other than the git source's own host.
+// Without this, a member could point git_repository at an attacker server and
+// receive the installation token in the clone request.
+func requireRepoHostMatchesSource(repo, htmlURL string) error {
+	u, err := url.Parse(strings.TrimSpace(repo))
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Errorf("git repository must be an https URL on the git source host")
+	}
+	want := "github.com"
+	if strings.TrimSpace(htmlURL) != "" {
+		if hu, err := url.Parse(strings.TrimSpace(htmlURL)); err == nil && hu.Host != "" {
+			want = hu.Host
+		}
+	}
+	if !strings.EqualFold(u.Host, want) {
+		return fmt.Errorf("git repository host %q does not match the git source host %q", u.Host, want)
+	}
+	return nil
 }

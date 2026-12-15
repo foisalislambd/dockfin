@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/smtp"
 	"strings"
 	"time"
@@ -31,25 +33,60 @@ type SMTPConfig struct {
 	TimeoutSec int
 }
 
-func SendSMTP(ctx context.Context, cfg SMTPConfig, msg Message) error {
-	if cfg.Host == "" || cfg.Port == 0 {
-		return fmt.Errorf("smtp host/port required")
-	}
+// validateMessage rejects header injection (CR/LF in any header field) and
+// malformed addresses before anything reaches the wire.
+func validateMessage(msg Message) error {
 	if msg.From == "" || len(msg.To) == 0 {
 		return fmt.Errorf("from and to required")
 	}
+	for _, field := range append([]string{msg.FromName, msg.From, msg.Subject}, msg.To...) {
+		if strings.ContainsAny(field, "\r\n\x00") {
+			return fmt.Errorf("mail header contains a newline")
+		}
+	}
+	if _, err := mail.ParseAddress(msg.From); err != nil {
+		return fmt.Errorf("invalid from address")
+	}
+	for _, to := range msg.To {
+		if _, err := mail.ParseAddress(to); err != nil {
+			return fmt.Errorf("invalid recipient address")
+		}
+	}
+	return nil
+}
+
+func fromHeader(msg Message) string {
+	if msg.FromName == "" {
+		return msg.From
+	}
+	// Quote/encode the display name so specials or non-ASCII cannot break the header.
+	return (&mail.Address{Name: msg.FromName, Address: msg.From}).String()
+}
+
+func SendSMTP(ctx context.Context, cfg SMTPConfig, msg Message) error {
+	cfg.Host = strings.TrimSpace(cfg.Host)
+	if cfg.Host == "" || strings.ContainsAny(cfg.Host, " \t\r\n") || cfg.Port < 1 || cfg.Port > 65535 {
+		return fmt.Errorf("smtp host/port required")
+	}
+	enc := strings.ToLower(strings.TrimSpace(cfg.Encryption))
+	switch enc {
+	case "", "none", "starttls", "tls":
+	default:
+		return fmt.Errorf("smtp encryption must be starttls, tls, or none")
+	}
+	if err := validateMessage(msg); err != nil {
+		return err
+	}
 	timeout := time.Duration(cfg.TimeoutSec) * time.Second
-	if timeout <= 0 {
+	if cfg.TimeoutSec <= 0 || cfg.TimeoutSec > 300 {
 		timeout = 30 * time.Second
 	}
-	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
-	fromHeader := msg.From
-	if msg.FromName != "" {
-		fromHeader = fmt.Sprintf("%s <%s>", msg.FromName, msg.From)
-	}
+	addr := net.JoinHostPort(cfg.Host, fmt.Sprint(cfg.Port))
+	subject := mime.QEncoding.Encode("utf-8", msg.Subject)
 	payload := []byte(fmt.Sprintf(
-		"From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s",
-		fromHeader, strings.Join(msg.To, ", "), msg.Subject, msg.Body,
+		"From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s",
+		fromHeader(msg), strings.Join(msg.To, ", "), subject,
+		time.Now().UTC().Format(time.RFC1123Z), msg.Body,
 	))
 
 	dialer := &net.Dialer{Timeout: timeout}
@@ -61,7 +98,6 @@ func SendSMTP(ctx context.Context, cfg SMTPConfig, msg Message) error {
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	var client *smtp.Client
-	enc := strings.ToLower(cfg.Encryption)
 	if enc == "tls" {
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
@@ -77,10 +113,12 @@ func SendSMTP(ctx context.Context, cfg SMTPConfig, msg Message) error {
 	defer client.Close()
 
 	if enc == "starttls" {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12}); err != nil {
-				return err
-			}
+		ok, _ := client.Extension("STARTTLS")
+		if !ok {
+			return fmt.Errorf("smtp server does not offer STARTTLS; refusing to send in plaintext")
+		}
+		if err := client.StartTLS(&tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12}); err != nil {
+			return err
 		}
 	}
 	if cfg.Username != "" {
@@ -114,10 +152,10 @@ func SendResend(ctx context.Context, apiKey string, msg Message) error {
 	if apiKey == "" {
 		return fmt.Errorf("resend api key required")
 	}
-	from := msg.From
-	if msg.FromName != "" {
-		from = fmt.Sprintf("%s <%s>", msg.FromName, msg.From)
+	if err := validateMessage(msg); err != nil {
+		return err
 	}
+	from := fromHeader(msg)
 	body, _ := json.Marshal(map[string]any{
 		"from":    from,
 		"to":      msg.To,

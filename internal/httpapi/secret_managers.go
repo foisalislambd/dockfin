@@ -26,6 +26,9 @@ func (a *API) handleListIntegrationTokens(w http.ResponseWriter, r *http.Request
 }
 
 func (a *API) handleCreateIntegrationToken(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	var body struct {
 		Provider string           `json:"provider"`
 		Name     string           `json:"name"`
@@ -77,6 +80,9 @@ func (a *API) handleCreateIntegrationToken(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *API) handleUpdateIntegrationToken(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -120,6 +126,15 @@ func (a *API) handleUpdateIntegrationToken(w http.ResponseWriter, r *http.Reques
 		}
 		encPtr = &enc
 	} else if existing.Provider != "doppler" {
+		// Changing the endpoint the stored secret is sent to requires
+		// re-entering the secret; otherwise the stored Vault/Infisical
+		// credential would be transmitted to an attacker-chosen URL.
+		var prevMeta secrets.Metadata
+		_ = json.Unmarshal(existing.Metadata, &prevMeta)
+		if strings.TrimSpace(meta.BaseURL) != strings.TrimSpace(prevMeta.BaseURL) {
+			writeError(w, http.StatusBadRequest, "re-enter the token when changing base_url")
+			return
+		}
 		// Re-validate stored credentials when only metadata changes.
 		_, stored, _, err := a.Store.IntegrationTokenSecret(r.Context(), currentTeamID(r), id)
 		if err != nil {
@@ -140,6 +155,9 @@ func (a *API) handleUpdateIntegrationToken(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *API) handleDeleteIntegrationToken(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -153,6 +171,9 @@ func (a *API) handleDeleteIntegrationToken(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *API) handleValidateIntegrationToken(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -173,6 +194,9 @@ func (a *API) handleValidateIntegrationToken(w http.ResponseWriter, r *http.Requ
 }
 
 func (a *API) handleIntegrationTokenKeys(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -240,6 +264,10 @@ func (a *API) handlePutSecretManagerLink(w http.ResponseWriter, r *http.Request)
 		mapStoreErr(w, err)
 		return
 	}
+	if err := a.requireManageAccess(r, body.ResourceType, resourceID); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	tok, err := a.Store.GetIntegrationToken(r.Context(), teamID, tokenID)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -268,6 +296,10 @@ func (a *API) handleDeleteSecretManagerLink(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	if err := a.requireManageAccess(r, resourceType, resourceID); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	if err := a.Store.DeleteSecretManagerLink(r.Context(), currentTeamID(r), resourceType, resourceID); err != nil {
 		mapStoreErr(w, err)
 		return
@@ -291,6 +323,10 @@ func (a *API) handleImportSecretManager(w http.ResponseWriter, r *http.Request) 
 	}
 	teamID := currentTeamID(r)
 	if err := a.assertEnvVarResource(r, teamID, body.ResourceType, resourceID); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if err := a.requireManageAccess(r, body.ResourceType, resourceID); err != nil {
 		mapStoreErr(w, err)
 		return
 	}

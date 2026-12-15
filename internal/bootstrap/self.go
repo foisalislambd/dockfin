@@ -48,7 +48,8 @@ func DetectPublicIP() string {
 			continue
 		}
 		ip := strings.TrimSpace(string(body))
-		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil && !parsed.IsLoopback() {
+		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil &&
+			parsed.IsGlobalUnicast() && !parsed.IsPrivate() {
 			return parsed.String()
 		}
 	}
@@ -82,18 +83,27 @@ func DetectPublicIP() string {
 
 // EnsureKeyPair loads or creates an ed25519 key under dataDir/ssh/.
 func EnsureKeyPair(dataDir string) (privatePEM, publicAuthorized string, err error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return "", "", fmt.Errorf("data directory is required")
+	}
 	dir := filepath.Join(dataDir, "ssh")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", "", err
 	}
+	// Tighten a pre-existing directory too; MkdirAll keeps old permissions.
+	_ = os.Chmod(dir, 0o700)
 	privPath := filepath.Join(dir, keyFileName)
 	pubPath := privPath + ".pub"
 
+	if fi, err := os.Lstat(privPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("bootstrap key path is a symbolic link")
+	}
 	if b, err := os.ReadFile(privPath); err == nil && len(b) > 0 {
 		signer, err := ssh.ParsePrivateKey(b)
 		if err != nil {
 			return "", "", fmt.Errorf("parse existing bootstrap key: %w", err)
 		}
+		_ = os.Chmod(privPath, 0o600)
 		return string(b), string(ssh.MarshalAuthorizedKey(signer.PublicKey())), nil
 	}
 
@@ -113,7 +123,19 @@ func EnsureKeyPair(dataDir string) (privatePEM, publicAuthorized string, err err
 	pemBytes := pem.EncodeToMemory(block)
 	pub := string(ssh.MarshalAuthorizedKey(sshPriv.PublicKey()))
 
-	if err := os.WriteFile(privPath, pemBytes, 0o600); err != nil {
+	f, err := os.OpenFile(privPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			// Another goroutine/process won the race; load its key.
+			return EnsureKeyPair(dataDir)
+		}
+		return "", "", err
+	}
+	if _, err := f.Write(pemBytes); err != nil {
+		_ = f.Close()
+		return "", "", err
+	}
+	if err := f.Close(); err != nil {
 		return "", "", err
 	}
 	if err := os.WriteFile(pubPath, []byte(pub), 0o644); err != nil {
@@ -128,6 +150,17 @@ func AuthorizePublicKey(sshUser, publicAuthorized string) error {
 	if publicAuthorized == "" {
 		return fmt.Errorf("empty public key")
 	}
+	if strings.ContainsAny(publicAuthorized, "\r\n") {
+		return fmt.Errorf("public key must be a single line")
+	}
+	if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(publicAuthorized)); err != nil {
+		return fmt.Errorf("invalid public key: %w", err)
+	}
+	// Reject authorized_keys options (command=, from=, ...) smuggled before the key type.
+	if first := strings.Fields(publicAuthorized)[0]; !strings.HasPrefix(first, "ssh-") &&
+		!strings.HasPrefix(first, "ecdsa-") && !strings.HasPrefix(first, "sk-") {
+		return fmt.Errorf("public key options are not allowed")
+	}
 	home, err := homeDirFor(sshUser)
 	if err != nil {
 		return err
@@ -136,11 +169,14 @@ func AuthorizePublicKey(sshUser, publicAuthorized string) error {
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		return err
 	}
+	_ = os.Chmod(sshDir, 0o700)
 	authPath := filepath.Join(sshDir, "authorized_keys")
 	existing, _ := os.ReadFile(authPath)
 	line := strings.TrimSpace(publicAuthorized)
+	want := keyMaterial(line)
 	for _, l := range strings.Split(string(existing), "\n") {
-		if strings.TrimSpace(l) == line {
+		if strings.TrimSpace(l) == line || (want != "" && keyMaterial(l) == want) {
+			_ = os.Chmod(authPath, 0o600)
 			return nil
 		}
 	}
@@ -176,9 +212,20 @@ func homeDirFor(sshUser string) (string, error) {
 func ResolvePublicIP(override string) string {
 	override = strings.TrimSpace(override)
 	if override != "" {
-		if parsed := net.ParseIP(override); parsed != nil && !parsed.IsLoopback() && !parsed.IsUnspecified() {
+		if parsed := net.ParseIP(override); parsed != nil && !parsed.IsLoopback() &&
+			!parsed.IsUnspecified() && !parsed.IsLinkLocalUnicast() &&
+			!parsed.IsLinkLocalMulticast() && !parsed.IsMulticast() {
 			return parsed.String()
 		}
 	}
 	return DetectPublicIP()
+}
+
+// keyMaterial returns "<algo> <base64>" for an authorized_keys line, or "".
+func keyMaterial(line string) string {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) < 2 {
+		return ""
+	}
+	return fields[0] + " " + fields[1]
 }

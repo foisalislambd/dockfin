@@ -55,6 +55,12 @@ func (s *Store) GetNotificationSetting(ctx context.Context, teamID uuid.UUID, ch
 }
 
 func (s *Store) UpsertNotificationSetting(ctx context.Context, teamID uuid.UUID, channel string, enabled bool, configEnc string, events []string) (*NotificationSetting, error) {
+	if len(events) > 32 {
+		events = events[:32]
+	}
+	if events == nil {
+		events = []string{}
+	}
 	var n NotificationSetting
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO notification_settings (team_id, channel, enabled, config_enc, events)
@@ -111,14 +117,20 @@ func (s *Store) SMTPMaterial(ctx context.Context) (user, pass, resendKey string,
 	if err != nil {
 		return "", "", "", err
 	}
-	if userEnc != "" && s.Box != nil {
-		user, _ = s.Box.DecryptString(userEnc)
-	}
-	if passEnc != "" && s.Box != nil {
-		pass, _ = s.Box.DecryptString(passEnc)
-	}
-	if resendEnc != "" && s.Box != nil {
-		resendKey, _ = s.Box.DecryptString(resendEnc)
+	// Decrypt failures must surface: silently returning empty credentials
+	// makes mail fail later with a misleading auth error.
+	for _, f := range []struct {
+		enc string
+		out *string
+	}{{userEnc, &user}, {passEnc, &pass}, {resendEnc, &resendKey}} {
+		if f.enc == "" {
+			continue
+		}
+		plain, err := s.decryptString(f.enc)
+		if err != nil {
+			return "", "", "", err
+		}
+		*f.out = plain
 	}
 	return user, pass, resendKey, nil
 }

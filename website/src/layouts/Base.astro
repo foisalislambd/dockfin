@@ -48,7 +48,7 @@ const navLink =
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    {jsonLd && <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />}
+    {jsonLd && <script type="application/ld+json" set:html={JSON.stringify(jsonLd).replace(/</g, "\\u003c")} />}
   </head>
   <body>
     <a
@@ -95,7 +95,7 @@ const navLink =
     <slot />
     <footer class="border-t border-line">
       <div class="mx-auto flex w-[min(1120px,calc(100%-2.5rem))] flex-wrap items-center justify-between gap-4 py-8 text-sm text-muted">
-        <p>© 2026 Dockfin Contributors · <a href="https://github.com/foisalislambd/dockfin/blob/main/LICENSE">MIT License</a></p>
+        <p>© {new Date().getFullYear()} Dockfin Contributors · <a href="https://github.com/foisalislambd/dockfin/blob/main/LICENSE">MIT License</a></p>
         <nav class="flex flex-wrap gap-x-5 gap-y-2" aria-label="Footer">
           <a class="text-muted no-underline hover:text-ink" href="https://github.com/foisalislambd/dockfin">GitHub</a>
           <a class="text-muted no-underline hover:text-ink" href="https://github.com/foisalislambd/dockfin/blob/main/docs/FEATURES.md">Features</a>
@@ -124,7 +124,10 @@ const navLink =
         link.addEventListener("click", () => setOpen(false));
       });
       document.addEventListener("keydown", (event) => {
-        if (event.key === "Escape") setOpen(false);
+        if (event.key === "Escape" && nav?.classList.contains("is-open")) {
+          setOpen(false);
+          toggle?.focus();
+        }
       });
 
       function fallbackCopy(text: string) {
@@ -135,30 +138,39 @@ const navLink =
         area.style.left = "-9999px";
         document.body.appendChild(area);
         area.select();
+        let ok = false;
         try {
-          document.execCommand("copy");
+          ok = document.execCommand("copy");
         } catch {
-          /* The command stays visible and selectable. */
+          ok = false;
         }
         document.body.removeChild(area);
+        return ok;
       }
 
       document.querySelectorAll<HTMLButtonElement>("[data-copy]").forEach((button) => {
         const label = button.querySelector("[data-copy-label]");
         const original = label?.textContent ?? button.textContent ?? "";
-        button.addEventListener("click", () => {
+        button.addEventListener("click", async () => {
           const text = button.getAttribute("data-copy") ?? "";
-          if (label) label.textContent = "Copied";
-          else button.textContent = "Copied";
+          let ok = false;
+          if (navigator.clipboard?.writeText) {
+            try {
+              await navigator.clipboard.writeText(text);
+              ok = true;
+            } catch {
+              ok = fallbackCopy(text);
+            }
+          } else {
+            ok = fallbackCopy(text);
+          }
+          const next = ok ? "Copied" : "Copy failed";
+          if (label) label.textContent = next;
+          else button.textContent = next;
           window.setTimeout(() => {
             if (label) label.textContent = original;
             else button.textContent = original;
           }, 1600);
-          if (navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
-          } else {
-            fallbackCopy(text);
-          }
         });
       });
     </script>

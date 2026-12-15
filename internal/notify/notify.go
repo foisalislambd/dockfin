@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -153,6 +154,9 @@ func SendWebhook(ctx context.Context, cfg WebhookConfig, event Event, policy URL
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "Dockfin/0.1")
 	for k, v := range cfg.Headers {
+		if !validWebhookHeader(k, v) {
+			return fmt.Errorf("invalid webhook header %q", k)
+		}
 		req.Header.Set(k, v)
 	}
 	return doRequest(req, policy)
@@ -200,6 +204,11 @@ func SendTelegram(ctx context.Context, cfg TelegramConfig, event Event) error {
 	if cfg.BotToken == "" || cfg.ChatID == "" {
 		return fmt.Errorf("telegram bot_token and chat_id required")
 	}
+	if !validTelegramToken(cfg.BotToken) {
+		// The token is spliced into the API path; anything outside the
+		// token alphabet could walk to a different Bot API method.
+		return fmt.Errorf("invalid telegram bot_token")
+	}
 	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", cfg.BotToken)
 	payload := map[string]any{
 		"chat_id": cfg.ChatID,
@@ -244,11 +253,51 @@ func SendPushover(ctx context.Context, cfg PushoverConfig, event Event) error {
 	return doRequest(req, URLPolicy{})
 }
 
+func validTelegramToken(token string) bool {
+	if len(token) < 10 || len(token) > 128 {
+		return false
+	}
+	for _, r := range token {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == ':' || r == '_' || r == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// validWebhookHeader rejects header names/values that could smuggle a second
+// header or a hop-by-hop framing header into the webhook request.
+func validWebhookHeader(name, value string) bool {
+	if name == "" || len(name) > 128 || len(value) > 8192 {
+		return false
+	}
+	switch http.CanonicalHeaderKey(name) {
+	case "Host", "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Authorization", "Proxy-Connection", "Te", "Trailer", "Upgrade":
+		return false
+	}
+	for _, r := range name {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			strings.ContainsRune("!#$%&'*+-.^_`|~", r)
+		if !ok {
+			return false
+		}
+	}
+	return !strings.ContainsAny(value, "\r\n\x00")
+}
+
 func doRequest(req *http.Request, policy URLPolicy) error {
 	client := safeHTTPClient(policy)
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		// url.Error embeds the full URL, which for Telegram carries the bot
+		// token in its path and for webhooks often carries a secret. Only
+		// the host and the underlying cause may reach logs or API replies.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			return fmt.Errorf("%s: %w", req.URL.Host, urlErr.Err)
+		}
+		return fmt.Errorf("%s: request failed", req.URL.Host)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))

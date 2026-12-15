@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Cloud, FileCode2, Fingerprint, KeyRound, KeySquare, LockKeyhole } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useToast } from '../components/Toast'
+import { useConfirm } from '../components/ConfirmDialog'
 import { PanelSkeleton, TableSkeleton } from '../components/ui/Skeleton'
 import { ResourceTabs, TabPanel } from '../components/ui/tabs'
 import {
@@ -167,6 +168,7 @@ function PrivateKeysPanel() {
     if (!selected) return
     setName(selected.name)
     setDescription(selected.description || '')
+    setPem('')
   }, [selected])
 
   if (keys.isLoading) {
@@ -223,6 +225,9 @@ function PrivateKeysPanel() {
                 className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-gray-100 dark:hover:bg-white/5"
                 onClick={() => {
                   setAddMenu(false)
+                  setName('')
+                  setDescription('')
+                  setPem('')
                   setAddOpen(true)
                 }}
               >
@@ -272,7 +277,7 @@ function PrivateKeysPanel() {
       </div>
 
       {addOpen && (
-        <Modal title="Add Private Key Manually" onClose={() => setAddOpen(false)}>
+        <Modal title="Add Private Key Manually" onClose={() => { setAddOpen(false); setPem('') }}>
           <form
             className="space-y-3"
             onSubmit={(e) => {
@@ -625,11 +630,13 @@ function CloudInitPanel() {
     },
   })
 
+  const syncedScriptRef = useRef('')
   useEffect(() => {
-    if (!detail.data) return
+    if (!detail.data || !selected || syncedScriptRef.current === selected.id) return
+    syncedScriptRef.current = selected.id
     setName(detail.data.name)
     setScript(detail.data.script || '')
-  }, [detail.data])
+  }, [detail.data, selected])
 
   if (scripts.isLoading) {
     return (
@@ -651,7 +658,7 @@ function CloudInitPanel() {
         <div className="flex-1">
           <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Cloud-Init Scripts</h2>
         </div>
-        <Btn primary type="button" onClick={() => setAddOpen(true)}>
+        <Btn primary type="button" onClick={() => { setName(''); setScript(''); setAddOpen(true) }}>
           + Add
         </Btn>
       </div>
@@ -708,6 +715,13 @@ function CloudInitPanel() {
         <Modal title={selected.name} onClose={() => setSelected(null)}>
           {detail.isLoading ? (
             <PanelSkeleton rows={3} showHeader={false} />
+          ) : detail.isError ? (
+            <div className="space-y-3">
+              <p className="text-sm text-error-500" role="alert">
+                Could not load this script. {detail.error.message}
+              </p>
+              <Btn type="button" onClick={() => void detail.refetch()}>Retry</Btn>
+            </div>
           ) : (
             <form
               className="space-y-3"
@@ -916,7 +930,12 @@ function ApiTokensPanel() {
             <code className="block flex-1 break-all font-mono text-sm">{plain}</code>
             <Btn
               type="button"
-              onClick={() => void navigator.clipboard.writeText(plain)}
+              onClick={() => {
+                void navigator.clipboard.writeText(plain).then(
+                  () => toast.success('Token copied'),
+                  () => toast.error('Copy failed — select the token and copy it manually. It will not be shown again.'),
+                )
+              }}
             >
               Copy
             </Btn>
@@ -939,6 +958,7 @@ function ApiTokensPanel() {
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               placeholder="Filter tokens..."
+              aria-label="Filter tokens"
               className="panel-field w-64 rounded-lg px-3 py-1.5 text-sm"
             />
           )}
@@ -1029,6 +1049,7 @@ function ApiTokensPanel() {
 }
 
 function PasskeysPanel() {
+  const confirm = useConfirm()
   const qc = useQueryClient()
   const list = useQuery({ queryKey: ['passkeys'], queryFn: api.passkeys })
   const enabled = useQuery({ queryKey: ['passkeys-enabled'], queryFn: api.passkeysEnabled })
@@ -1064,7 +1085,26 @@ function PasskeysPanel() {
         <input
           type="checkbox"
           checked={Boolean(enabled.data?.enabled)}
-          onChange={(e) => void api.setPasskeysEnabled(e.target.checked).then(() => enabled.refetch())}
+          onChange={(e) => {
+            const next = e.target.checked
+            void (async () => {
+              if (!next && !(await confirm({
+                title: 'Disable passkeys',
+                message: 'Passkey sign-in will stop working for everyone on this instance until re-enabled.',
+                confirmLabel: 'Disable',
+                danger: true,
+              }))) {
+                void enabled.refetch()
+                return
+              }
+              try {
+                await api.setPasskeysEnabled(next)
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Could not update passkey setting')
+              }
+              void enabled.refetch()
+            })()
+          }}
         />
         Allow passkeys on this instance
       </label>
@@ -1088,7 +1128,22 @@ function PasskeysPanel() {
             <button
               type="button"
               className="text-xs text-error-500 hover:underline"
-              onClick={() => void api.deletePasskey(p.id).then(() => qc.invalidateQueries({ queryKey: ['passkeys'] }))}
+              onClick={() => {
+                void (async () => {
+                  if (!(await confirm({
+                    title: 'Delete passkey',
+                    message: `Delete passkey "${p.name}"? It will no longer sign you in.`,
+                    confirmLabel: 'Delete',
+                    danger: true,
+                  }))) return
+                  try {
+                    await api.deletePasskey(p.id)
+                    void qc.invalidateQueries({ queryKey: ['passkeys'] })
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Could not delete passkey')
+                  }
+                })()
+              }}
             >
               Delete
             </button>

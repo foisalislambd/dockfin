@@ -28,10 +28,49 @@ type App struct {
 }
 
 func (a *App) httpClient() *http.Client {
+	base := &http.Client{Timeout: 30 * time.Second}
 	if a != nil && a.HTTP != nil {
-		return a.HTTP
+		clone := *a.HTTP
+		base = &clone
+		if base.Timeout == 0 {
+			base.Timeout = 30 * time.Second
+		}
 	}
-	return http.DefaultClient
+	// Strip the JWT/installation token on any cross-host redirect or https
+	// downgrade. Go keeps Authorization for subdomains of the first host,
+	// which is still a different operator's server on a shared GHES domain.
+	prev := base.CheckRedirect
+	base.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many redirects")
+		}
+		last := via[len(via)-1]
+		if !strings.EqualFold(req.URL.Host, last.URL.Host) ||
+			(last.URL.Scheme == "https" && req.URL.Scheme != "https") {
+			req.Header.Del("Authorization")
+			req.URL.User = nil
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		return nil
+	}
+	return base
+}
+
+// readLimited reads at most limit bytes; a hostile or broken GitHub
+// Enterprise server must not be able to exhaust memory with one response.
+func readLimited(resp *http.Response, limit int64) []byte {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	return body
+}
+
+func truncateBody(body []byte) string {
+	msg := strings.TrimSpace(string(body))
+	if len(msg) > 512 {
+		msg = msg[:512] + "…"
+	}
+	return msg
 }
 
 func (a *App) apiBase() string {
@@ -44,15 +83,24 @@ func (a *App) apiBase() string {
 // checkedAPIBase refuses metadata and non-HTTP API origins before a GitHub App
 // JWT or installation token is sent.
 func (a *App) checkedAPIBase() (string, error) {
-	base := a.apiBase()
+	return checkAPIBase(a.apiBase())
+}
+
+// checkAPIBase refuses metadata and non-HTTP API origins before a GitHub App
+// JWT or installation token is sent. Userinfo is refused so a URL such as
+// https://api.github.com@evil.example cannot disguise the real host, and a
+// query/fragment would corrupt every path appended to the base.
+func checkAPIBase(base string) (string, error) {
 	u, err := url.Parse(base)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		strings.HasPrefix(u.Hostname(), "-") || strings.Contains(u.Hostname(), "%") {
 		return "", fmt.Errorf("invalid git api url")
 	}
 	if git.BlockedFetchHost(u.Hostname()) {
 		return "", fmt.Errorf("git api url is not allowed")
 	}
-	return base, nil
+	return strings.TrimRight(base, "/"), nil
 }
 
 func (a *App) htmlBase() string {
@@ -69,19 +117,20 @@ func APIURLFromHTML(htmlURL string) string {
 		return "https://api.github.com"
 	}
 	u, err := url.Parse(htmlURL)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return "https://api.github.com"
 	}
-	host := strings.ToLower(u.Host)
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "github.com" || host == "www.github.com" {
 		return "https://api.github.com"
 	}
-	// GitHub Enterprise Cloud: api.<host>
-	if strings.HasSuffix(host, ".ghe.com") || strings.Contains(host, "github.") {
-		return u.Scheme + "://api." + host
+	// GitHub Enterprise Cloud: api.<host>. The label must be a whole label:
+	// evilgithub.com is not a GitHub host.
+	if strings.HasSuffix(host, ".ghe.com") || strings.HasPrefix(host, "github.") || strings.Contains(host, ".github.") {
+		return u.Scheme + "://api." + u.Host
 	}
 	// Self-hosted GHES
-	return htmlURL + "/api/v3"
+	return u.Scheme + "://" + u.Host + "/api/v3"
 }
 
 func (a *App) signedJWT() (string, error) {
@@ -126,9 +175,9 @@ func (a *App) InstallationToken(installationID string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body := readLimited(resp, 1<<20)
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("installation token: %s %s", resp.Status, string(body))
+		return "", fmt.Errorf("installation token: %s %s", resp.Status, truncateBody(body))
 	}
 	var out struct {
 		Token string `json:"token"`
@@ -167,14 +216,14 @@ func (a *App) AppSlug() (string, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+jwtStr)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	resp, err := a.httpClient().Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body := readLimited(resp, 1<<20)
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("app slug: %s %s", resp.Status, strings.TrimSpace(string(body)))
+		return "", fmt.Errorf("app slug: %s %s", resp.Status, truncateBody(body))
 	}
 	var out struct {
 		Slug string `json:"slug"`
@@ -261,6 +310,16 @@ func ConvertManifest(apiURL, code string) (*ManifestConversion, error) {
 	if apiURL == "" {
 		apiURL = "https://api.github.com"
 	}
+	// The API origin comes from a user-supplied HTML URL; without this a
+	// manifest conversion could be pointed at the metadata endpoint.
+	checked, err := checkAPIBase(apiURL)
+	if err != nil {
+		return nil, err
+	}
+	apiURL = checked
+	if strings.TrimSpace(code) == "" {
+		return nil, fmt.Errorf("manifest code required")
+	}
 	req, err := http.NewRequest(http.MethodPost, apiURL+"/app-manifests/"+url.PathEscape(code)+"/conversions", bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return nil, err
@@ -272,9 +331,9 @@ func ConvertManifest(apiURL, code string) (*ManifestConversion, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body := readLimited(resp, 1<<20)
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("manifest conversion: %s %s", resp.Status, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("manifest conversion: %s %s", resp.Status, truncateBody(body))
 	}
 	var out ManifestConversion
 	if err := json.Unmarshal(body, &out); err != nil {
@@ -327,9 +386,9 @@ func (a *App) listRepositoriesPage(installationID string, page int) ([]map[strin
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body := readLimited(resp, 8<<20)
 	if resp.StatusCode >= 300 {
-		return nil, 0, fmt.Errorf("list repos: %s %s", resp.Status, string(body))
+		return nil, 0, fmt.Errorf("list repos: %s %s", resp.Status, truncateBody(body))
 	}
 	var out struct {
 		TotalCount   int              `json:"total_count"`
@@ -362,9 +421,9 @@ func (a *App) ListBranches(installationID, owner, repo string) ([]string, error)
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body := readLimited(resp, 4<<20)
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("list branches: %s %s", resp.Status, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("list branches: %s %s", resp.Status, truncateBody(body))
 	}
 	var rows []struct {
 		Name string `json:"name"`
@@ -387,27 +446,50 @@ func CloneURL(repoHTTPS, token string) string {
 		return repoHTTPS
 	}
 	u, err := url.Parse(repoHTTPS)
-	if err != nil {
+	// Only embed the installation token in an http(s) URL for an allowed
+	// host. Anything else is returned without the token rather than
+	// leaking it into a file/ssh/ext URL or a metadata request.
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") ||
+		git.BlockedFetchHost(u.Hostname()) {
 		return repoHTTPS
 	}
+	u.Fragment = ""
 	u.User = url.UserPassword("x-access-token", token)
 	return u.String()
 }
 
-// ToSSHURL converts https://host/owner/repo(.git) to git@host:owner/repo.git
+// ToSSHURL converts https://host/owner/repo(.git) to git@host:owner/repo.git.
+// It returns "" for a repository that must not be cloned over SSH (metadata
+// host, option-like host/user, shell characters in the path).
 func ToSSHURL(repo string, user string) string {
 	repo = strings.TrimSpace(repo)
 	if user == "" {
 		user = "git"
 	}
+	if !git.ValidSSHUser(user) {
+		return ""
+	}
 	if strings.HasPrefix(repo, "git@") || strings.HasPrefix(repo, "ssh://") {
+		if err := git.ValidateRemote(repo); err != nil {
+			return ""
+		}
 		return repo
 	}
 	u, err := url.Parse(repo)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return repo
+	}
+	if strings.HasPrefix(u.Hostname(), "-") || git.BlockedFetchHost(u.Hostname()) {
+		return ""
 	}
 	path := strings.TrimPrefix(u.Path, "/")
 	path = strings.TrimSuffix(path, ".git")
-	return fmt.Sprintf("%s@%s:%s.git", user, u.Host, path)
+	if path == "" || strings.ContainsAny(path, " \t\r\n'\"\\;|&$`(){}<>") || strings.Contains(path, "..") {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		// scp-style syntax has no port; keep it in ssh:// form.
+		return fmt.Sprintf("ssh://%s@%s/%s.git", user, u.Host, path)
+	}
+	return fmt.Sprintf("%s@%s:%s.git", user, u.Hostname(), path)
 }

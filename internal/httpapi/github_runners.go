@@ -15,6 +15,10 @@ import (
 )
 
 func (a *API) handleGetGithubRunners(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	serverID, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -185,9 +189,13 @@ func (a *API) handleWorkflowJob(w http.ResponseWriter, r *http.Request, gs *stor
 		if refusesPR {
 			app := a.githubApp(sec)
 			event, err := app.WorkflowRunEvent(sec.InstallationID, payload.Repository.FullName, payload.WorkflowJob.RunID)
-			if err == nil {
-				isPR = githubrunner.IsPullRequestEvent(event)
+			if err != nil {
+				// Fail closed: if we cannot prove this is not a pull
+				// request job, do not run it on a self-hosted runner.
+				writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "could not verify workflow event"})
+				return
 			}
+			isPR = githubrunner.IsPullRequestEvent(event)
 		}
 		if isPR && !allowsPR {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "reason": "pull request jobs are not allowed"})

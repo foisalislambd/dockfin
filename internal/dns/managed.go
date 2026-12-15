@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 
+	"github.com/dockfin/dockfin/internal/netsafe"
 	"github.com/google/uuid"
 )
 
@@ -103,7 +104,9 @@ func RecordIDFromComment(comment string) (uuid.UUID, bool) {
 // PublicRecord returns an A or AAAA target for a globally routable address.
 func PublicRecord(ip string) (content, recType string, ok bool) {
 	parsed := net.ParseIP(strings.TrimSpace(ip))
-	if parsed == nil || !parsed.IsGlobalUnicast() || parsed.IsPrivate() {
+	// CheckIP also refuses CGNAT, documentation, benchmarking, and reserved
+	// space, which IsGlobalUnicast/IsPrivate alone let through.
+	if parsed == nil || netsafe.CheckIP(parsed, false) != nil {
 		return "", "", false
 	}
 	if v4 := parsed.To4(); v4 != nil {
@@ -208,8 +211,10 @@ func ensureHost(ctx context.Context, ledger Ledger, in SyncInput, host, content,
 			return nil
 		}
 	}
-	if content == "" || (recType != "A" && recType != "AAAA") {
+	if canonical, wantType, ok := PublicRecord(content); !ok || wantType != recType {
 		return []string{host + ": server has no public address for DNS"}
+	} else {
+		content = canonical
 	}
 	if in.ClientFor == nil {
 		return []string{host + ": cloudflare token unavailable"}
@@ -474,8 +479,33 @@ func publishableHost(host string) bool {
 	if strings.HasPrefix(host, "*.") {
 		check = host[2:]
 	}
-	if strings.ContainsAny(check, " /\\*?") || !strings.Contains(check, ".") {
+	return validDNSName(check)
+}
+
+// validDNSName is a public hostname: dot-separated labels of letters, digits,
+// and interior hyphens, with a non-numeric final label (so an IP address or
+// host:port or user@host value is not a publishable name).
+func validDNSName(host string) bool {
+	if host == "" || len(host) > 253 || !strings.Contains(host, ".") {
 		return false
 	}
-	return true
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-'
+			if !ok {
+				return false
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	for _, r := range tld {
+		if r < '0' || r > '9' {
+			return true
+		}
+	}
+	return false
 }

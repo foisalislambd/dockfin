@@ -17,7 +17,7 @@ func TestOIDCUserinfoMissingEmailVerified(t *testing.T) {
 	defer srv.Close()
 	conf := &oauth2.Config{}
 	tok := &oauth2.Token{AccessToken: "tok", TokenType: "Bearer"}
-	p, err := fetchOauthProfile(context.Background(), conf, tok, srv.URL, "oidc")
+	p, err := fetchOauthProfile(context.Background(), conf, tok, srv.URL, "oidc", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestAuthentikUserinfoRequiresEmailVerifiedClaim(t *testing.T) {
 		_, _ = w.Write([]byte(`{"sub":"abc","email":"u@example.com"}`))
 	}))
 	defer srv.Close()
-	p, err := fetchOauthProfile(context.Background(), &oauth2.Config{}, &oauth2.Token{AccessToken: "t"}, srv.URL, "authentik")
+	p, err := fetchOauthProfile(context.Background(), &oauth2.Config{}, &oauth2.Token{AccessToken: "t"}, srv.URL, "authentik", false)
 	if err != nil {
 		t.Fatal(err)
 	}

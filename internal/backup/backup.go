@@ -10,11 +10,15 @@ import (
 )
 
 // DumpPostgres runs pg_dump -Fc (custom format) inside a database container.
-func DumpPostgres(client *ssh.Client, container, password, outPath string) error {
-	cmd := fmt.Sprintf(
-		`mkdir -p /data/dockfin/backups && docker exec -e PGPASSWORD=%s %s pg_dump -Fc -U dockfin dockfin > %s && test -s %s`,
+func dumpPostgresCmd(container, password, outPath string) string {
+	return fmt.Sprintf(
+		`umask 077 && mkdir -p /data/dockfin/backups && docker exec -e PGPASSWORD=%s %s pg_dump -Fc -U dockfin dockfin > %s && test -s %s`,
 		shellQuote(password), shellQuote(container), shellQuote(outPath), shellQuote(outPath),
 	)
+}
+
+func DumpPostgres(client *ssh.Client, container, password, outPath string) error {
+	cmd := dumpPostgresCmd(container, password, outPath)
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
 		return fmt.Errorf("pg_dump: %v %s", err, errOut)
@@ -23,11 +27,15 @@ func DumpPostgres(client *ssh.Client, container, password, outPath string) error
 }
 
 // DumpMySQL runs mysqldump inside a MySQL/MariaDB container.
-func DumpMySQL(client *ssh.Client, container, password, outPath string) error {
-	cmd := fmt.Sprintf(
-		`mkdir -p /data/dockfin/backups && docker exec -e MYSQL_PWD=%s %s mysqldump -uroot --single-transaction --routines --triggers dockfin > %s`,
-		shellQuote(password), shellQuote(container), shellQuote(outPath),
+func dumpMySQLCmd(container, password, outPath string) string {
+	return fmt.Sprintf(
+		`umask 077 && mkdir -p /data/dockfin/backups && docker exec -e MYSQL_PWD=%s %s mysqldump -uroot --single-transaction --routines --triggers --events dockfin > %s && test -s %s`,
+		shellQuote(password), shellQuote(container), shellQuote(outPath), shellQuote(outPath),
 	)
+}
+
+func DumpMySQL(client *ssh.Client, container, password, outPath string) error {
+	cmd := dumpMySQLCmd(container, password, outPath)
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
 		return fmt.Errorf("mysqldump: %v %s", err, errOut)
@@ -35,23 +43,27 @@ func DumpMySQL(client *ssh.Client, container, password, outPath string) error {
 	return nil
 }
 
-// DumpRedis copies the Redis RDB (or AOF) from the container data dir via docker cp.
-func DumpRedis(client *ssh.Client, container, password, outPath string) error {
+func dumpRedisCmd(container, password, outPath string) string {
 	c := shellQuote(container)
 	out := shellQuote(outPath)
 	auth := ""
 	if password != "" {
-		// REDISCLI_AUTH avoids putting the password on the process argv list.
 		auth = fmt.Sprintf("-e REDISCLI_AUTH=%s ", shellQuote(password))
 	}
 	cli := "redis-cli"
 	cmd := fmt.Sprintf(
-		`mkdir -p /data/dockfin/backups && docker exec %s%s %s BGSAVE >/dev/null 2>&1 || docker exec %s%s keydb-cli BGSAVE >/dev/null 2>&1 || true; sleep 1; `+
+		`umask 077 && mkdir -p /data/dockfin/backups && { docker exec %s%s %s BGSAVE >/dev/null 2>&1 || docker exec %s%s keydb-cli BGSAVE >/dev/null 2>&1 || true; sleep 1; `+
 			`if docker exec %s test -f /data/dump.rdb; then docker cp %s:/data/dump.rdb %s; `+
 			`elif docker exec %s test -f /data/appendonly.aof; then docker cp %s:/data/appendonly.aof %s; `+
-			`else echo 'no redis dump file found' >&2; exit 1; fi`,
-		auth, c, cli, auth, c, c, c, out, c, c, out,
+			`else echo 'no redis dump file found' >&2; exit 1; fi; } && chmod 600 %s`,
+		auth, c, cli, auth, c, c, c, out, c, c, out, out,
 	)
+	return cmd
+}
+
+// DumpRedis copies the Redis RDB (or AOF) from the container data dir via docker cp.
+func DumpRedis(client *ssh.Client, container, password, outPath string) error {
+	cmd := dumpRedisCmd(container, password, outPath)
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
 		return fmt.Errorf("redis dump: %v %s", err, errOut)
@@ -103,7 +115,7 @@ func DumpMongo(client *ssh.Client, container, password, outPath string) error {
 		auth = fmt.Sprintf(" --username=dockfin --password=%s --authenticationDatabase=admin", shellQuote(password))
 	}
 	cmd := fmt.Sprintf(
-		`mkdir -p /data/dockfin/backups && docker exec %s mongodump%s --archive > %s && test -s %s`,
+		`umask 077 && mkdir -p /data/dockfin/backups && docker exec %s mongodump%s --archive > %s && test -s %s`,
 		shellQuote(container), auth, shellQuote(outPath), shellQuote(outPath),
 	)
 	_, errOut, err := sshx.Run(client, cmd)
@@ -143,9 +155,12 @@ func dumpContainerDirCmd(container, innerDir, outPath string) (string, error) {
 	if !safeDumpLeaf(base) {
 		return "", fmt.Errorf("invalid dump filename")
 	}
+	if !underBackupsDir(dir) {
+		return "", fmt.Errorf("invalid dump directory")
+	}
 	return fmt.Sprintf(
-		`mkdir -p %s && docker run --rm --volumes-from %s -v %s:/backup alpine:3.21 tar czf /backup/%s -C %s .`,
-		shellQuote(dir), shellQuote(container), shellQuote(dir), base, shellQuote(innerDir),
+		`umask 077 && mkdir -p %s && docker run --rm --volumes-from %s -v %s:/backup alpine:3.21 tar czf /backup/%s -C %s . && chmod 600 %s`,
+		shellQuote(dir), shellQuote(container), shellQuote(dir), base, shellQuote(innerDir), shellQuote(outPath),
 	), nil
 }
 
@@ -158,8 +173,15 @@ func allowedVolumeDir(d string) bool {
 	}
 }
 
+// underBackupsDir reports whether dir is the remote backup root or below it.
+// A dir outside it (or containing a colon) would let a crafted outPath turn
+// the docker -v mount into an arbitrary host bind mount.
+func underBackupsDir(dir string) bool {
+	return dir == "/data/dockfin/backups" || strings.HasPrefix(dir, "/data/dockfin/backups/")
+}
+
 func safeDumpLeaf(s string) bool {
-	if s == "" || len(s) > 200 || strings.Contains(s, "..") {
+	if s == "" || s == "." || len(s) > 200 || strings.Contains(s, "..") {
 		return false
 	}
 	for _, c := range s {
@@ -190,19 +212,23 @@ func filepathBase(p string) string {
 
 // RestorePostgres restores a dump into the database container.
 // Custom-format files (.dump / .backup / .pgdump) use pg_restore; everything else uses psql.
-func RestorePostgres(client *ssh.Client, container, password, dumpPath string) error {
-	var cmd string
+func restorePostgresCmd(container, password, dumpPath string) string {
 	if PostgresCustomFormat(dumpPath) {
-		cmd = fmt.Sprintf(
-			`docker exec -i -e PGPASSWORD=%s %s pg_restore -U dockfin -d dockfin --no-owner --no-acl --clean --if-exists < %s`,
-			shellQuote(password), shellQuote(container), shellQuote(dumpPath),
-		)
-	} else {
-		cmd = fmt.Sprintf(
-			`docker exec -i -e PGPASSWORD=%s %s psql -U dockfin dockfin < %s`,
+		return fmt.Sprintf(
+			`docker exec -i -e PGPASSWORD=%s %s pg_restore -U dockfin -d dockfin --no-owner --no-acl --clean --if-exists --exit-on-error < %s`,
 			shellQuote(password), shellQuote(container), shellQuote(dumpPath),
 		)
 	}
+	// Without ON_ERROR_STOP psql exits 0 even when every statement failed,
+	// so a broken restore would be reported as success.
+	return fmt.Sprintf(
+		`docker exec -i -e PGPASSWORD=%s %s psql -v ON_ERROR_STOP=1 -U dockfin dockfin < %s`,
+		shellQuote(password), shellQuote(container), shellQuote(dumpPath),
+	)
+}
+
+func RestorePostgres(client *ssh.Client, container, password, dumpPath string) error {
+	cmd := restorePostgresCmd(container, password, dumpPath)
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
 		if PostgresCustomFormat(dumpPath) {
@@ -232,19 +258,29 @@ func RestoreMySQL(client *ssh.Client, container, password, dumpPath string) erro
 	return nil
 }
 
-// RestoreRedis copies an RDB/AOF dump into the container data dir and restarts Redis/KeyDB.
-func RestoreRedis(client *ssh.Client, container, dumpPath string) error {
+func restoreRedisCmd(container, dumpPath, dest string) string {
 	c := shellQuote(container)
 	dump := shellQuote(dumpPath)
+	// Always try to start the container again, but exit with the first
+	// failure: a plain `stop; cp; start` chain reports success whenever
+	// `docker start` succeeds, even if the copy never happened.
+	return fmt.Sprintf(
+		`if [ ! -f %s ]; then echo 'dump not found' >&2; exit 1; fi; `+
+			`docker stop %s >/dev/null; rc=$?; `+
+			`if [ $rc -eq 0 ]; then docker cp %s %s:%s; rc=$?; fi; `+
+			`docker start %s >/dev/null; src=$?; `+
+			`if [ $rc -ne 0 ]; then exit $rc; fi; exit $src`,
+		dump, c, dump, c, dest, c,
+	)
+}
+
+// RestoreRedis copies an RDB/AOF dump into the container data dir and restarts Redis/KeyDB.
+func RestoreRedis(client *ssh.Client, container, dumpPath string) error {
 	dest := "/data/dump.rdb"
 	if strings.HasSuffix(strings.ToLower(dumpPath), ".aof") {
 		dest = "/data/appendonly.aof"
 	}
-	cmd := fmt.Sprintf(
-		`if [ ! -f %s ]; then echo 'dump not found' >&2; exit 1; fi; `+
-			`docker stop %s >/dev/null; docker cp %s %s:%s; docker start %s >/dev/null`,
-		dump, c, dump, c, dest, c,
-	)
+	cmd := restoreRedisCmd(container, dumpPath, dest)
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
 		return fmt.Errorf("redis restore: %v %s", err, errOut)
@@ -285,7 +321,7 @@ func RestoreMongo(client *ssh.Client, container, password, dumpPath string) erro
 		auth = fmt.Sprintf(" --username=dockfin --password=%s --authenticationDatabase=admin", shellQuote(password))
 	}
 	cmd := fmt.Sprintf(
-		`docker exec -i %s mongorestore%s --archive < %s`,
+		`docker exec -i %s mongorestore%s --archive --drop < %s`,
 		shellQuote(container), auth, shellQuote(dumpPath),
 	)
 	_, errOut, err := sshx.Run(client, cmd)
@@ -324,12 +360,22 @@ func restoreContainerDirCmd(container, dumpPath, innerDir string) (string, error
 	if !safeDumpLeaf(base) {
 		return "", fmt.Errorf("invalid dump filename")
 	}
-	inner := fmt.Sprintf("rm -rf %s/*; tar xzf /backup/%s -C %s", innerDir, base, innerDir)
+	if !underBackupsDir(filepathDir(dumpPath)) {
+		return "", fmt.Errorf("invalid dump directory")
+	}
+	// List the archive first: a corrupt or path-escaping tar must fail
+	// before anything is deleted, and hidden files must be cleared too
+	// (a plain `rm -rf dir/*` leaves dotfiles from the old data behind).
+	inner := fmt.Sprintf(
+		"tar tzf /backup/%s >/dev/null && ! tar tzf /backup/%s | grep -Eq '(^/|(^|/)\\.\\.(/|$))' && "+
+			"rm -rf %s/* %s/.[!.]* %s/..?* && tar xzf /backup/%s -C %s",
+		base, base, innerDir, innerDir, innerDir, base, innerDir)
 	return fmt.Sprintf(
 		`if [ ! -f %s ]; then echo 'dump not found' >&2; exit 1; fi; `+
-			`docker stop %s >/dev/null; `+
-			`docker run --rm --volumes-from %s -v %s:/backup:ro alpine:3.21 sh -c %s; `+
-			`docker start %s >/dev/null`,
+			`docker stop %s >/dev/null; rc=$?; `+
+			`if [ $rc -eq 0 ]; then docker run --rm --volumes-from %s -v %s:/backup:ro alpine:3.21 sh -c %s; rc=$?; fi; `+
+			`docker start %s >/dev/null; src=$?; `+
+			`if [ $rc -ne 0 ]; then exit $rc; fi; exit $src`,
 		shellQuote(dumpPath), shellQuote(container), shellQuote(container),
 		shellQuote(filepathDir(dumpPath)), shellQuote(inner), shellQuote(container),
 	), nil
@@ -343,6 +389,9 @@ func FileSize(client *ssh.Client, path string) int64 {
 	}
 	var n int64
 	_, _ = fmt.Sscanf(strings.TrimSpace(out), "%d", &n)
+	if n < 0 {
+		return 0
+	}
 	return n
 }
 
@@ -358,7 +407,8 @@ func DefaultFilename(engine, id string) string {
 	case "mongodb":
 		ext = "archive"
 	}
-	return fmt.Sprintf("%s-%s-%s.%s", engine, id, time.Now().UTC().Format("20060102-150405"), ext)
+	now := time.Now().UTC()
+	return fmt.Sprintf("%s-%s-%s-%d.%s", engine, id, now.Format("20060102-150405"), now.UnixNano()%1_000_000, ext)
 }
 
 func DumpPath(filename string) string {
@@ -371,7 +421,7 @@ func DumpPath(filename string) string {
 // SafeFilename reports whether name is a single backup file name.
 // It rejects separators, globs, and ".." so the name can be joined under the backup directory.
 func SafeFilename(name string) bool {
-	if name == "" || len(name) > 200 || strings.Contains(name, "..") {
+	if name == "" || name == "." || len(name) > 200 || strings.Contains(name, "..") {
 		return false
 	}
 	for _, c := range name {
@@ -389,20 +439,24 @@ func EnforceRemoteRetention(client *ssh.Client, engine, resourceID string, keepC
 	if keepCount <= 0 || client == nil {
 		return nil
 	}
+	if engine == "" || resourceID == "" {
+		return fmt.Errorf("retention requires engine and resource id")
+	}
 	prefix := fmt.Sprintf("%s-%s-", engine, resourceID)
-	// Keep the glob literal-safe: only allow alnum, dash, underscore, dot.
-	safe := make([]rune, 0, len(prefix))
+	// The prefix becomes a shell glob. Refuse anything outside the safe set
+	// instead of stripping characters: stripping "a/b" to "ab" would match
+	// (and delete) a different resource's backups.
 	for _, r := range prefix {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
-			safe = append(safe, r)
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return fmt.Errorf("invalid retention prefix")
 		}
 	}
-	if len(safe) == 0 || strings.Contains(string(safe), "..") {
-		return nil
+	if strings.Contains(prefix, "..") {
+		return fmt.Errorf("invalid retention prefix")
 	}
 	cmd := fmt.Sprintf(
 		`cd /data/dockfin/backups 2>/dev/null && ls -1t %s* 2>/dev/null | tail -n +%d | xargs -r rm -f`,
-		string(safe), keepCount+1,
+		prefix, keepCount+1,
 	)
 	_, _, err := sshx.Run(client, cmd)
 	return err

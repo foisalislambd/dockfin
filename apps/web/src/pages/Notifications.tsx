@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bell, Hash, Mail, MessageCircle, Send, Webhook } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useToast } from '../components/Toast'
 import { TabbedPageSkeleton } from '../components/ui/Skeleton'
 import { ResourceTabs } from '../components/ui/tabs'
@@ -226,13 +226,20 @@ export function NotificationsPage() {
   const [events, setEvents] = useState<string[]>(DEFAULT_EVENTS)
   const [config, setConfig] = useState<Record<string, unknown>>(defaultConfig('email'))
 
+  // Sync the form from the server once per tab (when its data first arrives),
+  // not on every refetch — a window-focus refetch or the post-save invalidation
+  // used to wipe unsaved edits (including typed bot tokens) mid-typing.
+  const syncedTabRef = useRef<ChannelId | null>(null)
   useEffect(() => {
+    if (syncedTabRef.current === tab) return
+    if (!list.data && !list.isError) return
+    syncedTabRef.current = tab
     const row = byChannel[tab]
     setEnabled(!!row?.enabled)
     setEvents(row?.id ? (row.events ?? []) : DEFAULT_EVENTS)
     setConfig(parseConfig(tab, row?.config))
     setError('')
-  }, [tab, byChannel])
+  }, [tab, byChannel, list.data, list.isError])
 
   const savedEnabled = !!byChannel[tab]?.enabled && !!byChannel[tab]?.id
   const channel = CHANNELS.find((c) => c.id === tab)!
@@ -320,7 +327,7 @@ export function NotificationsPage() {
               >
                 {test.isPending ? 'Sending…' : 'Send test'}
               </Btn>
-              <Btn primary type="button" disabled={save.isPending} onClick={() => save.mutate()}>
+              <Btn primary type="button" disabled={save.isPending || !list.data} onClick={() => save.mutate()}>
                 {save.isPending ? 'Saving…' : 'Save'}
               </Btn>
             </div>
