@@ -78,7 +78,10 @@ test('core flows stay usable and accessible', async ({ page }, testInfo) => {
   await dialog.getByLabel('Name').fill(projectName)
   await dialog.getByRole('button', { name: 'Create' }).click()
   const projectLink = page.getByRole('link', { name: new RegExp(projectName) }).first()
-  await expect(projectLink).toBeVisible()
+  // Creating a project navigates straight into its production environment
+  // (heading shows the project name); if it ever stays on the list instead,
+  // the project link must be there. Either proves the project was created.
+  await expect(page.getByRole('heading', { name: projectName, exact: true }).or(projectLink)).toBeVisible()
   if (!/\/environments\//.test(page.url())) {
     if (await page.getByRole('dialog', { name: 'New project' }).isVisible()) {
       await page.getByRole('button', { name: 'Close' }).click()
