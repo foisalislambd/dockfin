@@ -23,6 +23,39 @@ type AccessScope struct {
 	EnvProject   map[uuid.UUID]uuid.UUID
 }
 
+// AccessAction is an explicit project-grant action. Prefer AllowsAction over
+// Allows: the boolean form cannot distinguish "deploy" from any other write,
+// so a deploy grant currently passes every non-delete write check in Allows.
+// Handlers should classify the route (read / deploy / write / delete) and
+// call AllowsAction; once they do, Allows can be tightened.
+type AccessAction int
+
+const (
+	ActionRead AccessAction = iota
+	ActionDeploy
+	ActionWrite
+	ActionDelete
+)
+
+func (a AccessScope) AllowsAction(projectID uuid.UUID, action AccessAction) bool {
+	if a.Unrestricted {
+		return true
+	}
+	switch a.Grants[projectID] {
+	case "manage":
+		return true
+	case "deploy":
+		return action == ActionRead || action == ActionDeploy
+	case "view":
+		return action == ActionRead
+	default:
+		return false
+	}
+}
+
+// Allows is the legacy boolean form. NOTE: a "deploy" grant returns true for
+// write=true, i.e. deploy ≈ manage except delete. New callers must use
+// AllowsAction so deploy grants cannot mutate settings/secrets.
 func (a AccessScope) Allows(projectID uuid.UUID, write, del bool) bool {
 	if a.Unrestricted {
 		return true
@@ -113,7 +146,15 @@ func (s *Store) SetProjectAccess(ctx context.Context, teamID, userID uuid.UUID, 
 		return err
 	}
 	if scope == "projects" {
+		if len(grants) > 500 {
+			return fmt.Errorf("too many project grants")
+		}
+		seen := map[uuid.UUID]bool{}
 		for _, g := range grants {
+			if seen[g.ProjectID] {
+				continue
+			}
+			seen[g.ProjectID] = true
 			switch g.Permission {
 			case "view", "deploy", "manage":
 			default:
@@ -163,18 +204,18 @@ func (s *Store) ProjectIDForResource(ctx context.Context, teamID uuid.UUID, kind
 		}
 		return projectID, err == nil, err
 	case "application":
-		q = `SELECT e.project_id FROM applications a JOIN environments e ON e.id=a.environment_id WHERE a.team_id=$1 AND a.id=$2`
+		q = `SELECT e.project_id FROM applications a JOIN environments e ON e.id=a.environment_id AND e.team_id=a.team_id WHERE a.team_id=$1 AND a.id=$2`
 	case "service":
-		q = `SELECT e.project_id FROM services sv JOIN environments e ON e.id=sv.environment_id WHERE sv.team_id=$1 AND sv.id=$2 AND sv.deleted_at IS NULL`
+		q = `SELECT e.project_id FROM services sv JOIN environments e ON e.id=sv.environment_id AND e.team_id=sv.team_id WHERE sv.team_id=$1 AND sv.id=$2 AND sv.deleted_at IS NULL`
 	case "database":
-		q = `SELECT e.project_id FROM databases d JOIN environments e ON e.id=d.environment_id WHERE d.team_id=$1 AND d.id=$2`
+		q = `SELECT e.project_id FROM databases d JOIN environments e ON e.id=d.environment_id AND e.team_id=d.team_id WHERE d.team_id=$1 AND d.id=$2`
 	case "environment":
 		q = `SELECT project_id FROM environments WHERE team_id=$1 AND id=$2`
 	case "deployment":
 		q = `SELECT e.project_id FROM deployments dep
 			LEFT JOIN applications a ON a.id=dep.application_id
 			LEFT JOIN services sv ON sv.id=dep.service_id
-			JOIN environments e ON e.id=COALESCE(a.environment_id, sv.environment_id)
+			JOIN environments e ON e.id=COALESCE(a.environment_id, sv.environment_id) AND e.team_id=dep.team_id
 			WHERE dep.team_id=$1 AND dep.id=$2`
 	default:
 		return uuid.Nil, false, nil
@@ -317,6 +358,9 @@ func (s *Store) ImportServer(ctx context.Context, teamID uuid.UUID, keyID *uuid.
 	if exp.ProxyType == "" {
 		exp.ProxyType = "traefik"
 	}
+	if len(exp.Destinations) > 64 {
+		return nil, fmt.Errorf("too many destinations in server bundle")
+	}
 	srv, err := s.CreateServer(ctx, teamID, keyID, exp.Name, exp.Description, exp.IP, exp.UserName, exp.Port, exp.ProxyType)
 	if err != nil {
 		return nil, err
@@ -328,24 +372,35 @@ func (s *Store) ImportServer(ctx context.Context, teamID uuid.UUID, keyID *uuid.
 		if d.Kind == "" {
 			d.Kind = "standalone"
 		}
-		_, _ = s.Pool.Exec(ctx, `
+		if _, err := s.Pool.Exec(ctx, `
 			INSERT INTO destinations (team_id, server_id, name, kind, network)
 			VALUES ($1,$2,$3,$4,$5)
 			ON CONFLICT (server_id, network) DO NOTHING
-		`, teamID, srv.ID, d.Name, d.Kind, d.Network)
+		`, teamID, srv.ID, d.Name, d.Kind, d.Network); err != nil {
+			return nil, err
+		}
 	}
 	return srv, nil
 }
 
 func (s *Store) ApplicationsForRepo(ctx context.Context, teamID uuid.UUID, repoPath string) ([]uuid.UUID, error) {
 	repoPath = strings.ToLower(strings.Trim(strings.TrimSpace(repoPath), "/"))
-	if repoPath == "" || strings.ContainsAny(repoPath, "%_") {
+	if repoPath == "" {
 		return nil, nil
 	}
+	// Exact repo match, not substring: "acme/web" must not match
+	// "acme/web-admin" or "evil-acme/web" (webhook would deploy the wrong
+	// app). Stored forms include https://host/acme/web(.git),
+	// git@host:acme/web.git, and bare acme/web.
+	repoPath = strings.TrimSuffix(repoPath, ".git")
 	rows, err := s.Pool.Query(ctx, `
 		SELECT id FROM applications
-		WHERE team_id=$1 AND lower(git_repository) LIKE '%' || $2 || '%'
-	`, teamID, repoPath)
+		WHERE team_id=$1 AND deleted_at IS NULL
+		  AND regexp_replace(lower(rtrim(git_repository, '/')), '\.git$', '') = $2
+		   OR (team_id=$1 AND deleted_at IS NULL AND (
+		        regexp_replace(lower(rtrim(git_repository, '/')), '\.git$', '') LIKE '%/' || $3 ESCAPE '\'
+		     OR regexp_replace(lower(rtrim(git_repository, '/')), '\.git$', '') LIKE '%:' || $3 ESCAPE '\'))
+	`, teamID, repoPath, escapeLike(repoPath))
 	if err != nil {
 		return nil, err
 	}

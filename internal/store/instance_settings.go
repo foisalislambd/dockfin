@@ -155,15 +155,28 @@ func (s *Store) GetInstanceSettings(ctx context.Context) (*InstanceSettings, err
 	}
 	st.SMTPPasswordSet = smtpPassEnc != ""
 	st.ResendAPIKeySet = resendKeyEnc != ""
-	if smtpUserEnc != "" && s.Box != nil {
-		if plain, err := s.Box.DecryptString(smtpUserEnc); err == nil {
-			st.SMTPUsername = plain
+	if smtpUserEnc != "" {
+		plain, err := s.decryptString(smtpUserEnc)
+		if err != nil {
+			return nil, err
 		}
+		st.SMTPUsername = plain
 	}
 	return &st, nil
 }
 
 func (s *Store) UpdateInstanceSettings(ctx context.Context, patch InstanceSettingsPatch) (*InstanceSettings, error) {
+	// Lock the singleton row for the whole read-modify-write so two admins
+	// cannot silently overwrite each other's patch.
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	var lockID int16
+	if err := tx.QueryRow(ctx, `SELECT id FROM instance_settings WHERE id = 1 FOR UPDATE`).Scan(&lockID); err != nil {
+		return nil, err
+	}
 	cur, err := s.GetInstanceSettings(ctx)
 	if err != nil {
 		return nil, err
@@ -173,7 +186,7 @@ func (s *Store) UpdateInstanceSettings(ctx context.Context, patch InstanceSettin
 	}
 
 	var smtpUserEnc, smtpPassEnc, resendKeyEnc string
-	err = s.Pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT smtp_username_enc, smtp_password_enc, resend_api_key_enc
 		FROM instance_settings WHERE id = 1
 	`).Scan(&smtpUserEnc, &smtpPassEnc, &resendKeyEnc)
@@ -189,7 +202,7 @@ func (s *Store) UpdateInstanceSettings(ctx context.Context, patch InstanceSettin
 			if s.Box == nil {
 				return nil, fmt.Errorf("encryption box not configured")
 			}
-			enc, err := s.Box.EncryptString(v)
+			enc, err := s.encryptString(v)
 			if err != nil {
 				return nil, err
 			}
@@ -204,7 +217,7 @@ func (s *Store) UpdateInstanceSettings(ctx context.Context, patch InstanceSettin
 			if s.Box == nil {
 				return nil, fmt.Errorf("encryption box not configured")
 			}
-			enc, err := s.Box.EncryptString(v)
+			enc, err := s.encryptString(v)
 			if err != nil {
 				return nil, err
 			}
@@ -219,7 +232,7 @@ func (s *Store) UpdateInstanceSettings(ctx context.Context, patch InstanceSettin
 			if s.Box == nil {
 				return nil, fmt.Errorf("encryption box not configured")
 			}
-			enc, err := s.Box.EncryptString(v)
+			enc, err := s.encryptString(v)
 			if err != nil {
 				return nil, err
 			}
@@ -227,7 +240,7 @@ func (s *Store) UpdateInstanceSettings(ctx context.Context, patch InstanceSettin
 		}
 	}
 
-	_, err = s.Pool.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		UPDATE instance_settings SET
 			public_url=$1, instance_name=$2, instance_timezone=$3, public_ipv4=$4, public_ipv6=$5,
 			is_registration_enabled=$6, do_not_track=$7, is_dns_validation_enabled=$8, custom_dns_servers=$9,
@@ -250,6 +263,9 @@ func (s *Store) UpdateInstanceSettings(ctx context.Context, patch InstanceSettin
 		cur.ResendEnabled, resendKeyEnc, cur.OIDCAllowRegister, cur.OIDCAutoJoinRoot,
 	)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return s.GetInstanceSettings(ctx)
@@ -384,6 +400,9 @@ func applyInstanceSettingsPatch(cur *InstanceSettings, patch *InstanceSettingsPa
 		cur.SMTPEncryption = enc
 	}
 	if patch.SMTPTimeout != nil {
+		if *patch.SMTPTimeout < 1 || *patch.SMTPTimeout > 300 {
+			return fmt.Errorf("%w: smtp_timeout out of range", ErrConflict)
+		}
 		cur.SMTPTimeout = patch.SMTPTimeout
 	}
 	setBool(&cur.ResendEnabled, patch.ResendEnabled)
@@ -402,9 +421,8 @@ func applyInstanceSettingsPatch(cur *InstanceSettings, patch *InstanceSettingsPa
 
 // SetAutoUpdateStatus records the outcome of the most recent auto-update attempt.
 func (s *Store) SetAutoUpdateStatus(ctx context.Context, status, message string) error {
-	if len(message) > 4000 {
-		message = message[:4000] + "…"
-	}
+	message = redactTruncate(message, 4000)
+	status = truncate(status, 64)
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE instance_settings
 		SET auto_update_last_at = NOW(), auto_update_last_status = $1, auto_update_last_message = $2
@@ -504,7 +522,7 @@ func (s *Store) UpdateOauthSetting(ctx context.Context, provider string, patch O
 		if v == "" {
 			secretEnc = ""
 		} else {
-			enc, err := s.Box.EncryptString(v)
+			enc, err := s.encryptString(v)
 			if err != nil {
 				return nil, err
 			}

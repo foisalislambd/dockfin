@@ -46,6 +46,10 @@ func (a *API) handleListTags(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleCreateTag(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusForbidden, "admin or owner role required")
+		return
+	}
 	var body struct {
 		Name  string `json:"name"`
 		Color string `json:"color"`
@@ -63,6 +67,10 @@ func (a *API) handleCreateTag(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleDeleteTag(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusForbidden, "admin or owner role required")
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tagID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -82,6 +90,10 @@ func (a *API) handleListResourceTags(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "resource_type and resource_id required")
 		return
 	}
+	if err := a.requireResourceAccess(r, rt, rid, false, false); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	list, err := a.Store.ListResourceTags(r.Context(), currentTeamID(r), rt, rid)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -97,7 +109,19 @@ func (a *API) handleListEnvironmentTags(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	teamID := currentTeamID(r)
-	if _, err := a.Store.GetEnvironment(r.Context(), teamID, eid); err != nil {
+	env, err := a.Store.GetEnvironment(r.Context(), teamID, eid)
+	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	// Nested route: the environment must belong to the project in the URL
+	// (project ACL middleware only checks the project segment), and the
+	// caller needs read access to the environment itself.
+	if pid, perr := uuid.Parse(chi.URLParam(r, "projectID")); perr != nil || env.ProjectID != pid {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if err := a.requireResourceAccess(r, "environment", eid, false, false); err != nil {
 		mapStoreErr(w, err)
 		return
 	}
@@ -134,7 +158,13 @@ func (a *API) handleListTagResources(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"resources": list})
+	filtered := make([]store.TaggedResource, 0, len(list))
+	for _, res := range list {
+		if a.requireResourceAccess(r, res.ResourceType, res.ResourceID, false, false) == nil {
+			filtered = append(filtered, res)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"resources": filtered})
 }
 
 func (a *API) handleAttachTag(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +188,10 @@ func (a *API) handleAttachTag(w http.ResponseWriter, r *http.Request) {
 	case "application", "database", "service":
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported resource_type")
+		return
+	}
+	if err := a.requireResourceAccess(r, body.ResourceType, rid, true, false); err != nil {
+		mapStoreErr(w, err)
 		return
 	}
 	teamID := currentTeamID(r)
@@ -199,6 +233,10 @@ func (a *API) handleDetachTag(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "resource_type and resource_id required")
 		return
 	}
+	if err := a.requireResourceAccess(r, rt, rid, true, false); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	if err := a.Store.DetachTag(r.Context(), currentTeamID(r), tagID, rt, rid); err != nil {
 		mapStoreErr(w, err)
 		return
@@ -236,7 +274,11 @@ func (a *API) handleMoveResource(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	if err := a.requireResourceAccess(r, "environment", eid, true, false); err != nil {
+	if err := a.requireManageAccess(r, rt, rid); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if err := a.requireManageAccess(r, "environment", eid); err != nil {
 		mapStoreErr(w, err)
 		return
 	}

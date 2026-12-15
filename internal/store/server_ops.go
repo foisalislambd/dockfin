@@ -37,6 +37,33 @@ type ServerOpsSettings struct {
 	ProxyCatchallPermanent            bool     `json:"proxy_catchall_permanent"`
 }
 
+// storedSecretPrefix marks server_settings secret columns encrypted at
+// rest. Legacy rows without the prefix are plaintext and still readable;
+// they are re-encrypted on the next SetServerOpsSettings.
+const storedSecretPrefix = "enc:v1:"
+
+func (s *Store) encryptStoredSecret(plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	enc, err := s.encryptString(plain)
+	if err != nil {
+		return "", err
+	}
+	return storedSecretPrefix + enc, nil
+}
+
+// DecryptStoredServerToken decrypts a raw server_settings secret column
+// value (sentinel_token, cloudflare_tunnel_token, log_drain_config).
+// Legacy plaintext values pass through; a prefixed value that fails to
+// decrypt is an error (fail closed, never compare against ciphertext).
+func (s *Store) DecryptStoredServerToken(stored string) (string, error) {
+	if !strings.HasPrefix(stored, storedSecretPrefix) {
+		return stored, nil
+	}
+	return s.decryptString(strings.TrimPrefix(stored, storedSecretPrefix))
+}
+
 type DockerCleanupExecution struct {
 	ID         uuid.UUID  `json:"id"`
 	TeamID     uuid.UUID  `json:"team_id"`
@@ -109,6 +136,13 @@ func (s *Store) GetServerOpsSettings(ctx context.Context, teamID, serverID uuid.
 	if err != nil {
 		return nil, err
 	}
+	for _, field := range []*string{&out.SentinelToken, &out.CloudflareTunnelToken, &out.LogDrainConfig} {
+		plain, err := s.DecryptStoredServerToken(*field)
+		if err != nil {
+			return nil, err
+		}
+		*field = plain
+	}
 	_ = json.Unmarshal(acl, &out.TerminalACLUserIDs)
 	if out.TerminalACLUserIDs == nil {
 		out.TerminalACLUserIDs = []string{}
@@ -158,8 +192,60 @@ func (s *Store) SetServerOpsSettings(ctx context.Context, teamID, serverID uuid.
 		threshold = 0
 	}
 	diskNotify := in.DiskUsageNotificationThreshold
-	if diskNotify <= 0 {
+	if diskNotify <= 0 || diskNotify > 100 {
 		diskNotify = 80
+	}
+	if refresh > 3600 {
+		refresh = 3600
+	}
+	if thresh > 100 {
+		thresh = 100
+	}
+	if retention > 365 {
+		retention = 365
+	}
+	if mode != "full" && mode != "anonymized" && mode != "off" {
+		mode = "anonymized"
+	}
+	// Terminal ACL may only name current team members.
+	if len(in.TerminalACLUserIDs) > 0 {
+		ids := in.TerminalACLUserIDs
+		if len(ids) > 100 {
+			ids = ids[:100]
+		}
+		rows, err := s.Pool.Query(ctx, `
+			SELECT user_id::text FROM team_members
+			WHERE team_id=$1 AND user_id::text = ANY($2::text[])
+		`, teamID, ids)
+		if err != nil {
+			return err
+		}
+		allowed := []string{}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			allowed = append(allowed, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		acl, _ = json.Marshal(allowed)
+	}
+	sentinelEnc, err := s.encryptStoredSecret(in.SentinelToken)
+	if err != nil {
+		return err
+	}
+	cloudflareEnc, err := s.encryptStoredSecret(in.CloudflareTunnelToken)
+	if err != nil {
+		return err
+	}
+	logDrainEnc, err := s.encryptStoredSecret(in.LogDrainConfig)
+	if err != nil {
+		return err
 	}
 	tag, err := s.Pool.Exec(ctx, `
 		UPDATE server_settings SET
@@ -186,9 +272,9 @@ func (s *Store) SetServerOpsSettings(ctx context.Context, teamID, serverID uuid.
 			proxy_catchall_permanent=$22,
 			updated_at=NOW()
 		WHERE server_id=$1
-	`, serverID, in.SentinelEnabled, in.SentinelToken, refresh, freq, thresh, in.ForceDockerCleanup,
-		in.CloudflareTunnelToken, in.CloudflareTunnelEnabled,
-		in.LogDrainEnabled, in.LogDrainType, in.LogDrainConfig,
+	`, serverID, in.SentinelEnabled, sentinelEnc, refresh, freq, thresh, in.ForceDockerCleanup,
+		cloudflareEnc, in.CloudflareTunnelEnabled,
+		in.LogDrainEnabled, in.LogDrainType, logDrainEnc,
 		in.CACertificate, acl,
 		in.TrafficAnalyticsEnabled, threshold, retention, mode,
 		diskNotify, in.ProxyCatchallEnabled, strings.TrimSpace(in.ProxyCatchallURL), in.ProxyCatchallPermanent)
@@ -202,6 +288,9 @@ func (s *Store) SetServerOpsSettings(ctx context.Context, teamID, serverID uuid.
 }
 
 func (s *Store) CreateDockerCleanupExecution(ctx context.Context, teamID, serverID uuid.UUID) (*DockerCleanupExecution, error) {
+	if err := verifyOwned(ctx, s.Pool, "servers", teamID, serverID); err != nil {
+		return nil, err
+	}
 	var e DockerCleanupExecution
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO docker_cleanup_executions (team_id, server_id, status)
@@ -214,18 +303,19 @@ func (s *Store) CreateDockerCleanupExecution(ctx context.Context, teamID, server
 }
 
 func (s *Store) FinishDockerCleanupExecution(ctx context.Context, id uuid.UUID, status, message string) error {
+	if status != "finished" && status != "failed" {
+		status = "failed"
+	}
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE docker_cleanup_executions
 		SET status=$2, message=$3, finished_at=NOW()
-		WHERE id=$1
-	`, id, status, message)
+		WHERE id=$1 AND status='running' 
+	`, id, status, redactTruncate(message, 4000))
 	return err
 }
 
 func (s *Store) ListDockerCleanupExecutions(ctx context.Context, teamID, serverID uuid.UUID, limit int) ([]DockerCleanupExecution, error) {
-	if limit <= 0 {
-		limit = 50
-	}
+	limit = clampListLimit(limit, 50, 200)
 	rows, err := s.Pool.Query(ctx, `
 		SELECT id, team_id, server_id, status, message, started_at, finished_at, created_at
 		FROM docker_cleanup_executions
@@ -357,16 +447,23 @@ func (s *Store) UpsertServerProxyConfiguration(ctx context.Context, teamID, serv
 	if name == "" {
 		return nil, errors.New("name required")
 	}
+	if len(value) > 64<<10 {
+		return nil, errors.New("proxy configuration too large (max 64 KiB)")
+	}
 	var c ServerProxyConfiguration
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO server_proxy_configurations (team_id, server_id, name, value)
 		VALUES ($1,$2,$3,$4)
 		ON CONFLICT (server_id, name) DO UPDATE
 		SET value=EXCLUDED.value, updated_at=NOW()
+		WHERE server_proxy_configurations.team_id = EXCLUDED.team_id
 		RETURNING id, team_id, server_id, name, value, created_at, updated_at
 	`, teamID, serverID, name, value).Scan(
 		&c.ID, &c.TeamID, &c.ServerID, &c.Name, &c.Value, &c.CreatedAt, &c.UpdatedAt,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	return &c, err
 }
 

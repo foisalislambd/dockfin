@@ -3,9 +3,11 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 const ProtocolVersion = "2024-11-05"
@@ -128,6 +130,20 @@ func Tools() []Tool {
 // notifications (requests without an id), which must not be answered.
 func Handle(ctx context.Context, b Backend, req Request, serverName, serverVersion string) *Response {
 	notification := len(req.ID) == 0
+	if notification && req.Method != "notifications/initialized" {
+		// A notification has no id and must never trigger a tool call
+		// (deploy/stop) or any other side effect.
+		return nil
+	}
+	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
+		if notification {
+			return nil
+		}
+		return &Response{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: CodeInvalidRequest, Message: "jsonrpc must be 2.0"}}
+	}
+	if b == nil && (req.Method == "tools/call") {
+		return &Response{JSONRPC: "2.0", ID: req.ID, Error: &RPCError{Code: CodeInternal, Message: "backend unavailable"}}
+	}
 	reply := func(result any, rpcErr *RPCError) *Response {
 		if notification {
 			return nil
@@ -185,10 +201,18 @@ func callTool(ctx context.Context, b Backend, name string, rawArgs json.RawMessa
 		EnvironmentID string `json:"environment_id"`
 		ForceRebuild  bool   `json:"force_rebuild"`
 	}
-	if len(rawArgs) > 0 {
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return nil, fmt.Errorf("invalid arguments: %v", err)
+	if len(rawArgs) > 0 && string(rawArgs) != "null" {
+		dec := json.NewDecoder(bytes.NewReader(rawArgs))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&args); err != nil {
+			return nil, fmt.Errorf("invalid arguments")
 		}
+	}
+	args.ID = strings.TrimSpace(args.ID)
+	args.EnvironmentID = strings.TrimSpace(args.EnvironmentID)
+	if len(args.ID) > 128 || len(args.EnvironmentID) > 128 ||
+		strings.ContainsAny(args.ID+args.EnvironmentID, " \t\r\n/?#") {
+		return nil, fmt.Errorf("invalid id")
 	}
 	switch name {
 	case "list_servers":

@@ -26,8 +26,14 @@ type BackgroundJob struct {
 }
 
 func (s *Store) EnqueueJob(ctx context.Context, teamID uuid.UUID, kind string, payload []byte) (*BackgroundJob, error) {
+	if kind == "" || len(kind) > 64 {
+		return nil, errors.New("invalid job kind")
+	}
 	if len(payload) == 0 {
 		payload = []byte("{}")
+	}
+	if len(payload) > 64<<10 || !json.Valid(payload) {
+		return nil, errors.New("invalid job payload")
 	}
 	var job BackgroundJob
 	err := s.Pool.QueryRow(ctx, `
@@ -224,7 +230,7 @@ func (s *Store) noteExpiredJob(ctx context.Context, teamID uuid.UUID, kind strin
 }
 
 func (s *Store) FinishJob(ctx context.Context, id uuid.UUID, result []byte) error {
-	if len(result) == 0 {
+	if len(result) == 0 || len(result) > 64<<10 || !json.Valid(result) {
 		result = []byte("{}")
 	}
 	_, err := s.Pool.Exec(ctx, `
@@ -242,14 +248,14 @@ func (s *Store) FailJob(ctx context.Context, id uuid.UUID, attempts, maxAttempts
 			UPDATE background_jobs
 			SET status='queued', error=$2, run_after=$3, locked_until=NULL, updated_at=NOW()
 			WHERE id=$1 AND status='running'
-		`, id, message, time.Now().UTC().Add(backoff))
+		`, id, redactTruncate(message, 4000), time.Now().UTC().Add(backoff))
 		return err
 	}
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE background_jobs
 		SET status='failed', error=$2, locked_until=NULL, updated_at=NOW()
 		WHERE id=$1 AND status='running'
-	`, id, message)
+	`, id, redactTruncate(message, 4000))
 	return err
 }
 

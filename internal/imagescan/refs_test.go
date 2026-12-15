@@ -32,14 +32,14 @@ func TestImageRefsAndDigests(t *testing.T) {
 
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"digest":"sha256:abc","images":[{"digest":"sha256:def"}]}`))
+		_, _ = w.Write([]byte(`{"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","images":[{"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}`))
 	}))
 	defer hub.Close()
 	prev := dockerHubBase
 	dockerHubBase = hub.URL
 	t.Cleanup(func() { dockerHubBase = prev })
 	got := TagDigests(t.Context(), hub.Client(), "docker.io/library/nginx:latest", []string{"alpine", ""})
-	if got["alpine"] != "sha256:abc" {
+	if got["alpine"] != "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
 		t.Fatal(got)
 	}
 }

@@ -134,8 +134,10 @@
   }
 }
 
-body.nav-open {
-  overflow: hidden;
+@media (max-width: 1023px) {
+  body.nav-open {
+    overflow: hidden;
+  }
 }
 
 @keyframes rise {

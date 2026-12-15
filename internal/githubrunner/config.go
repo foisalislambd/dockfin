@@ -4,7 +4,9 @@ package githubrunner
 
 import (
 	"fmt"
+	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -26,7 +28,7 @@ const MaxAttempts = maxAttempts
 
 var (
 	labelRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
-	imageRE  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,200}$`)
+	imageRE  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,200}(@sha256:[a-f0-9]{64})?$`)
 	cpuRE    = regexp.MustCompile(`^(?:[1-9][0-9]{0,2}|0)(?:\.[0-9]{1,2})?$`)
 	memoryRE = regexp.MustCompile(`^[1-9][0-9]{0,6}[bkmg]$`)
 )
@@ -70,7 +72,9 @@ func RegisteredLabels(custom []string) []string {
 	seen := map[string]bool{"self-hosted": true, "linux": true}
 	for _, label := range custom {
 		label = strings.ToLower(strings.TrimSpace(label))
-		if label == "" || seen[label] {
+		// Stored labels that bypassed NormalizeLabels (import, manual edit)
+		// must not register a label GitHub would reject or match on.
+		if label == "" || seen[label] || !labelRE.MatchString(label) {
 			continue
 		}
 		seen[label] = true
@@ -85,7 +89,10 @@ func Matches(custom, requested []string) bool {
 	customSet := map[string]bool{}
 	for _, label := range custom {
 		label = strings.ToLower(strings.TrimSpace(label))
-		if label != "" {
+		// self-hosted/linux are on every runner; counting them as the custom
+		// label would let a generic job match if stored labels bypassed
+		// NormalizeLabels.
+		if label != "" && label != "self-hosted" && label != "linux" && labelRE.MatchString(label) {
 			customSet[label] = true
 		}
 	}
@@ -131,7 +138,10 @@ func ValidateImage(image string) error {
 	if image == "" {
 		return nil
 	}
-	if strings.Contains(image, "..") || !imageRE.MatchString(image) {
+	if strings.Contains(image, "..") || strings.Contains(image, "//") ||
+		strings.HasSuffix(image, ":") || strings.HasSuffix(image, "/") ||
+		strings.HasSuffix(image, "-") || strings.HasSuffix(image, ".") ||
+		!imageRE.MatchString(image) {
 		return fmt.Errorf("runner image must be a registry reference, without spaces")
 	}
 	return nil
@@ -140,22 +150,48 @@ func ValidateImage(image string) error {
 // ValidateCPU accepts an empty value or a CPU count such as 2 or 0.5.
 func ValidateCPU(cpu string) error {
 	cpu = strings.TrimSpace(cpu)
-	if cpu == "" || cpu == "0" || cpuRE.MatchString(cpu) {
-		if cpu == "0" {
-			return fmt.Errorf("cpu limit must be greater than 0")
-		}
+	if cpu == "" {
 		return nil
 	}
-	return fmt.Errorf("cpu limit must be a number such as 2 or 0.5")
+	if !cpuRE.MatchString(cpu) {
+		return fmt.Errorf("cpu limit must be a number such as 2 or 0.5")
+	}
+	// "0.0"/"0.00" match the pattern but docker reads --cpus 0 as no limit.
+	if n, err := strconv.ParseFloat(cpu, 64); err != nil || n <= 0 {
+		return fmt.Errorf("cpu limit must be greater than 0")
+	}
+	return nil
 }
 
 // ValidateMemory accepts an empty value or a Docker size such as 4g.
 func ValidateMemory(memory string) error {
 	memory = strings.ToLower(strings.TrimSpace(memory))
-	if memory == "" || memoryRE.MatchString(memory) {
+	if memory == "" {
 		return nil
 	}
-	return fmt.Errorf("memory limit must look like 4g or 512m")
+	if !memoryRE.MatchString(memory) {
+		return fmt.Errorf("memory limit must look like 4g or 512m")
+	}
+	// Docker refuses a memory limit below 6m; reject it here with a clear
+	// message instead of failing the runner start on the server.
+	n, err := strconv.ParseInt(memory[:len(memory)-1], 10, 64)
+	if err != nil {
+		return fmt.Errorf("memory limit must look like 4g or 512m")
+	}
+	mult := map[byte]int64{'b': 1, 'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30}[memory[len(memory)-1]]
+	if n*mult < 6<<20 {
+		return fmt.Errorf("memory limit must be at least 6m")
+	}
+	return nil
+}
+
+func validateMode(mode string) error {
+	switch mode {
+	case "", "none", "host", "dind":
+		return nil
+	default:
+		return fmt.Errorf("docker mode must be none or dind")
+	}
 }
 
 func ImageOrDefault(image string) string {
@@ -191,6 +227,9 @@ func PrepareArgs(id uuid.UUID, image, mode, cpu, memory string) ([][]string, err
 	if err := ValidateMemory(memory); err != nil {
 		return nil, err
 	}
+	if err := validateMode(mode); err != nil {
+		return nil, err
+	}
 	name := RunnerName(id)
 	labels := labelArgs(id)
 	cmds := [][]string{
@@ -224,8 +263,11 @@ func safeDockerPath(p string) error {
 	if p == "" {
 		return nil
 	}
-	if !strings.HasPrefix(p, "/") || strings.Contains(p, "..") || strings.ContainsAny(p, "\r\n\t :\x00") || strings.HasPrefix(p, "-") {
-		return fmt.Errorf("path is not an absolute docker argument")
+	// The env file is read by docker into the container and the hook file is
+	// mounted into it, so both must be the per-execution files Dockfin wrote
+	// under SecretsDir, never an arbitrary host file such as /etc/shadow.
+	if path.Dir(p) != SecretsDir || strings.ContainsAny(p, "\r\n\t :\x00") {
+		return fmt.Errorf("path must be a runner secret file")
 	}
 	return nil
 }
@@ -240,6 +282,9 @@ func StartArgs(id uuid.UUID, image, mode, envFile, hookFile, cpu, memory string)
 		if err == nil {
 			err = ValidateMemory(memory)
 		}
+		return nil, err
+	}
+	if err := validateMode(mode); err != nil {
 		return nil, err
 	}
 	if envFile == "" {

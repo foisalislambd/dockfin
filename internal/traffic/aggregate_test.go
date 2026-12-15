@@ -81,3 +81,19 @@ func TestBucketTruncatesToTheMinute(t *testing.T) {
 		t.Fatalf("%s", got)
 	}
 }
+
+func TestParseLineStripsUserinfoAndControlChars(t *testing.T) {
+	hit, ok := ParseLine(`{"ClientHost":"203.0.113.9","RequestMethod":"GET","RequestPath":"/a\nb","RequestHost":"user:secret@App.Example.com.","DownstreamStatus":200}`)
+	if !ok {
+		t.Fatal("line rejected")
+	}
+	if hit.Host != "app.example.com" {
+		t.Fatalf("host %q (userinfo/trailing dot not stripped)", hit.Host)
+	}
+	if strings.ContainsAny(hit.Path, "\n\r") {
+		t.Fatalf("path kept control chars: %q", hit.Path)
+	}
+	if got := ApplyIPMode("not-an-ip", "full"); got != "" {
+		t.Fatalf("full mode stored non-IP %q", got)
+	}
+}

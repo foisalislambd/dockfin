@@ -3,7 +3,6 @@ package backup
 import (
 	"fmt"
 	"net/url"
-	"path"
 	"regexp"
 	"strings"
 
@@ -22,30 +21,62 @@ type S3Creds struct {
 }
 
 // UploadRemoteToS3 uploads a dump already on the remote host to S3 via minio/mc.
-func UploadRemoteToS3(client *ssh.Client, remotePath, objectKey string, c S3Creds) error {
+func s3UploadCmd(remotePath, objectKey string, c S3Creds) (string, error) {
 	if c.Endpoint == "" || c.Bucket == "" || c.AccessKey == "" || c.SecretKey == "" {
-		return fmt.Errorf("incomplete s3 credentials")
+		return "", fmt.Errorf("incomplete s3 credentials")
 	}
-	endpoint := strings.TrimRight(c.Endpoint, "/")
+	// A bucket or key containing "/" or ".." would redirect the upload to a
+	// different bucket/prefix than the one recorded for this backup.
+	if strings.ContainsAny(c.Bucket, "/\\") || strings.Contains(c.Bucket, "..") {
+		return "", fmt.Errorf("invalid s3 bucket")
+	}
+	objectKey = strings.TrimPrefix(objectKey, "/")
+	if objectKey == "" {
+		return "", fmt.Errorf("invalid s3 object key")
+	}
+	for _, seg := range strings.Split(objectKey, "/") {
+		if seg == ".." || seg == "" {
+			return "", fmt.Errorf("invalid s3 object key")
+		}
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(c.Endpoint), "/")
 	scheme := "https"
 	rest := endpoint
-	if strings.HasPrefix(endpoint, "http://") {
+	lower := strings.ToLower(endpoint)
+	if strings.HasPrefix(lower, "http://") {
 		scheme = "http"
-		rest = strings.TrimPrefix(endpoint, "http://")
-	} else if strings.HasPrefix(endpoint, "https://") {
-		rest = strings.TrimPrefix(endpoint, "https://")
+		rest = endpoint[len("http://"):]
+	} else if strings.HasPrefix(lower, "https://") {
+		rest = endpoint[len("https://"):]
+	}
+	// Embedded userinfo, query, or whitespace would corrupt the MC_HOST URL
+	// (and could point credentials at a different host than configured).
+	if rest == "" || strings.ContainsAny(rest, "@?# \t\r\n\\") {
+		return "", fmt.Errorf("invalid s3 endpoint")
 	}
 	mcHost := fmt.Sprintf("%s://%s:%s@%s", scheme, url.PathEscape(c.AccessKey), url.PathEscape(c.SecretKey), rest)
-	// remotePath is under /data/dockfin/backups/…; the container mounts that dir at /backups.
+	// remotePath must stay under the mounted backup root; a ".." segment
+	// would upload files from outside it (e.g. the mc container's /etc).
 	rel := strings.TrimPrefix(remotePath, "/data/dockfin/backups/")
-	rel = strings.TrimPrefix(rel, "/")
-	if rel == "" || rel == remotePath {
-		rel = path.Base(remotePath)
+	if rel == remotePath || rel == "" {
+		return "", fmt.Errorf("backup path outside backup directory")
 	}
-	cmd := fmt.Sprintf(
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".." || seg == "" {
+			return "", fmt.Errorf("invalid backup path")
+		}
+	}
+	return fmt.Sprintf(
 		`docker run --rm -v /data/dockfin/backups:/backups:ro -e MC_HOST_dockfin=%s minio/mc:RELEASE.2024-11-17T19-35-25Z cp /backups/%s dockfin/%s/%s`,
 		shellQuote(mcHost), shellQuote(rel), shellQuote(c.Bucket), shellQuote(objectKey),
-	)
+	), nil
+}
+
+func UploadRemoteToS3(client *ssh.Client, remotePath, objectKey string, c S3Creds) error {
+	cmd, err := s3UploadCmd(remotePath, objectKey, c)
+	if err != nil {
+		return err
+	}
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
 		return fmt.Errorf("s3 upload: %v %s", err, errOut)
@@ -60,7 +91,7 @@ func RedactS3Message(msg string) string {
 	msg = s3CredentialRE.ReplaceAllString(msg, "://")
 	msg = strings.TrimSpace(msg)
 	if len(msg) > 500 {
-		msg = msg[:500]
+		msg = strings.ToValidUTF8(msg[:500], "")
 	}
 	return msg
 }

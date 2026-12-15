@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"strings"
@@ -48,7 +49,7 @@ func (s *Store) GetUserTOTPSecret(ctx context.Context, userID uuid.UUID) (secret
 	if s.Box == nil {
 		return "", enabled, fmt.Errorf("encryption box not configured")
 	}
-	secret, err = s.Box.DecryptString(secretEnc)
+	secret, err = s.decryptString(secretEnc)
 	return secret, enabled, err
 }
 
@@ -58,7 +59,7 @@ func (s *Store) SetUserTOTPSecret(ctx context.Context, userID uuid.UUID, secretP
 	if s.Box == nil {
 		return fmt.Errorf("encryption box not configured")
 	}
-	enc, err := s.Box.EncryptString(secretPlain)
+	enc, err := s.encryptString(secretPlain)
 	if err != nil {
 		return err
 	}
@@ -87,18 +88,27 @@ func (s *Store) EnableUserTOTP(ctx context.Context, userID uuid.UUID, recoveryCo
 	if s.Box == nil {
 		return fmt.Errorf("encryption box not configured")
 	}
-	enc, err := s.Box.EncryptString(strings.Join(recoveryCodes, ","))
+	enc, err := s.encryptString(strings.Join(recoveryCodes, ","))
 	if err != nil {
 		return err
 	}
+	if len(recoveryCodes) == 0 {
+		return fmt.Errorf("%w: recovery codes required", ErrConflict)
+	}
+	// Only enable when a pending secret exists; enabling with an empty
+	// secret would lock the account behind an unverifiable second factor.
 	tag, err := s.Pool.Exec(ctx, `
-		UPDATE users SET totp_enabled = TRUE, totp_recovery_codes_enc = $1 WHERE id = $2
+		UPDATE users SET totp_enabled = TRUE, totp_recovery_codes_enc = $1
+		WHERE id = $2 AND totp_secret_enc <> ''
 	`, enc, userID)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+		if _, err := s.UserHasTOTP(ctx, userID); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: no pending totp secret", ErrConflict)
 	}
 	return nil
 }
@@ -118,23 +128,30 @@ func (s *Store) DisableUserTOTP(ctx context.Context, userID uuid.UUID) error {
 }
 
 // ConsumeRecoveryCode checks a one-time recovery code and, if valid, removes it from the stored set.
+// The user row is locked for the whole check-and-remove so the same code
+// cannot be spent twice by concurrent requests.
 func (s *Store) ConsumeRecoveryCode(ctx context.Context, userID uuid.UUID, code string) (bool, error) {
 	code = strings.ToUpper(strings.TrimSpace(code))
 	if code == "" {
 		return false, nil
 	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
 	var enc string
-	err := s.Pool.QueryRow(ctx, `SELECT totp_recovery_codes_enc FROM users WHERE id = $1`, userID).Scan(&enc)
+	err = tx.QueryRow(ctx, `SELECT totp_recovery_codes_enc FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&enc)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, ErrNotFound
 	}
 	if err != nil {
 		return false, err
 	}
-	if enc == "" || s.Box == nil {
+	if enc == "" {
 		return false, nil
 	}
-	plain, err := s.Box.DecryptString(enc)
+	plain, err := s.decryptString(enc)
 	if err != nil {
 		return false, err
 	}
@@ -146,28 +163,36 @@ func (s *Store) ConsumeRecoveryCode(ctx context.Context, userID uuid.UUID, code 
 		}
 	}
 	found := -1
+	codeHash := HashToken(code)
 	for i, c := range codes {
-		if strings.EqualFold(c, code) {
+		if subtle.ConstantTimeCompare([]byte(HashToken(strings.ToUpper(c))), []byte(codeHash)) == 1 {
 			found = i
-			break
 		}
 	}
 	if found == -1 {
 		return false, nil
 	}
 	codes = append(codes[:found], codes[found+1:]...)
-	newEnc, err := s.Box.EncryptString(strings.Join(codes, ","))
+	newEnc, err := s.encryptString(strings.Join(codes, ","))
 	if err != nil {
 		return false, err
 	}
-	_, err = s.Pool.Exec(ctx, `UPDATE users SET totp_recovery_codes_enc = $1 WHERE id = $2`, newEnc, userID)
-	return true, err
+	if _, err := tx.Exec(ctx, `UPDATE users SET totp_recovery_codes_enc = $1 WHERE id = $2`, newEnc, userID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // CreateAuthChallenge inserts a new short-lived 2FA challenge for a user.
 func (s *Store) CreateAuthChallenge(ctx context.Context, userID uuid.UUID, kind string, ttl time.Duration) (*AuthChallenge, error) {
 	if kind == "" {
 		kind = "totp"
+	}
+	if ttl > time.Hour {
+		ttl = time.Hour
 	}
 	var c AuthChallenge
 	err := s.Pool.QueryRow(ctx, `
@@ -207,11 +232,25 @@ func (s *Store) ConsumeAuthChallenge(ctx context.Context, id uuid.UUID) (*AuthCh
 // CreatePasswordResetToken records a hashed, single-use password reset token for an email.
 func (s *Store) CreatePasswordResetToken(ctx context.Context, email, tokenPlain string, ttl time.Duration) error {
 	email = strings.ToLower(strings.TrimSpace(email))
-	_, err := s.Pool.Exec(ctx, `
+	if ttl > 24*time.Hour {
+		ttl = 24 * time.Hour
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	// A new reset link supersedes earlier ones for the same email.
+	if _, err := tx.Exec(ctx, `DELETE FROM password_reset_tokens WHERE email = $1`, email); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO password_reset_tokens (email, token_hash, expires_at)
 		VALUES ($1, $2, $3)
-	`, email, HashToken(tokenPlain), time.Now().UTC().Add(ttl))
-	return err
+	`, email, HashToken(tokenPlain), time.Now().UTC().Add(ttl)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ConsumePasswordResetToken validates and deletes a reset token, returning the associated email.

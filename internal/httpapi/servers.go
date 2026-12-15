@@ -33,6 +33,9 @@ func (a *API) handleListKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleCreateKey(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	var body struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
@@ -162,6 +165,9 @@ func (a *API) handleGetServer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -175,6 +181,10 @@ func (a *API) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleListHostImages(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -256,6 +266,9 @@ func (a *API) dialServerTeam(ctx context.Context, teamID, serverID uuid.UUID) (*
 }
 
 func (a *API) handleValidateServer(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")

@@ -32,7 +32,7 @@ func TestPublicRecord(t *testing.T) {
 	if c, typ, ok := PublicRecord("1.2.3.4"); !ok || c != "1.2.3.4" || typ != "A" {
 		t.Fatalf("v4: %s %s %v", c, typ, ok)
 	}
-	if c, typ, ok := PublicRecord("2001:db8::1"); !ok || typ != "AAAA" || c == "" {
+	if c, typ, ok := PublicRecord("2606:4700:4700::1111"); !ok || typ != "AAAA" || c == "" {
 		t.Fatalf("v6: %s %s %v", c, typ, ok)
 	}
 	for _, ip := range []string{"10.1.2.3", "127.0.0.1", "169.254.1.1", "", "not-an-ip"} {

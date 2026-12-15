@@ -1,7 +1,7 @@
 {
   "name": "web",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.3.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -27,7 +27,7 @@
     "tailwind-merge": "^3.6.0"
   },
   "overrides": {
-    "dompurify": "3.4.17"
+    "dompurify": "3.5.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",

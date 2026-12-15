@@ -103,19 +103,55 @@ func (s *Store) ListApiTokens(ctx context.Context, userID, teamID uuid.UUID) ([]
 	return out, rows.Err()
 }
 
+// normalizeAbilities validates/dedupes API token abilities against the
+// allowlist enforced by httpapi. Empty means NO abilities (denied), never
+// full access: a caller that forgets to pass abilities must fail safe.
+func normalizeAbilities(abilities []string) ([]string, error) {
+	if len(abilities) == 0 {
+		return []string{}, nil
+	}
+	if len(abilities) > 16 {
+		return nil, errors.New("too many abilities")
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, a := range abilities {
+		a = strings.ToLower(strings.TrimSpace(a))
+		switch a {
+		case "read", "read:sensitive", "deploy", "write", "root":
+		default:
+			return nil, fmt.Errorf("unknown ability %q", a)
+		}
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	if len(out) == 0 {
+		return []string{}, nil
+	}
+	return out, nil
+}
+
 func (s *Store) CreateApiToken(ctx context.Context, userID, teamID uuid.UUID, name, plainToken string, abilities []string, expiresAt *time.Time) (*ApiToken, error) {
 	if name == "" {
 		return nil, errors.New("name required")
 	}
-	if len(abilities) == 0 {
-		abilities = []string{"*"}
+	// Token must be bound to a team the user actually belongs to.
+	if _, err := s.UserRoleOnTeam(ctx, userID, teamID); err != nil {
+		return nil, err
+	}
+	var err error
+	abilities, err = normalizeAbilities(abilities)
+	if err != nil {
+		return nil, err
 	}
 	prefix := plainToken
 	if len(prefix) > 8 {
 		prefix = prefix[:8]
 	}
 	var t ApiToken
-	err := s.Pool.QueryRow(ctx, `
+	err = s.Pool.QueryRow(ctx, `
 		INSERT INTO api_tokens (user_id, team_id, name, token_hash, token_prefix, abilities, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING id, user_id, team_id, name, token_prefix, abilities, last_used_at, expires_at, paused_at, created_at
@@ -144,6 +180,8 @@ func (s *Store) GetApiTokenByPlain(ctx context.Context, plain string) (*ApiToken
 		SELECT id, user_id, team_id, name, token_prefix, abilities, last_used_at, expires_at, paused_at, created_at
 		FROM api_tokens
 		WHERE token_hash=$1 AND paused_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())
+		  AND EXISTS (SELECT 1 FROM team_members tm
+		              WHERE tm.team_id = api_tokens.team_id AND tm.user_id = api_tokens.user_id)
 	`, HashToken(plain)).Scan(
 		&t.ID, &t.UserID, &t.TeamID, &t.Name, &t.TokenPrefix, &t.Abilities, &t.LastUsedAt, &t.ExpiresAt, &t.PausedAt, &t.CreatedAt,
 	)
@@ -196,6 +234,11 @@ func (s *Store) UpdateTeamMemberRole(ctx context.Context, teamID, userID uuid.UU
 		return err
 	}
 	defer tx.Rollback(ctx)
+	// Serialize membership changes per team so two owners cannot demote
+	// each other concurrently and leave the team ownerless.
+	if err := lockTeamRow(ctx, tx, teamID); err != nil {
+		return err
+	}
 	var current string
 	err = tx.QueryRow(ctx, `SELECT role FROM team_members WHERE team_id=$1 AND user_id=$2 FOR UPDATE`, teamID, userID).Scan(&current)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -232,7 +275,9 @@ func (s *Store) RemoveTeamMember(ctx context.Context, teamID, userID uuid.UUID) 
 		return err
 	}
 	defer tx.Rollback(ctx)
-
+	if err := lockTeamRow(ctx, tx, teamID); err != nil {
+		return err
+	}
 	var role string
 	err = tx.QueryRow(ctx, `SELECT role FROM team_members WHERE team_id=$1 AND user_id=$2 FOR UPDATE`, teamID, userID).Scan(&role)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -243,7 +288,7 @@ func (s *Store) RemoveTeamMember(ctx context.Context, teamID, userID uuid.UUID) 
 	}
 	if role == "owner" {
 		var owners int
-		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM team_members WHERE team_id=$1 AND role='owner' FOR UPDATE`, teamID).Scan(&owners); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM team_members WHERE team_id=$1 AND role='owner'`, teamID).Scan(&owners); err != nil {
 			return err
 		}
 		if owners <= 1 {
@@ -260,6 +305,17 @@ func (s *Store) RemoveTeamMember(ctx context.Context, teamID, userID uuid.UUID) 
 	return tx.Commit(ctx)
 }
 
+// lockTeamRow takes the team row lock inside tx, serializing membership
+// changes (role updates, removals, invitation accepts) for that team.
+func lockTeamRow(ctx context.Context, tx pgx.Tx, teamID uuid.UUID) error {
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM teams WHERE id=$1 FOR UPDATE`, teamID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
 func (s *Store) CreateInvitation(ctx context.Context, teamID, invitedBy uuid.UUID, email, role, token string, expiresAt time.Time) (*TeamInvitation, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
@@ -268,15 +324,36 @@ func (s *Store) CreateInvitation(ctx context.Context, teamID, invitedBy uuid.UUI
 	if role != "admin" && role != "member" {
 		role = "member"
 	}
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("token required")
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	// A fresh invite supersedes any pending invite for the same email, so
+	// old links stop working. Only the token hash is stored (like sessions
+	// and API tokens); a database leak must not yield live invite links.
+	if _, err := tx.Exec(ctx, `DELETE FROM team_invitations WHERE team_id=$1 AND LOWER(email)=$2`, teamID, email); err != nil {
+		return nil, err
+	}
 	var inv TeamInvitation
-	err := s.Pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO team_invitations (team_id, email, role, token, invited_by, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6)
-		RETURNING id, team_id, email, role, token, invited_by, expires_at, created_at
-	`, teamID, email, role, token, invitedBy, expiresAt).Scan(
-		&inv.ID, &inv.TeamID, &inv.Email, &inv.Role, &inv.Token, &inv.InvitedBy, &inv.ExpiresAt, &inv.CreatedAt,
+		RETURNING id, team_id, email, role, invited_by, expires_at, created_at
+	`, teamID, email, role, HashToken(token), invitedBy, expiresAt).Scan(
+		&inv.ID, &inv.TeamID, &inv.Email, &inv.Role, &inv.InvitedBy, &inv.ExpiresAt, &inv.CreatedAt,
 	)
-	return &inv, err
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	inv.Token = token
+	return &inv, nil
 }
 
 func (s *Store) ListInvitations(ctx context.Context, teamID uuid.UUID) ([]TeamInvitation, error) {
@@ -315,16 +392,20 @@ func (s *Store) DeleteInvitation(ctx context.Context, teamID, inviteID uuid.UUID
 func (s *Store) GetInvitationByToken(ctx context.Context, token string) (*TeamInvitation, error) {
 	var inv TeamInvitation
 	err := s.Pool.QueryRow(ctx, `
-		SELECT id, team_id, email, role, token, invited_by, expires_at, created_at
+		SELECT id, team_id, email, role, invited_by, expires_at, created_at
 		FROM team_invitations
 		WHERE token=$1 AND expires_at > NOW()
-	`, token).Scan(
-		&inv.ID, &inv.TeamID, &inv.Email, &inv.Role, &inv.Token, &inv.InvitedBy, &inv.ExpiresAt, &inv.CreatedAt,
+	`, HashToken(token)).Scan(
+		&inv.ID, &inv.TeamID, &inv.Email, &inv.Role, &inv.InvitedBy, &inv.ExpiresAt, &inv.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return &inv, err
+	if err != nil {
+		return nil, err
+	}
+	inv.Token = token
+	return &inv, nil
 }
 
 type InvitationPreview struct {
@@ -347,7 +428,7 @@ func (s *Store) PreviewInvitation(ctx context.Context, token string) (*Invitatio
 		FROM team_invitations i
 		JOIN teams t ON t.id = i.team_id
 		WHERE i.token=$1 AND i.expires_at > NOW()
-	`, token).Scan(&p.Email, &p.Role, &p.TeamName, &p.ExpiresAt)
+	`, HashToken(token)).Scan(&p.Email, &p.Role, &p.TeamName, &p.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -355,28 +436,38 @@ func (s *Store) PreviewInvitation(ctx context.Context, token string) (*Invitatio
 }
 
 func (s *Store) AcceptInvitation(ctx context.Context, token string, userID uuid.UUID, userEmail string) (*Team, error) {
-	inv, err := s.GetInvitationByToken(ctx, token)
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	// Consume the invitation atomically: exactly one concurrent accept wins,
+	// and expiry is checked in the same statement. A wrong-email attempt
+	// rolls back, leaving the invitation intact.
+	var inv TeamInvitation
+	err = tx.QueryRow(ctx, `
+		DELETE FROM team_invitations
+		WHERE token=$1 AND expires_at > NOW()
+		RETURNING id, team_id, email, role, invited_by, expires_at, created_at
+	`, HashToken(token)).Scan(
+		&inv.ID, &inv.TeamID, &inv.Email, &inv.Role, &inv.InvitedBy, &inv.ExpiresAt, &inv.CreatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
 	if !strings.EqualFold(inv.Email, userEmail) {
 		return nil, ErrUnauthorized
 	}
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
+	if err := lockTeamRow(ctx, tx, inv.TeamID); err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
-
-	_, err = tx.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO team_members (team_id, user_id, role) VALUES ($1,$2,$3)
 		ON CONFLICT (team_id, user_id) DO NOTHING
-	`, inv.TeamID, userID, inv.Role)
-	if err != nil {
-		return nil, err
-	}
-	_, err = tx.Exec(ctx, `DELETE FROM team_invitations WHERE id=$1`, inv.ID)
-	if err != nil {
+	`, inv.TeamID, userID, inv.Role); err != nil {
 		return nil, err
 	}
 	var t Team

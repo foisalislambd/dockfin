@@ -4,6 +4,7 @@ import { api, type ServiceDomain, type ServiceUnit } from '../lib/api'
 import { useToast } from './Toast'
 import { Modal } from './ui/Modal'
 import { Btn } from './ui/Button'
+import { safeExternalHref } from '../lib/url'
 
 type Draft = {
   unit_name: string
@@ -224,7 +225,7 @@ export function ServiceDomainsPanel({
               <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-900 dark:text-white">{unit}</span>
               <span className="text-xs text-gray-500">{list.length} domain{list.length === 1 ? '' : 's'}</span>
             </div>
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto" tabIndex={0} aria-label="Service domains">
               <table className="w-full table-fixed text-left text-[13px]">
                 <thead className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
                   <tr>
@@ -239,7 +240,7 @@ export function ServiceDomainsPanel({
                 </thead>
                 <tbody>
                   {list.map((row) => {
-                    const url = `${row.scheme || 'https'}://${row.host}`
+                    const url = safeExternalHref(`${row.scheme === 'http' ? 'http' : 'https'}://${row.host}`) || ''
                     const dnsState = dns[row.host] || 'pending'
                     const dnsLabel =
                       dnsState === 'ok' ? 'DNS matches' : dnsState === 'failed' ? 'DNS mismatch' : dnsState === 'checking' ? 'Checking…' : 'Not checked'
@@ -247,7 +248,7 @@ export function ServiceDomainsPanel({
                       <tr key={row.id} className="border-t border-gray-100 dark:border-white/8">
                         <td className="max-w-0 px-4 py-3">
                           <a
-                            href={url}
+                            href={url || undefined}
                             target="_blank"
                             rel="noreferrer"
                             title={url}

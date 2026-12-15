@@ -434,11 +434,23 @@ func registerOwner(t *testing.T, client *http.Client, base string) string {
 	if res.StatusCode != http.StatusCreated {
 		t.Fatalf("register %d %v", res.StatusCode, parsed)
 	}
-	token, _ := parsed["token"].(string)
-	if token == "" {
-		t.Fatal("no token")
+	if _, leaked := parsed["token"]; leaked {
+		t.Fatal("register response must not contain a session token")
 	}
-	return token
+	return sessionTokenFromCookies(t, res)
+}
+
+// sessionTokenFromCookies extracts the dockfin_session cookie value.
+// Login/register/2FA responses no longer carry the token in JSON.
+func sessionTokenFromCookies(t *testing.T, res *http.Response) string {
+	t.Helper()
+	for _, c := range res.Cookies() {
+		if c.Name == "dockfin_session" && c.Value != "" {
+			return c.Value
+		}
+	}
+	t.Fatal("no dockfin_session cookie")
+	return ""
 }
 
 func mintSession(t *testing.T, st *store.Store, userID, teamID uuid.UUID) string {

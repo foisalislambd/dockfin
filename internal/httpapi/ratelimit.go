@@ -170,7 +170,7 @@ func (a *API) ratePolicy() RatePolicy {
 // classifyLimit returns an extra bucket for sensitive routes.
 // The global bucket still applies unless the path is exempt.
 func classifyLimit(method, path string, p RatePolicy) (bucket limitBucket, exemptGlobal bool) {
-	if method == http.MethodOptions || path == "/health" || path == "/metrics" || isStaticAsset(path) {
+	if method == http.MethodOptions || path == "/health" || isStaticAsset(path) {
 		return limitBucket{}, true
 	}
 	switch {
@@ -194,10 +194,15 @@ func isAuthLimited(method, path string) bool {
 		"/api/v1/auth/login/2fa",
 		"/api/v1/auth/register",
 		"/api/v1/auth/forgot-password",
-		"/api/v1/auth/reset-password":
+		"/api/v1/auth/reset-password",
+		"/api/v1/auth/passkeys/login/begin",
+		"/api/v1/auth/passkeys/login/finish":
 		return method == http.MethodPost
+	case "/api/v1/invitations/preview":
+		return method == http.MethodGet || method == http.MethodPost
 	default:
-		return method == http.MethodGet && strings.HasPrefix(path, "/api/v1/auth/oauth/") && strings.HasSuffix(path, "/start")
+		return method == http.MethodGet && strings.HasPrefix(path, "/api/v1/auth/oauth/") &&
+			(strings.HasSuffix(path, "/start") || strings.HasSuffix(path, "/callback"))
 	}
 }
 
@@ -216,6 +221,9 @@ func isSentinelPath(path string) bool {
 }
 
 func isStaticAsset(path string) bool {
+	if strings.HasPrefix(path, "/api/") {
+		return false // never exempt API routes by suffix trickery
+	}
 	if strings.HasPrefix(path, "/assets/") || strings.HasPrefix(path, "/svgs/") || strings.HasPrefix(path, "/brand/") {
 		return true
 	}

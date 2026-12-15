@@ -20,6 +20,8 @@ import (
 
 	"github.com/dockfin/dockfin/internal/cloud"
 	"github.com/dockfin/dockfin/internal/git"
+	"github.com/dockfin/dockfin/internal/netsafe"
+	"github.com/dockfin/dockfin/internal/notify"
 	"github.com/dockfin/dockfin/internal/scan"
 	"github.com/dockfin/dockfin/internal/store"
 )
@@ -53,8 +55,7 @@ func (a *API) enforceProjectACL(next http.Handler) http.Handler {
 			writeError(w, http.StatusNotFound, "not found")
 			return
 		}
-		write := r.Method != http.MethodGet && r.Method != http.MethodHead
-		if !scope.Allows(projectID, write, r.Method == http.MethodDelete) {
+		if !scope.AllowsAction(projectID, projectACLAction(r.Method, r.URL.Path)) {
 			writeError(w, http.StatusNotFound, "not found")
 			return
 		}
@@ -92,6 +93,33 @@ func projectResource(path string) (string, uuid.UUID, bool) {
 	return kind, id, true
 }
 
+// projectACLAction classifies a project-scoped route for AccessScope.
+// A "deploy" grant may read and run lifecycle actions (deploy / rollback /
+// start / stop / restart / cancel, incl. preview deploys) but must not
+// mutate settings, env vars, domains, files or backups (ActionWrite) and
+// must never delete (ActionDelete). Everything not explicitly a lifecycle
+// action is a write, so new sub-routes fail safe for deploy/view grants.
+func projectACLAction(method, path string) store.AccessAction {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return store.ActionRead
+	case http.MethodDelete:
+		return store.ActionDelete
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	// /api/v1/{kind}/{id}/{action...}
+	if len(parts) == 5 {
+		switch parts[4] {
+		case "deploy", "rollback", "start", "stop", "restart", "cancel":
+			return store.ActionDeploy
+		}
+	}
+	if len(parts) == 6 && parts[4] == "previews" && parts[5] == "deploy" {
+		return store.ActionDeploy
+	}
+	return store.ActionWrite
+}
+
 // requireResourceAccess hides a project the member cannot view, deploy, or manage.
 // Owners, admins, and members with access to every project pass through.
 func (a *API) requireResourceAccess(r *http.Request, kind string, id uuid.UUID, write, del bool) error {
@@ -101,6 +129,9 @@ func (a *API) requireResourceAccess(r *http.Request, kind string, id uuid.UUID, 
 	user := currentUser(r)
 	if user == nil {
 		return store.ErrNotFound
+	}
+	if write && !del && kind == "deployment" && strings.HasSuffix(r.URL.Path, "/cancel") {
+		return a.allowResourceAction(r.Context(), currentTeamID(r), user.ID, kind, id, store.ActionDeploy)
 	}
 	return a.allowResource(r.Context(), currentTeamID(r), user.ID, kind, id, write, del)
 }
@@ -120,7 +151,87 @@ func (a *API) allowResource(ctx context.Context, teamID, userID uuid.UUID, kind 
 	if err != nil {
 		return err
 	}
-	if !found || !scope.Allows(projectID, write, del) {
+	action := store.ActionRead
+	switch {
+	case del:
+		action = store.ActionDelete
+	case write:
+		// Legacy write=true means a real mutation: a deploy grant no
+		// longer passes. Lifecycle callers use allowResourceAction
+		// with ActionDeploy explicitly.
+		action = store.ActionWrite
+	}
+	if !found || !scope.AllowsAction(projectID, action) {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// allowResourceAction is allowResource with an explicit AccessAction, for
+// lifecycle (deploy/start/stop) callers a deploy grant may use.
+func (a *API) allowResourceAction(ctx context.Context, teamID, userID uuid.UUID, kind string, id uuid.UUID, action store.AccessAction) error {
+	if userID == uuid.Nil {
+		return nil
+	}
+	scope, err := a.Store.MemberAccess(ctx, teamID, userID, "")
+	if err != nil {
+		return err
+	}
+	if scope.Unrestricted {
+		return nil
+	}
+	projectID, found, err := a.Store.ProjectIDForResource(ctx, teamID, kind, id)
+	if err != nil {
+		return err
+	}
+	if !found || !scope.AllowsAction(projectID, action) {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+// requireResourceAction is requireResourceAccess with an explicit action.
+func (a *API) requireResourceAction(r *http.Request, kind string, id uuid.UUID, action store.AccessAction) error {
+	if isTeamAdmin(r) || id == uuid.Nil {
+		return nil
+	}
+	user := currentUser(r)
+	if user == nil {
+		return store.ErrNotFound
+	}
+	return a.allowResourceAction(r.Context(), currentTeamID(r), user.ID, kind, id, action)
+}
+
+// unrestrictedMember reports whether the caller sees the whole team (team
+// admin, or a member without a project restriction). Server-level data
+// (fleet, traffic, health) is gated on this so project-limited members do
+// not receive the full server inventory.
+func (a *API) unrestrictedMember(r *http.Request) bool {
+	if isTeamAdmin(r) {
+		return true
+	}
+	scope, err := a.Store.MemberAccess(r.Context(), currentTeamID(r), currentUser(r).ID, "")
+	return err == nil && scope.Unrestricted
+}
+
+// requireManageAccess is requireResourceAccess with the manage grant:
+// deploy/view grants are not enough (e.g. moving a resource between projects).
+func (a *API) requireManageAccess(r *http.Request, kind string, id uuid.UUID) error {
+	if isTeamAdmin(r) {
+		return nil
+	}
+	scope, err := a.Store.MemberAccess(r.Context(), currentTeamID(r), currentUser(r).ID, "")
+	if err != nil {
+		return err
+	}
+	if scope.Unrestricted {
+		return nil
+	}
+	projectID, found, err := a.Store.ProjectIDForResource(r.Context(), currentTeamID(r), kind, id)
+	if err != nil {
+		return err
+	}
+	if !found || scope.Grants[projectID] != "manage" {
 		return store.ErrNotFound
 	}
 	return nil
@@ -131,7 +242,10 @@ func (a *API) scopedProjects(r *http.Request, projects []store.Project) []store.
 		return projects
 	}
 	scope, err := a.Store.MemberAccess(r.Context(), currentTeamID(r), currentUser(r).ID, "")
-	if err != nil || scope.Unrestricted {
+	if err != nil {
+		return []store.Project{}
+	}
+	if scope.Unrestricted {
 		return projects
 	}
 	var out []store.Project
@@ -186,6 +300,12 @@ func (a *API) handlePutMemberProjects(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if body.AccessScope == "projects" {
+		if role, err := a.Store.UserRoleOnTeam(r.Context(), userID, currentTeamID(r)); err == nil && (role == "owner" || role == "admin") {
+			writeError(w, http.StatusBadRequest, "team owners and admins always have full project access; demote to member first")
+			return
+		}
+	}
 	if err := a.Store.SetProjectAccess(r.Context(), currentTeamID(r), userID, body.AccessScope, body.Projects); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			mapStoreErr(w, err)
@@ -221,6 +341,10 @@ func (a *API) handleGetMemberProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleFleetMetrics(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusForbidden, "admin or owner role required")
+		return
+	}
 	rows, err := a.Store.FleetMetrics(r.Context(), currentTeamID(r))
 	if err != nil {
 		mapStoreErr(w, err)
@@ -274,6 +398,9 @@ func (a *API) handleTransferServer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleExportServer(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	serverID, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid server")
@@ -369,6 +496,9 @@ func (a *API) hostinger(r *http.Request, tokenID uuid.UUID) (cloud.Hostinger, er
 }
 
 func (a *API) handleHostingerOptions(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid token")
@@ -583,10 +713,12 @@ func (a *API) handleCreateGitLabSystemHook(w http.ResponseWriter, r *http.Reques
 	if base == "" {
 		base = "https://gitlab.com"
 	}
-	if !strings.HasPrefix(base, "https://") {
-		writeError(w, http.StatusBadRequest, "gitlab_url must use https")
+	validated, err := netsafe.ValidateHTTPURL(base, false)
+	if err != nil || !strings.HasPrefix(validated, "https://") {
+		writeError(w, http.StatusBadRequest, "gitlab_url must be a public https URL")
 		return
 	}
+	base = validated
 	pat := strings.TrimSpace(body.Token)
 	if pat == "" {
 		writeError(w, http.StatusBadRequest, "token required")
@@ -613,7 +745,7 @@ func (a *API) handleCreateGitLabSystemHook(w http.ResponseWriter, r *http.Reques
 	}
 	req.Header.Set("PRIVATE-TOKEN", pat)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	res, err := a.gitlabHTTPClient(r.Context()).Do(req)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -646,6 +778,9 @@ func (a *API) handleCreateGitLabSystemHook(w http.ResponseWriter, r *http.Reques
 }
 
 func (a *API) handleListGitLabSystemHooks(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	list, err := a.Store.ListGitLabSystemHooks(r.Context(), currentTeamID(r))
 	if err != nil {
 		mapStoreErr(w, err)
@@ -669,7 +804,7 @@ func (a *API) handleDeleteGitLabSystemHook(w http.ResponseWriter, r *http.Reques
 			req, err := http.NewRequestWithContext(r.Context(), http.MethodDelete, hook.GitLabURL+"/api/v4/hooks/"+fmt.Sprint(*hook.HookID), nil)
 			if err == nil {
 				req.Header.Set("PRIVATE-TOKEN", pat)
-				res, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+				res, err := a.gitlabHTTPClient(r.Context()).Do(req)
 				if err == nil {
 					res.Body.Close()
 				}
@@ -713,7 +848,7 @@ func (a *API) handleGitLabSystemHook(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(body, &probe)
 	if probe.Project.PathWithNamespace == "" && probe.Project.ID != 0 && enc != "" {
 		if pat, err := a.Store.Box.DecryptString(enc); err == nil {
-			if path := gitlabProjectPath(r.Context(), hook.GitLabURL, pat, probe.Project.ID); path != "" {
+			if path := a.gitlabProjectPath(r.Context(), hook.GitLabURL, pat, probe.Project.ID); path != "" {
 				var doc map[string]any
 				if json.Unmarshal(body, &doc) == nil {
 					proj, _ := doc["project"].(map[string]any)
@@ -745,6 +880,11 @@ func (a *API) handleGitLabSystemHook(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
+		// ApplicationsForRepo matches by substring; require an exact repo
+		// match so a lookalike project path cannot trigger another app.
+		if !git.RepoNamesMatch(app.GitRepository, event.RepoFullName) {
+			continue
+		}
 		results = append(results, a.processWebhookEvent(r.Context(), app, event))
 	}
 	if results == nil {
@@ -753,13 +893,25 @@ func (a *API) handleGitLabSystemHook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
-func gitlabProjectPath(ctx context.Context, base, token string, id int) string {
+// gitlabHTTPClient refuses private/loopback/metadata destinations at dial
+// time (instance allowlist aside), so a team admin cannot SSRF internal
+// services or leak the GitLab PAT through a redirect to one.
+func (a *API) gitlabHTTPClient(ctx context.Context) *http.Client {
+	policy := notify.URLPolicy{}
+	if st, err := a.Store.GetInstanceSettings(ctx); err == nil {
+		policy.AllowLocalhost = st.WebhookAllowLocalhost
+		policy.AllowedHosts = notify.ParseAllowedHosts(st.WebhookAllowedInternalHosts)
+	}
+	return notify.Client(policy)
+}
+
+func (a *API) gitlabProjectPath(ctx context.Context, base, token string, id int) string {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/api/v4/projects/"+fmt.Sprint(id), nil)
 	if err != nil {
 		return ""
 	}
 	req.Header.Set("PRIVATE-TOKEN", token)
-	res, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	res, err := a.gitlabHTTPClient(ctx).Do(req)
 	if err != nil {
 		return ""
 	}
@@ -818,8 +970,7 @@ func (a *API) handlePasskeysEnabled(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handlePutPasskeysEnabled(w http.ResponseWriter, r *http.Request) {
-	if !isTeamAdmin(r) {
-		writeError(w, http.StatusForbidden, "admin or owner role required")
+	if !a.requireInstanceAdmin(w, r) {
 		return
 	}
 	var body struct {
@@ -1057,13 +1208,14 @@ func (a *API) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "2fa_required", "challenge_id": challenge.ID})
 		return
 	}
-	token, teams, err := a.issueSession(w, r, full)
+	_, teams, err := a.issueSession(w, r, full)
 	if err != nil {
 		mapStoreErr(w, err)
 		return
 	}
 	a.recordAuth(r, full, full.Email, "login", "Signed in with a passkey", http.StatusOK)
-	writeJSON(w, http.StatusOK, map[string]any{"user": full, "team": teams[0], "teams": teams, "token": token})
+	// Session token travels only in the HttpOnly cookie, never in the body.
+	writeJSON(w, http.StatusOK, map[string]any{"user": full, "team": teams[0], "teams": teams})
 }
 
 func (a *API) handleRenamePasskey(w http.ResponseWriter, r *http.Request) {

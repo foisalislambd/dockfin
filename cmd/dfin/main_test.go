@@ -163,3 +163,19 @@ type discard struct{}
 func (discard) Write(p []byte) (int, error) { return len(p), nil }
 
 func ioDiscard() discard { return discard{} }
+
+func TestEscapePathAndBoolFlags(t *testing.T) {
+	if got := escapePath("/api/v1/applications/../../admin?x=1"); got != "/api/v1/applications/%2E%2E/%2E%2E/admin?x=1" {
+		t.Fatalf("escapePath = %q", got)
+	}
+	pos, flags := splitFlags([]string{"--force", "app-1"})
+	if pos != "app-1" || flags["force"] != "true" {
+		t.Fatalf("bool flag swallowed positional: pos=%q flags=%v", pos, flags)
+	}
+	if _, ok := parseBoolFlag("maybe"); ok {
+		t.Fatal("parseBoolFlag accepted garbage")
+	}
+	if atoiFlag("99999999999999999999") != 0 {
+		t.Fatal("atoiFlag overflowed instead of rejecting")
+	}
+}

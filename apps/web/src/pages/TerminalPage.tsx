@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { ServerTerminal } from '../components/Terminal'
 import { PageSkeleton } from '../components/ui/Skeleton'
 import { LAST_TERM_SERVER_KEY, api } from '../lib/api'
+import { storageGet, storageSet } from '../lib/storage'
 
 export function TerminalPickerPage() {
   const servers = useQuery({ queryKey: ['servers'], queryFn: api.servers })
@@ -21,7 +22,7 @@ export function TerminalPickerPage() {
     }
     setServerId((cur) => {
       if (cur && usable.some((s) => s.id === cur)) return cur
-      const saved = localStorage.getItem(LAST_TERM_SERVER_KEY) || ''
+      const saved = storageGet(LAST_TERM_SERVER_KEY) || ''
       if (saved && usable.some((s) => s.id === saved)) return saved
       return usable[0].id
     })
@@ -31,7 +32,7 @@ export function TerminalPickerPage() {
 
   const pick = (id: string) => {
     setServerId(id)
-    localStorage.setItem(LAST_TERM_SERVER_KEY, id)
+    storageSet(LAST_TERM_SERVER_KEY, id)
   }
 
   if (servers.isLoading) return <PageSkeleton cards={1} />

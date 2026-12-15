@@ -44,8 +44,11 @@ func TestTraefikBasicAuthAndCustomLabels(t *testing.T) {
 	if TraefikWWWRedirectLabels("", "www", true) != nil || TraefikWWWRedirectLabels("app", "sideways", false) != nil {
 		t.Fatal("bad redirect mode")
 	}
+	// Routing-defining labels (routers/services/middlewares, caddy.*) are
+	// dropped so a custom label cannot hijack another tenant's domain or
+	// strip basic auth; other labels pass through.
 	parsed := ParseCustomLabels(" # comment\ntraefik.enable=true, traefik.http.middlewares.x.compress=true\n\nnoequals\n  a=b  ")
-	if strings.Join(parsed, "|") != "traefik.enable=true|traefik.http.middlewares.x.compress=true|a=b" {
+	if strings.Join(parsed, "|") != "traefik.enable=true|a=b" {
 		t.Fatalf("%#v", parsed)
 	}
 	if ParseCustomLabels("") != nil || ParseCustomLabels("# only") != nil {

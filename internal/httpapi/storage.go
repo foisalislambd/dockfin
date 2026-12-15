@@ -32,6 +32,11 @@ func (a *API) handleListS3Storages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleCreateS3Storage(w http.ResponseWriter, r *http.Request) {
+	// Backup destinations are credential stores; a member-created bucket
+	// is the exfiltration half of scheduled-backup abuse.
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	var body struct {
 		Name      string `json:"name"`
 		Endpoint  string `json:"endpoint"`
@@ -92,6 +97,9 @@ func (a *API) handleGetS3Storage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleDeleteS3Storage(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "storageID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -110,7 +118,38 @@ func (a *API) handleListScheduledBackups(w http.ResponseWriter, r *http.Request)
 		mapStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"scheduled_backups": list})
+	filtered := make([]store.ScheduledBackup, 0, len(list))
+	for _, b := range list {
+		if a.requireResourceAccess(r, b.ResourceType, b.ResourceID, false, false) == nil {
+			filtered = append(filtered, b)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"scheduled_backups": filtered})
+}
+
+// validBackupFrequency requires a 5-field cron expression that cannot
+// fire more often than hourly (minute field a single number), so a
+// backup schedule cannot be turned into a dump/upload flood.
+func validBackupFrequency(freq string) bool {
+	freq = strings.TrimSpace(freq)
+	if freq == "" {
+		return true // store default
+	}
+	fields := strings.Fields(freq)
+	if len(fields) != 5 {
+		return false
+	}
+	minute := fields[0]
+	if minute == "" {
+		return false
+	}
+	for _, c := range minute {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(minute)
+	return err == nil && n >= 0 && n <= 59
 }
 
 func (a *API) handleCreateScheduledBackup(w http.ResponseWriter, r *http.Request) {
@@ -151,6 +190,20 @@ func (a *API) handleCreateScheduledBackup(w http.ResponseWriter, r *http.Request
 		}
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported resource_type")
+		return
+	}
+	// Scheduling backups of a resource (potentially to an external
+	// bucket) requires a manage grant on that resource.
+	if err := a.requireManageAccess(r, body.ResourceType, rid); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if !validBackupFrequency(body.Frequency) {
+		writeError(w, http.StatusBadRequest, "frequency must be a 5-field cron expression firing at most hourly")
+		return
+	}
+	if body.Retention < 0 || body.Retention > 1000 {
+		writeError(w, http.StatusBadRequest, "retention must be between 0 and 1000")
 		return
 	}
 	storageIDs, err := a.backupDestinationIDs(r.Context(), teamID, body.S3StorageID, body.S3StorageIDs)
@@ -202,6 +255,23 @@ func (a *API) handlePatchScheduledBackup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	teamID := currentTeamID(r)
+	existing, err := a.Store.GetScheduledBackup(r.Context(), teamID, id)
+	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if err := a.requireManageAccess(r, existing.ResourceType, existing.ResourceID); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if body.Frequency != nil && !validBackupFrequency(*body.Frequency) {
+		writeError(w, http.StatusBadRequest, "frequency must be a 5-field cron expression firing at most hourly")
+		return
+	}
+	if body.Retention != nil && (*body.Retention < 0 || *body.Retention > 1000) {
+		writeError(w, http.StatusBadRequest, "retention must be between 0 and 1000")
+		return
+	}
 	in := store.UpdateScheduledBackupInput{
 		Frequency: body.Frequency,
 		Retention: body.Retention,
@@ -277,6 +347,15 @@ func (a *API) handleDeleteScheduledBackup(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	existing, err := a.Store.GetScheduledBackup(r.Context(), currentTeamID(r), id)
+	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if err := a.requireManageAccess(r, existing.ResourceType, existing.ResourceID); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	if err := a.Store.DeleteScheduledBackup(r.Context(), currentTeamID(r), id); err != nil {
 		mapStoreErr(w, err)
 		return
@@ -313,6 +392,10 @@ func (a *API) handleRunDatabaseBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	teamID := currentTeamID(r)
+	if err := a.requireManageAccess(r, "database", id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	db, err := a.Store.GetDatabase(r.Context(), teamID, id)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -382,6 +465,11 @@ func (a *API) handleRestoreDatabaseBackup(w http.ResponseWriter, r *http.Request
 		return
 	}
 	teamID := currentTeamID(r)
+	// Restoring overwrites production data; manage grant required.
+	if err := a.requireManageAccess(r, "database", id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	db, err := a.Store.GetDatabase(r.Context(), teamID, id)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -471,6 +559,10 @@ func (a *API) handleImportDatabaseBackup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	teamID := currentTeamID(r)
+	if err := a.requireManageAccess(r, "database", id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	db, err := a.Store.GetDatabase(r.Context(), teamID, id)
 	if err != nil {
 		mapStoreErr(w, err)

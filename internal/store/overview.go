@@ -198,8 +198,8 @@ func (s *Store) listRecentDeployments(ctx context.Context, teamID uuid.UUID, lim
 		FROM deployments d
 		LEFT JOIN applications a ON a.id = d.application_id AND a.team_id = d.team_id
 		LEFT JOIN services svc ON svc.id = d.service_id AND svc.team_id = d.team_id
-		LEFT JOIN environments e ON e.id = COALESCE(a.environment_id, svc.environment_id)
-		LEFT JOIN projects p ON p.id = e.project_id
+		LEFT JOIN environments e ON e.id = COALESCE(a.environment_id, svc.environment_id) AND e.team_id = $1
+		LEFT JOIN projects p ON p.id = e.project_id AND p.team_id = $1
 		WHERE d.team_id=$1 AND (d.application_id IS NOT NULL OR d.service_id IS NOT NULL)
 		ORDER BY d.created_at DESC
 		LIMIT $2
@@ -267,8 +267,8 @@ func (s *Store) listFailedLatestDeploys(ctx context.Context, teamID uuid.UUID) (
 		) latest
 		LEFT JOIN applications a ON a.id = latest.application_id AND a.team_id=$1
 		LEFT JOIN services svc ON svc.id = latest.service_id AND svc.team_id=$1
-		LEFT JOIN environments e ON e.id = COALESCE(a.environment_id, svc.environment_id)
-		LEFT JOIN projects p ON p.id = e.project_id
+		LEFT JOIN environments e ON e.id = COALESCE(a.environment_id, svc.environment_id) AND e.team_id = $1
+		LEFT JOIN projects p ON p.id = e.project_id AND p.team_id = $1
 		WHERE latest.status='failed'
 		ORDER BY latest.created_at DESC
 		LIMIT 12
@@ -307,21 +307,21 @@ func (s *Store) listUnhealthyResources(ctx context.Context, teamID uuid.UUID) ([
 			SELECT 'application' AS kind, a.id, a.name, a.status, a.environment_id, e.project_id,
 				e.name AS environment_name, p.name AS project_name
 			FROM applications a
-			JOIN environments e ON e.id = a.environment_id
-			JOIN projects p ON p.id = e.project_id
-			WHERE a.team_id=$1 AND lower(a.status) IN ('failed', 'unhealthy', 'error', 'degraded')
+			JOIN environments e ON e.id = a.environment_id AND e.team_id = a.team_id
+			JOIN projects p ON p.id = e.project_id AND p.team_id = a.team_id
+			WHERE a.team_id=$1 AND a.deleted_at IS NULL AND lower(a.status) IN ('failed', 'unhealthy', 'error', 'degraded')
 			UNION ALL
 			SELECT 'database', d.id, d.name, d.status, d.environment_id, e.project_id, e.name, p.name
 			FROM databases d
-			JOIN environments e ON e.id = d.environment_id
-			JOIN projects p ON p.id = e.project_id
-			WHERE d.team_id=$1 AND lower(d.status) IN ('failed', 'unhealthy', 'error', 'degraded')
+			JOIN environments e ON e.id = d.environment_id AND e.team_id = d.team_id
+			JOIN projects p ON p.id = e.project_id AND p.team_id = d.team_id
+			WHERE d.team_id=$1 AND d.deleted_at IS NULL AND lower(d.status) IN ('failed', 'unhealthy', 'error', 'degraded')
 			UNION ALL
 			SELECT 'service', svc.id, svc.name, svc.status, svc.environment_id, e.project_id, e.name, p.name
 			FROM services svc
-			JOIN environments e ON e.id = svc.environment_id
-			JOIN projects p ON p.id = e.project_id
-			WHERE svc.team_id=$1 AND lower(svc.status) IN ('failed', 'unhealthy', 'error', 'degraded')
+			JOIN environments e ON e.id = svc.environment_id AND e.team_id = svc.team_id
+			JOIN projects p ON p.id = e.project_id AND p.team_id = svc.team_id
+			WHERE svc.team_id=$1 AND svc.deleted_at IS NULL AND lower(svc.status) IN ('failed', 'unhealthy', 'error', 'degraded')
 		) resources
 		LIMIT 12
 	`, teamID)
@@ -354,8 +354,8 @@ func (s *Store) listFailedBackups(ctx context.Context, teamID uuid.UUID) ([]Atte
 		LEFT JOIN applications a ON b.resource_type='application' AND a.id=b.resource_id AND a.team_id=b.team_id
 		LEFT JOIN databases d ON b.resource_type='database' AND d.id=b.resource_id AND d.team_id=b.team_id
 		LEFT JOIN services svc ON b.resource_type='service' AND svc.id=b.resource_id AND svc.team_id=b.team_id
-		LEFT JOIN environments e ON e.id = COALESCE(a.environment_id, d.environment_id, svc.environment_id)
-		LEFT JOIN projects p ON p.id = e.project_id
+		LEFT JOIN environments e ON e.id = COALESCE(a.environment_id, d.environment_id, svc.environment_id) AND e.team_id = $1
+		LEFT JOIN projects p ON p.id = e.project_id AND p.team_id = $1
 		WHERE b.team_id=$1 AND b.status='failed' AND b.started_at > NOW() - INTERVAL '14 days'
 		ORDER BY b.started_at DESC
 		LIMIT 8
@@ -387,9 +387,10 @@ func (s *Store) listFrozenEnvironments(ctx context.Context, teamID uuid.UUID) ([
 	rows, err := s.Pool.Query(ctx, `
 		SELECT e.id, e.name, e.project_id, p.name, e.deploy_freeze_reason, e.deploy_frozen_at
 		FROM environments e
-		JOIN projects p ON p.id = e.project_id
+		JOIN projects p ON p.id = e.project_id AND p.team_id = e.team_id
 		WHERE e.team_id=$1 AND e.deploy_frozen
 		ORDER BY e.deploy_frozen_at DESC NULLS LAST, e.name
+		LIMIT 50
 	`, teamID)
 	if err != nil {
 		return nil, err

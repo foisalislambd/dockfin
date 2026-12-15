@@ -27,6 +27,7 @@ export function ServerTerminal({
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
+  const connectGenRef = useRef(0)
   const [status, setStatus] = useState<'idle' | 'connecting' | 'open' | 'closed'>('idle')
   const [error, setError] = useState('')
   const [container, setContainer] = useState(defaultContainer)
@@ -37,6 +38,7 @@ export function ServerTerminal({
   }, [defaultContainer, serverId])
 
   const disconnect = () => {
+    connectGenRef.current++
     wsRef.current?.close()
     wsRef.current = null
     termRef.current?.dispose()
@@ -57,17 +59,21 @@ export function ServerTerminal({
   }
 
   const connect = async () => {
+    if (status === 'connecting') return
     setError('')
     disconnect()
+    const gen = connectGenRef.current
     setStatus('connecting')
     try {
       const { session_id } = await api.createTerminal(serverId, container || undefined, attach && Boolean(container))
-      if (!hostRef.current) return
+      // User disconnected / switched server / unmounted while the session was
+      // being created — do not open an orphan shell nobody can close.
+      if (!hostRef.current || gen !== connectGenRef.current) return
 
       const compact = typeof window !== 'undefined' && window.matchMedia('(max-width: 639px)').matches
       const term = new Terminal({
         cursorBlink: true,
-        fontFamily: 'Geist Mono, ui-monospace, SFMono-Regular, Menlo, monospace',
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
         fontSize: compact ? 12 : 13,
         lineHeight: 1.25,
         theme: {
@@ -85,7 +91,7 @@ export function ServerTerminal({
       fitRef.current = fit
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/terminal/ws/${session_id}`)
+      const ws = new WebSocket(`${proto}//${window.location.host}/api/v1/terminal/ws/${encodeURIComponent(session_id)}`)
       wsRef.current = ws
 
       ws.onopen = () => {
@@ -101,8 +107,12 @@ export function ServerTerminal({
           term.write(String(ev.data))
         }
       }
-      ws.onerror = () => setError('WebSocket error')
-      ws.onclose = () => setStatus('closed')
+      ws.onerror = () => {
+        if (wsRef.current === ws) setError('WebSocket error')
+      }
+      ws.onclose = () => {
+        if (wsRef.current === ws) setStatus('closed')
+      }
 
       term.onData((data) => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -196,7 +206,7 @@ export function ServerTerminal({
         {status === 'open' ? (
           <Btn onClick={disconnect}>Disconnect</Btn>
         ) : (
-          <Btn primary onClick={() => void connect()} disabled={hideHostShell && !container}>
+          <Btn primary onClick={() => void connect()} disabled={(hideHostShell && !container) || status === 'connecting'}>
             {status === 'connecting' ? 'Connecting…' : 'Connect'}
           </Btn>
         )}

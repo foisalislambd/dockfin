@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight, type LucideIcon } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
+import { storageGet, storageSet } from '../lib/storage'
 
 const RESOURCE_NAV_KEY = 'dockfin.resourceNavOpen'
 
@@ -35,7 +36,7 @@ export function ConfigSideNav<T extends string>({
 }) {
   const [open, setOpen] = useState(() => {
     try {
-      return localStorage.getItem(RESOURCE_NAV_KEY) !== '0'
+      return storageGet(RESOURCE_NAV_KEY) !== '0'
     } catch {
       return true
     }
@@ -46,7 +47,7 @@ export function ConfigSideNav<T extends string>({
     setOpen((current) => {
       const next = !current
       try {
-        localStorage.setItem(RESOURCE_NAV_KEY, next ? '1' : '0')
+        storageSet(RESOURCE_NAV_KEY, next ? '1' : '0')
       } catch {
         /* ignore private-mode storage failures */
       }

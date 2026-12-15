@@ -112,6 +112,12 @@ func (p *Pipeline) repairAppFQDN(ctx context.Context, req *Request) {
 }
 
 func (p *Pipeline) Run(ctx context.Context, req Request) error {
+	if req.App == nil || req.Server == nil || req.Destination == nil {
+		return fmt.Errorf("application, server and destination are required")
+	}
+	if p.SSH == nil {
+		return fmt.Errorf("ssh pool unavailable")
+	}
 	if err := p.checkCancelled(ctx, req.DeploymentID); err != nil {
 		return err
 	}
@@ -142,9 +148,13 @@ func (p *Pipeline) Run(ctx context.Context, req Request) error {
 	}
 
 	p.log("prepare", "Ensuring data directories")
-	_ = sshx.EnsureDataDirs(deployClient)
+	if err := sshx.EnsureDataDirs(deployClient); err != nil {
+		return fmt.Errorf("data directories: %w", err)
+	}
 	if buildClient != deployClient {
-		_ = sshx.EnsureDataDirs(buildClient)
+		if err := sshx.EnsureDataDirs(buildClient); err != nil {
+			return fmt.Errorf("build server data directories: %w", err)
+		}
 	}
 
 	p.log("prepare", fmt.Sprintf("Ensuring Docker network %q", req.Destination.Network))
@@ -209,12 +219,12 @@ func (p *Pipeline) ensureDestinationNetwork(client *ssh.Client, dest *store.Dest
 	return sshx.EnsureNetwork(client, dest.Network)
 }
 
-func (p *Pipeline) transferIfNeeded(buildClient, deployClient *ssh.Client, req Request, imageTag string) error {
+func (p *Pipeline) transferIfNeeded(ctx context.Context, buildClient, deployClient *ssh.Client, req Request, imageTag string) error {
 	if req.BuildServer == nil || req.BuildServer.ID == req.Server.ID {
 		return nil
 	}
 	p.log("transfer", "Transferring image to deploy server…")
-	if err := TransferImage(buildClient, deployClient, imageTag); err != nil {
+	if err := TransferImageContext(ctx, buildClient, deployClient, imageTag); err != nil {
 		return fmt.Errorf("image transfer: %w", err)
 	}
 	p.log("transfer", "Image transfer complete")
@@ -267,7 +277,9 @@ func (p *Pipeline) fanOutAdditionalDestinations(ctx context.Context, primaryClie
 		if err != nil {
 			return fmt.Errorf("additional destination ssh: %w", err)
 		}
-		_ = sshx.EnsureDataDirs(client)
+		if err := sshx.EnsureDataDirs(client); err != nil {
+			return fmt.Errorf("additional destination data directories: %w", err)
+		}
 		if err := p.ensureDestinationNetwork(client, dest); err != nil {
 			return fmt.Errorf("additional destination network: %w", err)
 		}
@@ -287,7 +299,7 @@ func (p *Pipeline) fanOutAdditionalDestinations(ctx context.Context, primaryClie
 		if strings.TrimSpace(image) == "" {
 			return fmt.Errorf("additional destination %s: no image to transfer", destID)
 		}
-		if err := TransferImage(primaryClient, client, image); err != nil {
+		if err := TransferImageContext(ctx, primaryClient, client, image); err != nil {
 			return fmt.Errorf("additional destination %s transfer: %w", destID, err)
 		}
 		name := containerNameFor(alt)
@@ -319,9 +331,14 @@ func (p *Pipeline) runtimeEnvArgs(ctx context.Context, req Request) ([]string, e
 	if p.Store == nil {
 		return nil, nil
 	}
+	if req.App == nil {
+		return nil, fmt.Errorf("application is required")
+	}
 	var projectID, envID, serverID *uuid.UUID
 	envID = &req.App.EnvironmentID
-	serverID = &req.Destination.ServerID
+	if req.Destination != nil {
+		serverID = &req.Destination.ServerID
+	}
 	if env, err := p.Store.GetEnvironment(ctx, req.TeamID, req.App.EnvironmentID); err == nil {
 		projectID = &env.ProjectID
 	}
@@ -338,72 +355,129 @@ func (p *Pipeline) runtimeEnvArgs(ctx context.Context, req Request) ([]string, e
 	if len(m) == 0 {
 		return nil, nil
 	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if !validEnvKey(k) {
+			return nil, fmt.Errorf("invalid environment variable name %q", k)
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	args := make([]string, 0, len(m)*2)
-	for k, v := range m {
-		args = append(args, "-e", k+"="+v)
+	for _, k := range keys {
+		args = append(args, "-e", k+"="+m[k])
 	}
 	return args, nil
 }
 
+var (
+	memoryLimitRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?[bkmgBKMG]?$`)
+	cpuLimitRe    = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+	envKeyRe      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]*$`)
+)
+
+func validEnvKey(k string) bool { return envKeyRe.MatchString(k) }
+
 func (p *Pipeline) limitArgs(app *store.Application) []string {
+	if app == nil {
+		return nil
+	}
 	var args []string
 	if mem := strings.TrimSpace(app.LimitsMemory); mem != "" && mem != "0" {
-		args = append(args, "--memory", mem)
+		if memoryLimitRe.MatchString(mem) {
+			args = append(args, "--memory", mem)
+		} else {
+			p.log("run", "Warning: ignoring invalid memory limit "+mem)
+		}
 	}
 	if cpus := strings.TrimSpace(app.LimitsCpus); cpus != "" && cpus != "0" {
-		args = append(args, "--cpus", cpus)
+		if cpuLimitRe.MatchString(cpus) {
+			args = append(args, "--cpus", cpus)
+		} else {
+			p.log("run", "Warning: ignoring invalid CPU limit "+cpus)
+		}
 	}
 	return args
 }
 
+// proxyLabelArgs is the error-swallowing wrapper kept for tests/callers that
+// cannot fail; deploy paths use proxyLabelArgsE so a configured basic-auth
+// that cannot be rendered fails the deploy instead of silently deploying
+// the app without authentication.
 func (p *Pipeline) proxyLabelArgs(app *store.Application, proxyType string) []string {
-	if app.FQDN == "" {
+	args, err := p.proxyLabelArgsE(app, proxyType)
+	if err != nil {
+		p.log("run", "Warning: proxy labels: "+err.Error())
 		return nil
+	}
+	return args
+}
+
+func (p *Pipeline) proxyLabelArgsE(app *store.Application, proxyType string) ([]string, error) {
+	if app == nil || app.FQDN == "" {
+		return nil, nil
 	}
 	host := firstHost(app.FQDN)
 	port := firstPort(app.PortsExposes)
+	// Router/service/middleware names must be unique per application, not
+	// just per display name: two apps called "web" (possibly different
+	// tenants on one server) otherwise share one Traefik router and traffic
+	// for one domain can land on the other app. Compose deploys already
+	// suffix the id; match that here.
+	routerName := app.Name
+	if app.ID != uuid.Nil {
+		routerName = app.Name + "-" + app.ID.String()[:8]
+	}
+	authUser := strings.TrimSpace(app.HTTPBasicAuthUsername)
+	authConfigured := authUser != "" && strings.TrimSpace(app.HTTPBasicAuthPasswordEnc) != ""
+	var authPlain string
+	if authConfigured {
+		if strings.ContainsAny(authUser, " \t\r\n:,") {
+			return nil, fmt.Errorf("invalid basic auth username")
+		}
+		if p.Store == nil {
+			return nil, fmt.Errorf("basic auth is configured but the store is unavailable")
+		}
+		plain, err := p.Store.Box.DecryptString(app.HTTPBasicAuthPasswordEnc)
+		if err != nil || plain == "" {
+			return nil, fmt.Errorf("basic auth password cannot be decrypted; refusing to deploy without authentication")
+		}
+		authPlain = plain
+	}
 	var labels []string
 	switch strings.ToLower(proxyType) {
 	case "caddy":
-		// Auto SSL for custom domains; never for magic free domains.
-		labels = proxy.CaddyLabels(app.Name, host, port, proxy.WantAutoHTTPS(app.FQDN) || (app.IsForceHTTPS && !proxy.IsMagicDomainHost(host)))
-		if user := strings.TrimSpace(app.HTTPBasicAuthUsername); user != "" && strings.TrimSpace(app.HTTPBasicAuthPasswordEnc) != "" {
-			if p.Store != nil {
-				if plain, err := p.Store.Box.DecryptString(app.HTTPBasicAuthPasswordEnc); err == nil && plain != "" {
-					labels = append(labels, fmt.Sprintf("caddy.basicauth=%s %s", user, plain))
-				}
+		// Auto SSL for custom domains; never for magic free domains. All
+		// domains in the list get a site, not just the first.
+		labels = proxy.CaddyLabels(routerName, app.FQDN, port, proxy.WantAutoHTTPS(app.FQDN) || (app.IsForceHTTPS && !proxy.IsMagicDomainHost(host)))
+		if authConfigured {
+			// caddy basicauth takes a bcrypt hash; the plaintext must never
+			// land in a docker label (visible via docker inspect).
+			hash, err := bcrypt.GenerateFromPassword([]byte(authPlain), bcrypt.DefaultCost)
+			if err != nil {
+				return nil, fmt.Errorf("hash basic auth password: %w", err)
 			}
+			labels = append(labels, fmt.Sprintf("caddy.basicauth=%s %s", authUser, string(hash)))
 		}
 		if redir := strings.ToLower(strings.TrimSpace(app.Redirect)); (redir == "www" || redir == "non-www") && !proxy.IsMagicDomainHost(host) {
-			labels = append(labels, proxy.CaddyWWWRedirectLabels(app.Name, host, redir, app.RedirectPermanent)...)
+			labels = append(labels, proxy.CaddyWWWRedirectLabels(routerName, host, redir, app.RedirectPermanent)...)
 		}
 	case "none":
-		return nil
+		return nil, nil
 	default:
 		// Auto Let's Encrypt for custom domains; magic sslip/nip stay HTTP-only.
 		forceHTTPS := app.IsForceHTTPS
-		labels = proxy.TraefikLabelsHTTPS(app.Name, app.FQDN, port, forceHTTPS)
-		var middlewares []string
-		if user := strings.TrimSpace(app.HTTPBasicAuthUsername); user != "" && strings.TrimSpace(app.HTTPBasicAuthPasswordEnc) != "" {
-			if p.Store != nil {
-				if plain, err := p.Store.Box.DecryptString(app.HTTPBasicAuthPasswordEnc); err == nil && plain != "" {
-					hash := htpasswdBcrypt(user, plain)
-					authLabels := proxy.TraefikBasicAuthLabels(app.Name, hash)
-					for _, l := range authLabels {
-						if strings.Contains(l, ".middlewares=") {
-							if i := strings.IndexByte(l, '='); i > 0 {
-								middlewares = append(middlewares, l[i+1:])
-							}
-							continue
-						}
-						labels = append(labels, l)
-					}
-				}
-			}
+		labels = proxy.TraefikLabelsHTTPS(routerName, app.FQDN, port, forceHTTPS)
+		if labels == nil {
+			return nil, fmt.Errorf("no valid domain/port for proxy routing (fqdn=%q port=%q)", app.FQDN, port)
 		}
-		if redir := strings.ToLower(strings.TrimSpace(app.Redirect)); (redir == "www" || redir == "non-www") && !proxy.IsMagicDomainHost(host) {
-			wwwLabels := proxy.TraefikWWWRedirectLabels(app.Name, redir, app.RedirectPermanent)
-			for _, l := range wwwLabels {
+		var middlewares []string
+		if authConfigured {
+			hash := htpasswdBcrypt(authUser, authPlain)
+			if hash == "" {
+				return nil, fmt.Errorf("hash basic auth password failed; refusing to deploy without authentication")
+			}
+			for _, l := range proxy.TraefikBasicAuthLabels(routerName, hash) {
 				if strings.Contains(l, ".middlewares=") {
 					if i := strings.IndexByte(l, '='); i > 0 {
 						middlewares = append(middlewares, l[i+1:])
@@ -413,32 +487,41 @@ func (p *Pipeline) proxyLabelArgs(app *store.Application, proxyType string) []st
 				labels = append(labels, l)
 			}
 		}
+		if redir := strings.ToLower(strings.TrimSpace(app.Redirect)); (redir == "www" || redir == "non-www") && !proxy.IsMagicDomainHost(host) {
+			for _, l := range proxy.TraefikWWWRedirectLabels(routerName, redir, app.RedirectPermanent) {
+				if strings.Contains(l, ".middlewares=") {
+					if i := strings.IndexByte(l, '='); i > 0 {
+						middlewares = append(middlewares, l[i+1:])
+					}
+					continue
+				}
+				labels = append(labels, l)
+			}
+		}
+		router := sanitizeProxyRouter(routerName)
 		if len(middlewares) > 0 {
-			router := sanitizeProxyRouter(app.Name)
 			labels = append(labels, fmt.Sprintf("traefik.http.routers.%s.middlewares=%s", router, strings.Join(middlewares, ",")))
 		}
-		router := sanitizeProxyRouter(app.Name)
 		if app.IsGzipEnabled {
 			gzipMW := router + "-gzip"
 			labels = append(labels, fmt.Sprintf("traefik.http.middlewares.%s.compress=true", gzipMW))
 			labels = appendTraefikMiddleware(labels, router, gzipMW)
 		}
 		if app.IsStripPrefixEnabled {
-			if path := pathPrefixFromFQDN(app.FQDN); path != "" && path != "/" {
+			if path := pathPrefixFromFQDN(app.FQDN); path != "" && path != "/" &&
+				!strings.ContainsAny(path, ", \t\r\n`") {
 				stripMW := router + "-stripprefix"
 				labels = append(labels, fmt.Sprintf("traefik.http.middlewares.%s.stripprefix.prefixes=%s", stripMW, path))
 				labels = appendTraefikMiddleware(labels, router, stripMW)
 			}
 		}
 	}
-	for _, l := range proxy.ParseCustomLabels(app.CustomLabels) {
-		labels = append(labels, l)
-	}
+	labels = append(labels, proxy.ParseCustomLabels(app.CustomLabels)...)
 	var args []string
 	for _, l := range labels {
 		args = append(args, "-l", l)
 	}
-	return args
+	return args, nil
 }
 
 func sanitizeProxyRouter(s string) string {
@@ -451,38 +534,68 @@ func sanitizeProxyRouter(s string) string {
 			b.WriteByte('-')
 		}
 	}
-	return b.String()
+	return strings.Trim(b.String(), "-")
 }
 
 // proxyLabelArgsReq uses preview FQDN / unique router name when PullRequestID > 0
 // so preview deploys never overwrite production Traefik routes or containers.
 func (p *Pipeline) proxyLabelArgsReq(req Request) []string {
+	args, err := p.proxyLabelArgsReqE(req)
+	if err != nil {
+		p.log("run", "Warning: proxy labels: "+err.Error())
+		return nil
+	}
+	return args
+}
+
+func (p *Pipeline) proxyLabelArgsReqE(req Request) ([]string, error) {
+	if req.App == nil {
+		return nil, fmt.Errorf("application is required")
+	}
 	app := *req.App
 	if req.PullRequestID > 0 {
 		// Never reuse production FQDN on a preview container (would steal Traefik Host rules).
 		app.FQDN = strings.TrimSpace(req.PreviewFQDN)
 		app.Name = fmt.Sprintf("%s-pr-%d", req.App.Name, req.PullRequestID)
 	}
-	return p.proxyLabelArgs(&app, req.Server.ProxyType)
+	proxyType := ""
+	if req.Server != nil {
+		proxyType = req.Server.ProxyType
+	}
+	return p.proxyLabelArgsE(&app, proxyType)
 }
 
 func (p *Pipeline) waitHealthy(client *ssh.Client, name string, app *store.Application) error {
 	if !app.HealthCheckEnabled {
 		return nil
 	}
+	// Cap every knob: an unbounded retries×interval can pin a deploy worker
+	// (and the app's deploy queue) for days.
 	retries := app.HealthCheckRetries
 	if retries <= 0 {
 		retries = 10
+	}
+	if retries > 100 {
+		retries = 100
 	}
 	interval := app.HealthCheckInterval
 	if interval <= 0 {
 		interval = 5
 	}
+	if interval > 300 {
+		interval = 300
+	}
 	timeout := app.HealthCheckTimeout
 	if timeout <= 0 {
 		timeout = 5
 	}
+	if timeout > 120 {
+		timeout = 120
+	}
 	startPeriod := app.HealthCheckStartPeriod
+	if startPeriod > 3600 {
+		startPeriod = 3600
+	}
 	if startPeriod > 0 {
 		p.log("healthcheck", fmt.Sprintf("Waiting %ds before health checks (start period)", startPeriod))
 		time.Sleep(time.Duration(startPeriod) * time.Second)
@@ -612,7 +725,7 @@ func httpHealthProbe(client *ssh.Client, container, method, scheme, host, port, 
 	if host == "" {
 		host = "localhost"
 	}
-	if strings.ContainsAny(host, " \t\n\r\"'`$;&|<>(){}") {
+	if !validHealthHost(host) {
 		return 0, "", fmt.Errorf("invalid health check host")
 	}
 	if !regexp.MustCompile(`^[0-9]{1,5}$`).MatchString(port) {
@@ -631,8 +744,8 @@ func httpHealthProbe(client *ssh.Client, container, method, scheme, host, port, 
 	url := fmt.Sprintf("%s://%s:%s%s", scheme, host, port, path)
 	timeout := fmt.Sprintf("%d", timeoutSec)
 	out, _, err := sshx.RunArgs(client, "docker", "exec", container, "sh", "-lc",
-		fmt.Sprintf(`if command -v curl >/dev/null 2>&1; then body=$(mktemp); code=$(curl -s -o "$body" -w '%%{http_code}' -X %s --max-time %s %q); cat "$body"; echo "___DOCKFIN_HC___$code"; rm -f "$body"; elif command -v wget >/dev/null 2>&1; then wget -q -O - --timeout=%s %q 2>/dev/null; echo "___DOCKFIN_HC___200"; else echo NOCLIENT; fi`,
-			method, timeout, url, timeout, url))
+		fmt.Sprintf(`if command -v curl >/dev/null 2>&1; then body=$(mktemp); code=$(curl -s -o "$body" -w '%%{http_code}' -X %s --max-time %s %q); cat "$body"; echo "___DOCKFIN_HC___$code"; rm -f "$body"; elif command -v wget >/dev/null 2>&1; then if [ %q = HEAD ]; then wget -q --spider --timeout=%s %q 2>/dev/null; else wget -q -O - --timeout=%s %q 2>/dev/null; fi; if [ $? -eq 0 ]; then echo "___DOCKFIN_HC___200"; else echo "___DOCKFIN_HC___503"; fi; else echo NOCLIENT; fi`,
+			method, timeout, url, method, timeout, url, timeout, url))
 	raw := strings.TrimSpace(out)
 	if raw == "NOCLIENT" || (err != nil && raw == "") {
 		return 0, "", fmt.Errorf("no http client in container")
@@ -657,6 +770,23 @@ func httpHealthProbe(client *ssh.Client, container, method, scheme, host, port, 
 	return code, body, nil
 }
 
+// validHealthHost is a hostname or IP literal only. Anything else (userinfo
+// "x@169.254.169.254", path, fragment) would turn the probe URL into a
+// request to a different target than the one configured.
+func validHealthHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for i, r := range host {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '-' || r == '_'
+		if !ok || (i == 0 && (r == '.' || r == '-')) {
+			return false
+		}
+	}
+	return !strings.Contains(host, "..")
+}
+
 func ValidContainerNameForHealth(name string) bool {
 	if name == "" || len(name) > 128 {
 		return false
@@ -671,15 +801,26 @@ func ValidContainerNameForHealth(name string) bool {
 }
 
 func (p *Pipeline) deployImage(ctx context.Context, client *ssh.Client, req Request) error {
-	image := req.App.DockerRegistryImageName
+	image := strings.TrimSpace(req.App.DockerRegistryImageName)
 	if image == "" {
 		return fmt.Errorf("docker registry image name is required")
 	}
-	tag := req.App.DockerRegistryImageTag
+	tag := strings.TrimSpace(req.App.DockerRegistryImageTag)
 	if tag == "" {
 		tag = "latest"
 	}
-	full := image + ":" + tag
+	if !validImageName(image) {
+		return fmt.Errorf("invalid docker image name %q", image)
+	}
+	full := image
+	if strings.Contains(image, "@") {
+		// Digest-pinned reference: appending :tag would corrupt it.
+	} else {
+		if !validImageTag(tag) {
+			return fmt.Errorf("invalid docker image tag %q", tag)
+		}
+		full = image + ":" + tag
+	}
 	name := containerNameFor(req)
 	workdir := "/data/dockfin/applications/" + req.App.ID.String()
 	if req.PullRequestID > 0 {
@@ -691,7 +832,7 @@ func (p *Pipeline) deployImage(ctx context.Context, client *ssh.Client, req Requ
 	}
 
 	p.log("fetch", "Pulling image "+full)
-	_, errOut, err := sshx.RunArgs(client, "docker", "pull", full)
+	_, errOut, err := sshx.RunArgs(client, "docker", "pull", "--", full)
 	if err != nil {
 		return fmt.Errorf("docker pull: %v %s", err, errOut)
 	}
@@ -722,13 +863,18 @@ func (p *Pipeline) dockerLoginIfNeeded(ctx context.Context, client *ssh.Client, 
 	if server == "" || server == "docker.io" || server == "https://index.docker.io/v1/" {
 		server = ""
 	}
+	if strings.ContainsAny(reg.Username, " \t\r\n") || strings.HasPrefix(reg.Username, "-") ||
+		strings.ContainsAny(server, " \t\r\n") || strings.HasPrefix(server, "-") {
+		return fmt.Errorf("invalid registry username or server")
+	}
 	p.log("fetch", "docker login "+reg.Name)
-	loginCmd := fmt.Sprintf("printf '%%s' %s | docker login -u %s --password-stdin",
-		shellSingleQuote(plain), shellSingleQuote(reg.Username))
+	// Password on stdin, never in the command string: the remote shell's
+	// argv is visible to every user on the host via ps.
+	loginCmd := "docker login -u " + shellSingleQuote(reg.Username) + " --password-stdin"
 	if server != "" {
 		loginCmd += " " + shellSingleQuote(server)
 	}
-	_, errOut, err := sshx.Run(client, loginCmd)
+	_, errOut, err := sshx.RunWithStdin(client, loginCmd, []byte(plain))
 	if err != nil {
 		return fmt.Errorf("docker login: %v %s", err, errOut)
 	}
@@ -818,7 +964,7 @@ func (p *Pipeline) deployDockerfile(ctx context.Context, buildClient, deployClie
 	}
 
 	if p.shouldSkipBuild(buildClient, req, imageTag) {
-		if err := p.transferIfNeeded(buildClient, deployClient, req, imageTag); err != nil {
+		if err := p.transferIfNeeded(ctx, buildClient, deployClient, req, imageTag); err != nil {
 			return err
 		}
 		if err := p.runBuiltImage(ctx, deployClient, req, name, imageTag); err != nil {
@@ -829,7 +975,7 @@ func (p *Pipeline) deployDockerfile(ctx context.Context, buildClient, deployClie
 	}
 
 	p.log("build", "Building image "+imageTag)
-	buildArgs := []string{"docker", "build", "-t", imageTag, "-f", dockerfilePath}
+	buildArgs := []string{"docker", "build", "-t", imageTag, "--label", "dockfin.app=" + req.App.ID.String(), "-f", dockerfilePath}
 	if target := strings.TrimSpace(req.App.DockerfileTargetBuild); target != "" {
 		buildArgs = append(buildArgs, "--target", target)
 	}
@@ -857,8 +1003,16 @@ func (p *Pipeline) deployDockerfile(ctx context.Context, buildClient, deployClie
 		for _, a := range buildArgs[1:] {
 			quoted = append(quoted, shellSingleQuote(a))
 		}
-		buildCmd := strings.Join(secretExports, "\n") + "\nexport DOCKER_BUILDKIT=1\ndocker " + strings.Join(quoted, " ")
-		_, errOut, err = sshx.Run(buildClient, buildCmd)
+		buildCmd := strings.Join(secretExports, "\n") + "\nexport DOCKER_BUILDKIT=1\ndocker " + strings.Join(quoted, " ") + "\n"
+		// Run from a 0600 script file, not a shell -c string: secret exports
+		// in argv are visible to every user on the host via ps.
+		scriptPath := workdir + "/.dockfin-build.sh"
+		if werr := sshx.WriteFile(buildClient, scriptPath, []byte(buildCmd)); werr != nil {
+			return fmt.Errorf("write build script: %w", werr)
+		}
+		_, _, _ = sshx.RunArgs(buildClient, "chmod", "600", scriptPath)
+		_, errOut, err = sshx.RunArgs(buildClient, "sh", scriptPath)
+		_, _, _ = sshx.RunArgs(buildClient, "rm", "-f", scriptPath)
 	} else {
 		_, errOut, err = sshx.RunArgs(buildClient, buildArgs...)
 	}
@@ -866,7 +1020,7 @@ func (p *Pipeline) deployDockerfile(ctx context.Context, buildClient, deployClie
 		return fmt.Errorf("docker build: %v %s", err, errOut)
 	}
 
-	if err := p.transferIfNeeded(buildClient, deployClient, req, imageTag); err != nil {
+	if err := p.transferIfNeeded(ctx, buildClient, deployClient, req, imageTag); err != nil {
 		return err
 	}
 	if err := p.runBuiltImage(ctx, deployClient, req, name, imageTag); err != nil {
@@ -891,7 +1045,7 @@ func (p *Pipeline) dockerBuildtimeEnv(ctx context.Context, req Request) (keys []
 	literal := map[string]bool{}
 	apply := func(previewOnly bool) {
 		for _, v := range vars {
-			if !v.IsBuildtime || v.IsPreview != previewOnly {
+			if !v.IsBuildtime || v.IsPreview != previewOnly || !validEnvKey(v.Key) {
 				continue
 			}
 			if v.Value == "" || strings.ContainsAny(v.Value, "\n\r") {
@@ -906,7 +1060,9 @@ func (p *Pipeline) dockerBuildtimeEnv(ctx context.Context, req Request) (keys []
 		apply(true)
 	}
 	projectID, envID, serverID := p.envScopeIDs(ctx, req)
-	p.Store.ApplySharedRefs(ctx, req.TeamID, projectID, envID, serverID, vals, literal)
+	if err := p.Store.ApplySharedRefsErr(ctx, req.TeamID, projectID, envID, serverID, vals, literal); err != nil {
+		return nil, nil, err
+	}
 	if err := p.Store.ApplyRemoteSecrets(ctx, req.TeamID, "application", req.App.ID, vals, literal); err != nil {
 		return nil, nil, err
 	}
@@ -927,6 +1083,29 @@ func (p *Pipeline) runBuiltImage(ctx context.Context, client *ssh.Client, req Re
 // runWithHealthCutover starts a candidate container without Traefik labels, waits
 // for health, then swaps traffic by replacing the production container. If health
 // fails, the previous container is left running.
+// checkCandidateAlive catches a candidate that crash-loops on boot when the
+// app has no health check configured: without it the cutover would replace a
+// working container with a dead one and still report success.
+func (p *Pipeline) checkCandidateAlive(client *ssh.Client, candidate string, app *store.Application) error {
+	if app != nil && app.HealthCheckEnabled {
+		return nil // waitHealthy covers it
+	}
+	for i := 0; i < 3; i++ {
+		out, _, err := sshx.RunArgs(client, "docker", "inspect", "-f", "{{.State.Status}}", candidate)
+		status := strings.TrimSpace(out)
+		if err == nil && (status == "running" || status == "restarting" || status == "created") {
+			if status == "running" {
+				return nil
+			}
+		} else if err == nil && (status == "exited" || status == "dead") {
+			logs, _, _ := sshx.RunArgs(client, "docker", "logs", "--tail", "20", candidate)
+			return fmt.Errorf("candidate container %s (last logs: %s)", status, strings.TrimSpace(logs))
+		}
+		time.Sleep(time.Second)
+	}
+	return nil
+}
+
 func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client, req Request, name, image string) error {
 	candidate := name + "-new"
 	p.log("run", "Starting candidate container "+candidate)
@@ -956,6 +1135,14 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 		return fmt.Errorf("docker run: %v %s", err, errOut)
 	}
 
+	if err := p.checkCandidateAlive(client, candidate, req.App); err != nil {
+		p.log("run", "Candidate exited immediately — removing it and keeping previous container")
+		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
+		if !oldRunning {
+			return err
+		}
+		return fmt.Errorf("%w (previous container left running)", err)
+	}
 	if err := p.waitHealthy(client, candidate, req.App); err != nil {
 		p.log("run", "Candidate unhealthy — removing it and keeping previous container")
 		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
@@ -965,6 +1152,10 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 		return fmt.Errorf("%w (previous container left running)", err)
 	}
 
+	if err := p.checkCancelled(ctx, req.DeploymentID); err != nil {
+		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
+		return err
+	}
 	p.log("run", "Candidate healthy — cutting over with proxy labels")
 	// Production needs Traefik labels; rename cannot add them, so recreate under
 	// the final name then drop the unlabeled candidate.
@@ -978,7 +1169,12 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 		"--name", name + "-cutover",
 	}
 	finalArgs = append(finalArgs, finalBase...)
-	finalArgs = append(finalArgs, p.proxyLabelArgsReq(req)...)
+	labelArgs, err := p.proxyLabelArgsReqE(req)
+	if err != nil {
+		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
+		return err
+	}
+	finalArgs = append(finalArgs, labelArgs...)
 	finalArgs = append(finalArgs, image)
 
 	_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", name+"-cutover")
@@ -988,11 +1184,18 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 		return fmt.Errorf("docker run (cutover): %v %s", err, errOut)
 	}
 
-	_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", name)
+	if _, errOut, err := sshx.RunArgs(client, "docker", "rm", "-f", name); err != nil &&
+		!strings.Contains(errOut, "No such container") {
+		// Old container still owns the name (and the traffic). Abort the
+		// cutover rather than leaving two labelled containers fighting.
+		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", name+"-cutover")
+		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
+		return fmt.Errorf("remove previous container: %v %s (previous container left running)", err, strings.TrimSpace(errOut))
+	}
 	_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
 	_, errOut, err = sshx.RunArgs(client, "docker", "rename", name+"-cutover", name)
 	if err != nil {
-		return fmt.Errorf("docker rename: %v %s", err, errOut)
+		return fmt.Errorf("docker rename: %v %s (new container is running as %s with proxy labels)", err, errOut, name+"-cutover")
 	}
 
 	if err := p.runPostDeployCommand(client, req, name); err != nil {
@@ -1020,7 +1223,14 @@ func restartPolicy(app *store.Application) string {
 		return "unless-stopped"
 	}
 	p := strings.TrimSpace(app.CustomDockerRestartPolicy)
-	if p == "" {
+	switch {
+	case p == "", p == "no", p == "always", p == "unless-stopped", p == "on-failure":
+		if p == "" {
+			p = "unless-stopped"
+		}
+	case strings.HasPrefix(p, "on-failure:"):
+		// validated by docker; keep as-is
+	default:
 		p = "unless-stopped"
 	}
 	if app.CustomDockerMaxRestartCount > 0 && strings.HasPrefix(p, "on-failure") {
@@ -1034,6 +1244,10 @@ func (p *Pipeline) gpuArgs(app *store.Application) []string {
 		return nil
 	}
 	if ids := strings.TrimSpace(app.GPUDeviceIDs); ids != "" {
+		if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_,.-]*$`).MatchString(ids) {
+			p.log("run", "Warning: ignoring invalid GPU device ids")
+			return nil
+		}
 		return []string{"--gpus", fmt.Sprintf("device=%s", ids)}
 	}
 	if app.GPUCount > 0 {
@@ -1046,7 +1260,11 @@ func (p *Pipeline) stopTimeoutArgs(app *store.Application) []string {
 	if app == nil || app.CustomDockerStopTimeout <= 0 {
 		return nil
 	}
-	return []string{"--stop-timeout", strconv.Itoa(app.CustomDockerStopTimeout)}
+	timeout := app.CustomDockerStopTimeout
+	if timeout > 3600 {
+		timeout = 3600
+	}
+	return []string{"--stop-timeout", strconv.Itoa(timeout)}
 }
 
 func (p *Pipeline) deployStatic(ctx context.Context, buildClient, deployClient *ssh.Client, req Request) error {
@@ -1081,7 +1299,7 @@ func (p *Pipeline) deployStatic(ctx context.Context, buildClient, deployClient *
 
 	if p.shouldSkipRebuild(buildClient, req, imageTag) {
 		p.log("build", "Skipping rebuild — image unchanged")
-		if err := p.transferIfNeeded(buildClient, deployClient, req, imageTag); err != nil {
+		if err := p.transferIfNeeded(ctx, buildClient, deployClient, req, imageTag); err != nil {
 			return err
 		}
 		if err := p.runBuiltImage(ctx, deployClient, req, name, imageTag); err != nil {
@@ -1115,7 +1333,7 @@ func (p *Pipeline) deployStatic(ctx context.Context, buildClient, deployClient *
 	}
 
 	p.log("build", "Building static image "+imageTag)
-	buildArgs := []string{"docker", "build", "-t", imageTag, "-f", dfPath}
+	buildArgs := []string{"docker", "build", "-t", imageTag, "--label", "dockfin.app=" + req.App.ID.String(), "-f", dfPath}
 	if req.ForceRebuild || (req.App != nil && req.App.IsDisableBuildCache) {
 		buildArgs = append(buildArgs, "--no-cache")
 	}
@@ -1130,7 +1348,7 @@ func (p *Pipeline) deployStatic(ctx context.Context, buildClient, deployClient *
 		appCopy.PortsExposes = "80"
 	}
 	req.App = &appCopy
-	if err := p.transferIfNeeded(buildClient, deployClient, req, imageTag); err != nil {
+	if err := p.transferIfNeeded(ctx, buildClient, deployClient, req, imageTag); err != nil {
 		return err
 	}
 	if err := p.runBuiltImage(ctx, deployClient, req, name, imageTag); err != nil {
@@ -1171,7 +1389,7 @@ func (p *Pipeline) deployRailpack(ctx context.Context, buildClient, deployClient
 
 	if p.shouldSkipRebuild(buildClient, req, imageTag) {
 		p.log("build", "Skipping rebuild — image unchanged")
-		if err := p.transferIfNeeded(buildClient, deployClient, req, imageTag); err != nil {
+		if err := p.transferIfNeeded(ctx, buildClient, deployClient, req, imageTag); err != nil {
 			return err
 		}
 		if err := p.runBuiltImage(ctx, deployClient, req, name, imageTag); err != nil {
@@ -1186,6 +1404,11 @@ func (p *Pipeline) deployRailpack(ctx context.Context, buildClient, deployClient
 	if base != "" && base != "/" && base != "." {
 		joined := services.JoinBaseAndComposePath(base, "/")
 		rel := strings.Trim(strings.TrimPrefix(joined, "/"), "/")
+		for _, seg := range strings.Split(rel, "/") {
+			if seg == ".." {
+				return fmt.Errorf("invalid base directory %q", base)
+			}
+		}
 		if rel != "" {
 			srcDir = srcDir + "/" + rel
 		}
@@ -1223,7 +1446,7 @@ railpack build . --name %s%s%s
 		return fmt.Errorf("railpack build failed: %v %s", err, errOut)
 	}
 
-	if err := p.transferIfNeeded(buildClient, deployClient, req, imageTag); err != nil {
+	if err := p.transferIfNeeded(ctx, buildClient, deployClient, req, imageTag); err != nil {
 		return err
 	}
 	if err := p.runBuiltImage(ctx, deployClient, req, name, imageTag); err != nil {
@@ -1338,7 +1561,9 @@ func (p *Pipeline) deployCompose(ctx context.Context, client *ssh.Client, req Re
 	// Write Dockfin env as a sidecar file (never overwrite the repo's .env).
 	envFile, envErr := p.writeComposeEnvFile(ctx, client, req, deployPath)
 	if envErr != nil {
-		p.log("prepare", "Warning: could not write env file: "+envErr.Error())
+		// Continuing would start the stack with compose-file default values
+		// in place of the configured secrets.
+		return fmt.Errorf("write compose env file: %w", envErr)
 	}
 
 	if err := p.dockerLoginIfNeeded(ctx, client, req); err != nil {
@@ -1458,6 +1683,9 @@ func (p *Pipeline) resolveComposePath(client *ssh.Client, req Request, srcDir st
 			return "", "", fmt.Errorf("compose path escapes repository")
 		}
 		if remoteFileExists(client, candidate) {
+			if err := ensureRemoteUnderDir(client, srcDir, candidate); err != nil {
+				return "", "", err
+			}
 			return candidate, preferred, nil
 		}
 		p.log("prepare", fmt.Sprintf("Compose path %s not found — auto-detecting…", preferred))
@@ -1482,7 +1710,31 @@ func (p *Pipeline) resolveComposePath(client *ssh.Client, req Request, srcDir st
 	} else {
 		p.log("prepare", "Auto-detected compose file "+best)
 	}
-	return srcDir + "/" + strings.TrimPrefix(best, "/"), best, nil
+	foundPath := srcDir + "/" + strings.TrimPrefix(best, "/")
+	if err := ensureRemoteUnderDir(client, srcDir, foundPath); err != nil {
+		return "", "", err
+	}
+	return foundPath, best, nil
+}
+
+// ensureRemoteUnderDir rejects a symlinked file that resolves outside dir:
+// a repo (or a previous deploy) must not point the compose deploy at another
+// tenant's stack or a host config file.
+func ensureRemoteUnderDir(client *ssh.Client, dir, file string) error {
+	out, _, err := sshx.RunArgs(client, "readlink", "-f", file)
+	if err != nil {
+		return nil // readlink unavailable; lexical check already applied
+	}
+	real := strings.TrimSpace(out)
+	dirOut, _, derr := sshx.RunArgs(client, "readlink", "-f", dir)
+	realDir := strings.TrimSpace(dirOut)
+	if derr != nil || real == "" || realDir == "" {
+		return nil
+	}
+	if real != realDir && !strings.HasPrefix(real, realDir+"/") {
+		return fmt.Errorf("compose path %s resolves outside the repository", file)
+	}
+	return nil
 }
 
 func remoteFileExists(client *ssh.Client, path string) bool {
@@ -1510,7 +1762,7 @@ func (p *Pipeline) findComposeFilesRemote(client *ssh.Client, srcDir string) ([]
 	var found []string
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" {
+		if line == "" || strings.Contains(line, "..") {
 			continue
 		}
 		found = append(found, "/"+strings.TrimPrefix(filepath.ToSlash(line), "/"))
@@ -1611,6 +1863,8 @@ func (p *Pipeline) adaptComposeForDockfin(ctx context.Context, client *ssh.Clien
 	if err := sshx.WriteFile(client, preparedPath, []byte(prepared)); err != nil {
 		return "", fmt.Errorf("write prepared compose: %w", err)
 	}
+	// Prepared compose embeds magic passwords / basic-auth hashes.
+	_, _, _ = sshx.RunArgs(client, "chmod", "600", preparedPath)
 	p.log("prepare", fmt.Sprintf("Wrote adapted compose %s (proxy port %s)", preparedPath, port))
 
 	// Persist magic secrets/URLs into application env so redeploys reuse passwords.
@@ -1666,6 +1920,7 @@ func (p *Pipeline) writeComposeEnvFile(ctx context.Context, client *ssh.Client, 
 	if err := sshx.WriteFile(client, envPath, []byte(body)); err != nil {
 		return "", err
 	}
+	_, _, _ = sshx.RunArgs(client, "chmod", "600", envPath)
 	p.log("prepare", "Wrote compose env file "+envPath)
 	return envPath, nil
 }
@@ -1738,14 +1993,28 @@ func containerNameFor(req Request) string {
 	}
 	if req.App.IsConsistentContainerNameEnabled {
 		if custom := sanitizeContainerName(req.App.CustomInternalName); custom != "" {
-			if strings.HasPrefix(custom, "dockfin-") {
-				return custom
+			name := custom
+			if !strings.HasPrefix(name, "dockfin-") {
+				name = "dockfin-" + name
 			}
-			return "dockfin-" + custom
+			// A custom name must not be able to claim the proxy, the
+			// maintenance container, or another application's
+			// dockfin-<uuid> container (cutover does docker rm -f <name>).
+			if name == "dockfin-proxy" || name == "dockfin-maintenance" ||
+				name == "dockfin-buildkit" || isDockfinUUIDName(name) ||
+				strings.HasSuffix(name, "-new") || strings.HasSuffix(name, "-cutover") {
+				// fall through to the uuid name
+			} else {
+				return name
+			}
 		}
 	}
 	return containerName(req.App)
 }
+
+var dockfinUUIDNameRe = regexp.MustCompile(`^dockfin-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-pr-[0-9]+)?$`)
+
+func isDockfinUUIDName(name string) bool { return dockfinUUIDNameRe.MatchString(name) }
 
 func firstHost(fqdn string) string {
 	return proxy.PrimaryHost(fqdn)
@@ -1755,10 +2024,17 @@ func firstPort(ports string) string {
 	parts := strings.FieldsFunc(ports, func(r rune) bool {
 		return r == ',' || r == ' ' || r == ';'
 	})
-	if len(parts) == 0 {
-		return "80"
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		// Accept "3000" and "3000:80" (expose:internal) forms.
+		if i := strings.LastIndex(part, ":"); i >= 0 {
+			part = part[i+1:]
+		}
+		if n, err := strconv.Atoi(part); err == nil && n >= 1 && n <= 65535 {
+			return part
+		}
 	}
-	return strings.TrimSpace(parts[0])
+	return "80"
 }
 
 func htpasswdBcrypt(user, pass string) string {
@@ -1802,9 +2078,12 @@ func (p *Pipeline) volumeArgs(ctx context.Context, client *ssh.Client, req Reque
 		if err := storagemount.Prepare(client, host, v.IsFile, content); err != nil {
 			return nil, err
 		}
-		mount := v.MountPath
+		mount := strings.TrimSpace(v.MountPath)
 		if !strings.HasPrefix(mount, "/") {
 			mount = "/" + mount
+		}
+		if mount == "/" || strings.ContainsAny(mount, ":\n\r\x00") {
+			return nil, fmt.Errorf("invalid volume mount path %q", v.MountPath)
 		}
 		args = append(args, "-v", host+":"+mount)
 	}
@@ -1846,11 +2125,51 @@ func appVolumeHost(ctx context.Context, p *Pipeline, req Request, v store.Volume
 	return storagemount.ResolveHost("application", req.App.ID.String(), v.Name, v.HostPath, v.IsFile)
 }
 
-func (p *Pipeline) customDockerRunArgs(app *store.Application) []string {
+func (p *Pipeline) customDockerRunArgs(app *store.Application) ([]string, error) {
 	if app == nil {
-		return nil
+		return nil, nil
 	}
-	return splitDockerRunOptions(app.CustomDockerRunOptions)
+	opts := splitDockerRunOptions(app.CustomDockerRunOptions)
+	if err := validateCustomDockerRunOptions(opts); err != nil {
+		return nil, err
+	}
+	return opts, nil
+}
+
+// validateCustomDockerRunOptions blocks options that escape the container to
+// the host or claim another tenant's resources. Custom options are a power
+// feature, but --privileged / host namespaces / arbitrary host mounts turn
+// any app deployer into host root on a shared production server.
+func validateCustomDockerRunOptions(opts []string) error {
+	blocked := map[string]bool{
+		"--privileged": true, "--pid": true, "--ipc": true, "--uts": true,
+		"--userns": true, "--cgroupns": true, "--device": true,
+		"--device-cgroup-rule": true, "--security-opt": true,
+		"--cap-add": true, "--runtime": true, "--gpus": true,
+		"-v": true, "--volume": true, "--mount": true, "--volumes-from": true,
+		"--network": true, "--net": true, "--name": true, "--hostname": true,
+		"--add-host": true, "--dns": true, "--entrypoint": true,
+		"--restart": true, "-p": true, "--publish": true, "--expose": true,
+		"-l": true, "--label": true, "--label-file": true,
+		"-e": true, "--env": true, "--env-file": true,
+		"--memory": true, "--cpus": true, "--network-alias": true,
+	}
+	for _, opt := range opts {
+		name := opt
+		if i := strings.IndexByte(opt, '='); i >= 0 {
+			name = opt[:i]
+		}
+		if blocked[name] {
+			return fmt.Errorf("custom docker run option %s is not allowed (managed by Dockfin or host-escaping)", name)
+		}
+		// Combined short forms: -v/host:/host, -p80:80, -eKEY=val
+		if len(opt) > 2 && opt[0] == '-' && opt[1] != '-' {
+			if blocked[opt[:2]] {
+				return fmt.Errorf("custom docker run option %s is not allowed (managed by Dockfin or host-escaping)", opt[:2])
+			}
+		}
+	}
+	return nil
 }
 
 func splitDockerRunOptions(raw string) []string {
@@ -1890,6 +2209,26 @@ func shellQuotePath(p string) string {
 	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
 }
 
+// ownContainerTarget reports whether a pre/post-deploy exec target belongs
+// to this application: its own container name, its candidate/cutover names,
+// or a compose container of its own project. Anything else (another
+// tenant's container, the panel, a database) is refused — docker exec into
+// it would be cross-tenant code execution.
+func ownContainerTarget(req Request, target string) bool {
+	if req.App == nil || target == "" {
+		return false
+	}
+	own := containerNameFor(req)
+	if target == own || target == own+"-new" || target == own+"-cutover" {
+		return true
+	}
+	project := "dockfin-" + req.App.ID.String()[:8]
+	if req.PullRequestID > 0 {
+		project = fmt.Sprintf("dockfin-%s-pr-%d", req.App.ID.String()[:8], req.PullRequestID)
+	}
+	return strings.HasPrefix(target, project+"-") || strings.HasPrefix(target, project+"_")
+}
+
 func (p *Pipeline) runPreDeployCommand(client *ssh.Client, req Request, workdir string) error {
 	cmd := strings.TrimSpace(req.App.PreDeploymentCommand)
 	if cmd == "" {
@@ -1897,11 +2236,15 @@ func (p *Pipeline) runPreDeployCommand(client *ssh.Client, req Request, workdir 
 	}
 	p.log("prepare", "Running pre-deployment command")
 	if cname := strings.TrimSpace(req.App.PreDeploymentCommandContainer); cname != "" {
-		_, errOut, err := sshx.RunArgs(client, "docker", "exec", cname, "sh", "-lc", cmd)
-		if err == nil {
-			return nil
+		if !ownContainerTarget(req, cname) {
+			return fmt.Errorf("pre-deployment command container %q does not belong to this application", cname)
 		}
-		p.log("prepare", "pre-deploy docker exec failed, trying host: "+errOut)
+		// No host fallback: a command written for the container must not
+		// silently run on the host as root when exec fails.
+		if _, errOut, err := sshx.RunArgs(client, "docker", "exec", cname, "sh", "-lc", cmd); err != nil {
+			return fmt.Errorf("pre-deployment command in container %s: %v %s", cname, err, strings.TrimSpace(errOut))
+		}
+		return nil
 	}
 	if workdir == "" {
 		workdir = "/data/dockfin/applications/" + req.App.ID.String()
@@ -1925,11 +2268,13 @@ func (p *Pipeline) runPostDeployCommand(client *ssh.Client, req Request, contain
 		target = container
 	}
 	if target != "" {
-		_, errOut, err := sshx.RunArgs(client, "docker", "exec", target, "sh", "-lc", cmd)
-		if err == nil {
-			return nil
+		if !ownContainerTarget(req, target) {
+			return fmt.Errorf("post-deployment command container %q does not belong to this application", target)
 		}
-		p.log("finalize", "post-deploy docker exec failed, trying host: "+errOut)
+		if _, errOut, err := sshx.RunArgs(client, "docker", "exec", target, "sh", "-lc", cmd); err != nil {
+			return fmt.Errorf("post-deployment command in container %s: %v %s", target, err, strings.TrimSpace(errOut))
+		}
+		return nil
 	}
 	workdir := "/data/dockfin/applications/" + req.App.ID.String()
 	_, errOut, err := sshx.Run(client, fmt.Sprintf("cd %s && %s", shellQuotePath(workdir), cmd))

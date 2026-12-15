@@ -84,3 +84,39 @@ func TestHostingerRejectsBadCalls(t *testing.T) {
 		t.Fatal(v6.PublicIP())
 	}
 }
+
+func TestHostingerBaseURLAllowlistCannotBeSpoofed(t *testing.T) {
+	for _, bad := range []string{
+		"https://developers.hostinger.com.evil.example",
+		"http://127.0.0.1.evil.example",
+		"http://localhost.evil.example",
+		"http://developers.hostinger.com", // plaintext to the real host
+		"https://evil.example",
+	} {
+		if _, err := (Hostinger{Token: "tok", BaseURL: bad}).VirtualMachines(context.Background()); err == nil {
+			t.Fatalf("base URL %s accepted (token would leak)", bad)
+		}
+	}
+}
+
+func TestHostingerPurchaseRejectsNonKVMAndBadKey(t *testing.T) {
+	h := Hostinger{Token: "tok"}
+	if _, err := h.Purchase(context.Background(), PurchaseOrder{
+		ItemID: "hostingercom-game-panel1", DataCenterID: 1, TemplateID: 2,
+		PublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample",
+	}); err == nil {
+		t.Fatal("non-KVM item accepted for purchase")
+	}
+	if _, err := h.Purchase(context.Background(), PurchaseOrder{
+		ItemID: "hostingercom-vps-kvm1", DataCenterID: -1, TemplateID: 2,
+		PublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample",
+	}); err == nil {
+		t.Fatal("negative data center accepted")
+	}
+	if _, err := h.Purchase(context.Background(), PurchaseOrder{
+		ItemID: "hostingercom-vps-kvm1", DataCenterID: 1, TemplateID: 2,
+		PublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample\nssh-rsa AAAAB3NzaC1yc2E attacker",
+	}); err == nil {
+		t.Fatal("multi-line public key accepted")
+	}
+}

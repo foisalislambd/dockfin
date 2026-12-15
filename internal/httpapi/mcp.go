@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/dockfin/dockfin/internal/mcp"
+	"github.com/dockfin/dockfin/internal/redact"
 	"github.com/dockfin/dockfin/internal/sshdial"
 	"github.com/dockfin/dockfin/internal/sshx"
 	"github.com/dockfin/dockfin/internal/store"
@@ -30,16 +31,26 @@ func (b *mcpBackend) ListServers(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	scope, err := b.scope(ctx)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]map[string]any, 0, len(list))
 	for i, s := range list {
 		if i >= mcpMaxItems {
 			break
 		}
-		out = append(out, map[string]any{
-			"id": s.ID, "name": s.Name, "ip": s.IP, "port": s.Port,
-			"user": s.UserName, "is_reachable": s.IsReachable, "is_usable": s.IsUsable,
+		row := map[string]any{
+			"id": s.ID, "name": s.Name,
+			"is_reachable": s.IsReachable, "is_usable": s.IsUsable,
 			"proxy_type": s.ProxyType, "proxy_status": s.ProxyStatus,
-		})
+		}
+		if scope.Unrestricted {
+			row["ip"] = s.IP
+			row["port"] = s.Port
+			row["user"] = s.UserName
+		}
+		out = append(out, row)
 	}
 	return map[string]any{"servers": out, "count": len(out)}, nil
 }
@@ -117,7 +128,7 @@ func (b *mcpBackend) GetApplication(ctx context.Context, id string) (any, error)
 	}
 	return map[string]any{
 		"id": app.ID, "name": app.Name, "status": app.Status, "build_pack": app.BuildPack,
-		"git_repository": app.GitRepository, "git_branch": app.GitBranch, "fqdn": app.FQDN,
+		"git_repository": redact.Secrets(app.GitRepository), "git_branch": app.GitBranch, "fqdn": app.FQDN,
 		"environment_id": app.EnvironmentID, "destination_id": app.DestinationID,
 	}, nil
 }
@@ -135,7 +146,7 @@ func (b *mcpBackend) DeployApplication(ctx context.Context, id string, forceRebu
 	if err != nil {
 		return nil, err
 	}
-	if err := b.api.allowResource(ctx, b.teamID, b.userID, "application", app.ID, true, false); err != nil {
+	if err := b.api.allowResourceAction(ctx, b.teamID, b.userID, "application", app.ID, store.ActionDeploy); err != nil {
 		return nil, err
 	}
 	if app.DestinationID == nil {
@@ -170,6 +181,9 @@ func (b *mcpBackend) DeployApplication(ctx context.Context, id string, forceRebu
 }
 
 func (b *mcpBackend) StopApplication(ctx context.Context, id string) (any, error) {
+	if abilities, ok := ctx.Value(ctxAPIAbilities).([]string); ok && !apiTokenCanDeploy(abilities) {
+		return nil, fmt.Errorf("insufficient API token abilities for stop")
+	}
 	appID, err := uuid.Parse(id)
 	if err != nil {
 		return nil, fmt.Errorf("invalid application id")
@@ -178,7 +192,7 @@ func (b *mcpBackend) StopApplication(ctx context.Context, id string) (any, error
 	if err != nil {
 		return nil, err
 	}
-	if err := b.api.allowResource(ctx, b.teamID, b.userID, "application", app.ID, true, false); err != nil {
+	if err := b.api.allowResourceAction(ctx, b.teamID, b.userID, "application", app.ID, store.ActionDeploy); err != nil {
 		return nil, err
 	}
 	if app.DestinationID == nil {
@@ -241,7 +255,7 @@ func (b *mcpBackend) DeployService(ctx context.Context, id string) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := b.api.allowResource(ctx, b.teamID, b.userID, "service", svc.ID, true, false); err != nil {
+	if err := b.api.allowResourceAction(ctx, b.teamID, b.userID, "service", svc.ID, store.ActionDeploy); err != nil {
 		return nil, err
 	}
 	serverID, _, err := b.api.resolveServiceTarget(ctx, b.teamID, svc)
@@ -352,7 +366,7 @@ func (a *API) handleMCP(w http.ResponseWriter, r *http.Request) {
 	// Batch request.
 	if len(raw) > 0 && raw[0] == '[' {
 		var reqs []mcp.Request
-		if err := json.Unmarshal(raw, &reqs); err != nil {
+		if err := json.Unmarshal(raw, &reqs); err != nil || len(reqs) > 20 {
 			writeJSON(w, http.StatusOK, mcp.Response{
 				JSONRPC: "2.0",
 				Error:   &mcp.RPCError{Code: mcp.CodeInvalidRequest, Message: "invalid batch"},

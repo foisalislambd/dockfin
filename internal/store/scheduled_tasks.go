@@ -81,6 +81,11 @@ func (s *Store) GetScheduledTask(ctx context.Context, teamID, id uuid.UUID) (*Sc
 }
 
 func (s *Store) CreateScheduledTask(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, name, command, frequency, container string) (*ScheduledTask, error) {
+	// The command runs inside the resource's container; the resource must
+	// belong to this team.
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, resourceID); err != nil {
+		return nil, err
+	}
 	var t ScheduledTask
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO scheduled_tasks (team_id, resource_type, resource_id, name, command, frequency, container_name)
@@ -104,37 +109,28 @@ type UpdateScheduledTaskInput struct {
 }
 
 func (s *Store) UpdateScheduledTask(ctx context.Context, teamID, id uuid.UUID, in UpdateScheduledTaskInput) (*ScheduledTask, error) {
-	cur, err := s.GetScheduledTask(ctx, teamID, id)
-	if err != nil {
-		return nil, err
-	}
-	if in.Name != nil {
-		cur.Name = *in.Name
-	}
-	if in.Command != nil {
-		cur.Command = *in.Command
-	}
-	if in.Frequency != nil {
-		cur.Frequency = *in.Frequency
-	}
-	if in.Container != nil {
-		cur.Container = *in.Container
-	}
-	if in.Enabled != nil {
-		cur.Enabled = *in.Enabled
-	}
-	err = s.Pool.QueryRow(ctx, `
+	// Single UPDATE with keep-sentinels: no read-modify-write lost update.
+	var t ScheduledTask
+	err := s.Pool.QueryRow(ctx, `
 		UPDATE scheduled_tasks
-		SET name=$3, command=$4, frequency=$5, container_name=$6, enabled=$7, updated_at=NOW()
+		SET name = CASE WHEN $3::text IS NOT NULL THEN $3 ELSE name END,
+		    command = CASE WHEN $4::text IS NOT NULL THEN $4 ELSE command END,
+		    frequency = CASE WHEN $5::text IS NOT NULL THEN $5 ELSE frequency END,
+		    container_name = CASE WHEN $6::text IS NOT NULL THEN $6 ELSE container_name END,
+		    enabled = CASE WHEN $7::bool IS NOT NULL THEN $7 ELSE enabled END,
+		    updated_at = NOW()
 		WHERE id=$1 AND team_id=$2
 		RETURNING id, team_id, resource_type, resource_id, name, command, frequency, COALESCE(container_name,''), enabled, created_at, updated_at
-	`, id, teamID, cur.Name, cur.Command, cur.Frequency, cur.Container, cur.Enabled).Scan(
-		&cur.ID, &cur.TeamID, &cur.ResourceType, &cur.ResourceID, &cur.Name, &cur.Command, &cur.Frequency, &cur.Container, &cur.Enabled, &cur.CreatedAt, &cur.UpdatedAt,
+	`, id, teamID, in.Name, in.Command, in.Frequency, in.Container, in.Enabled).Scan(
+		&t.ID, &t.TeamID, &t.ResourceType, &t.ResourceID, &t.Name, &t.Command, &t.Frequency, &t.Container, &t.Enabled, &t.CreatedAt, &t.UpdatedAt,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	return cur, nil
+	return &t, nil
 }
 
 func (s *Store) DeleteScheduledTask(ctx context.Context, teamID, id uuid.UUID) error {
@@ -202,7 +198,7 @@ func (s *Store) ListScheduledTaskExecutionsForTeam(ctx context.Context, teamID u
 		SELECT e.id, e.status, COALESCE(e.output,''), e.started_at, e.finished_at,
 		       t.id, t.name, t.resource_type, t.resource_id
 		FROM scheduled_task_executions e
-		JOIN scheduled_tasks t ON t.id = e.scheduled_task_id
+		JOIN scheduled_tasks t ON t.id = e.scheduled_task_id AND t.team_id = e.team_id
 		WHERE e.team_id = $1`
 	args := []any{teamID}
 	if status != "" {
@@ -247,12 +243,12 @@ func (s *Store) GetServiceWebhookSecret(ctx context.Context, serviceID uuid.UUID
 	if enc == "" {
 		return teamID, "", nil
 	}
-	secret, err = s.Box.DecryptString(enc)
+	secret, err = s.decryptString(enc)
 	return teamID, secret, err
 }
 
 func (s *Store) SetServiceWebhookSecret(ctx context.Context, teamID, serviceID uuid.UUID, secret string) error {
-	enc, err := s.Box.EncryptString(secret)
+	enc, err := s.encryptString(secret)
 	if err != nil {
 		return err
 	}

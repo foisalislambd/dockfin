@@ -11,8 +11,13 @@
 
 # Env / secrets
 .env
-.env.local
+.env.*
+!.env.example
 *.pem
+*.key
+id_ed25519*
+id_rsa*
+coverage.raw
 data/
 
 # Node

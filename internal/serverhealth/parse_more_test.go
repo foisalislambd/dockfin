@@ -83,3 +83,15 @@ func TestProbeNilClientEdges(t *testing.T) {
 		t.Fatalf("trimmed %d", len(next.LastError))
 	}
 }
+
+func TestTraefikOutdatedSuffixTags(t *testing.T) {
+	if !TraefikOutdated("traefik:v3.5.1-alpine", "traefik:v3.6") {
+		t.Fatal("suffixed older tag not reported outdated")
+	}
+	if TraefikOutdated("traefik:v3.6.1-alpine", "traefik:v3.6") {
+		t.Fatal("suffixed current tag reported outdated")
+	}
+	if TraefikOutdated("traefik:v3.-1", "traefik:v3.6") {
+		t.Fatal("negative version component accepted")
+	}
+}

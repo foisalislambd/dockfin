@@ -47,6 +47,14 @@ func (s *Store) ReplaceDNSZones(ctx context.Context, teamID, tokenID uuid.UUID, 
 		return nil, nil, err
 	}
 	defer tx.Rollback(ctx)
+	// Token must belong to this team; otherwise zones of another team's
+	// token could be renamed/deleted through this call.
+	if err := verifyOwned(ctx, tx, "cloud_provider_tokens", teamID, tokenID); err != nil {
+		return nil, nil, err
+	}
+	if len(zones) > 1000 {
+		zones = zones[:1000]
+	}
 	ids := make([]string, 0, len(zones))
 	for _, z := range zones {
 		name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(z.Name)), ".")
@@ -59,6 +67,7 @@ func (s *Store) ReplaceDNSZones(ctx context.Context, teamID, tokenID uuid.UUID, 
 			VALUES ($1,$2,$3,$4)
 			ON CONFLICT (cloud_token_id, provider_zone_id) DO UPDATE
 			SET name=EXCLUDED.name, updated_at=NOW()
+			WHERE dns_zones.team_id = EXCLUDED.team_id
 		`, teamID, tokenID, providerID, name); err != nil {
 			return nil, nil, err
 		}
@@ -66,10 +75,10 @@ func (s *Store) ReplaceDNSZones(ctx context.Context, teamID, tokenID uuid.UUID, 
 	}
 	rows, err := tx.Query(ctx, `
 		SELECT name FROM dns_zones z
-		WHERE z.cloud_token_id=$1
+		WHERE z.cloud_token_id=$1 AND z.team_id=$3
 		  AND NOT (z.provider_zone_id = ANY($2::text[]))
 		  AND EXISTS (SELECT 1 FROM managed_dns_records r WHERE r.zone_id=z.id)
-	`, tokenID, ids)
+	`, tokenID, ids, teamID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -87,10 +96,10 @@ func (s *Store) ReplaceDNSZones(ctx context.Context, teamID, tokenID uuid.UUID, 
 	}
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM dns_zones z
-		WHERE z.cloud_token_id=$1
+		WHERE z.cloud_token_id=$1 AND z.team_id=$3
 		  AND NOT (z.provider_zone_id = ANY($2::text[]))
 		  AND NOT EXISTS (SELECT 1 FROM managed_dns_records r WHERE r.zone_id=z.id)
-	`, tokenID, ids); err != nil {
+	`, tokenID, ids, teamID); err != nil {
 		return nil, nil, err
 	}
 	listed, err := tx.Query(ctx, `
@@ -145,7 +154,7 @@ func (s *Store) DNSRecordByName(ctx context.Context, teamID uuid.UUID, name stri
 		SELECT r.id, r.team_id, r.zone_id, r.cloud_token_id, z.provider_zone_id,
 		       r.provider_record_id, r.type, r.name, r.content, r.owned, r.comment
 		FROM managed_dns_records r
-		JOIN dns_zones z ON z.id = r.zone_id
+		JOIN dns_zones z ON z.id = r.zone_id AND z.team_id = r.team_id
 		WHERE r.team_id=$1 AND r.name=$2
 	`, teamID, name).Scan(
 		&rec.ID, &rec.TeamID, &rec.ZoneID, &rec.TokenID, &rec.ProviderZoneID,
@@ -162,6 +171,17 @@ func (s *Store) DNSRecordByName(ctx context.Context, teamID uuid.UUID, name stri
 
 // SaveDNSRecord inserts or updates the hostname row. The stored id is returned.
 func (s *Store) SaveDNSRecord(ctx context.Context, rec DNSRecord) (DNSRecord, error) {
+	// Zone and token must belong to the record's team, or later DNS
+	// operations would act with another team's Cloudflare credentials.
+	if err := verifyOwned(ctx, s.Pool, "dns_zones", rec.TeamID, rec.ZoneID); err != nil {
+		return DNSRecord{}, err
+	}
+	if err := verifyOwned(ctx, s.Pool, "cloud_provider_tokens", rec.TeamID, rec.TokenID); err != nil {
+		return DNSRecord{}, err
+	}
+	if rec.ID == uuid.Nil {
+		rec.ID = uuid.New()
+	}
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO managed_dns_records (
 			id, team_id, zone_id, cloud_token_id, provider_record_id, type, name, content, owned, comment
@@ -195,7 +215,18 @@ func (s *Store) SaveDNSRecord(ctx context.Context, rec DNSRecord) (DNSRecord, er
 
 // AddDNSRef records that a resource uses this hostname.
 func (s *Store) AddDNSRef(ctx context.Context, recordID uuid.UUID, resourceType string, resourceID uuid.UUID) error {
-	_, err := s.Pool.Exec(ctx, `
+	var teamID uuid.UUID
+	err := s.Pool.QueryRow(ctx, `SELECT team_id FROM managed_dns_records WHERE id=$1`, recordID).Scan(&teamID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, resourceID); err != nil {
+		return err
+	}
+	_, err = s.Pool.Exec(ctx, `
 		INSERT INTO managed_dns_refs (record_id, resource_type, resource_id)
 		VALUES ($1,$2,$3)
 		ON CONFLICT DO NOTHING

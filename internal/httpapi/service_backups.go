@@ -40,6 +40,10 @@ func (a *API) handleRunServiceBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	teamID := currentTeamID(r)
+	if err := a.requireManageAccess(r, "service", id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	svc, err := a.Store.GetService(r.Context(), teamID, id)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -113,6 +117,10 @@ func (a *API) handleRestoreServiceBackup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	teamID := currentTeamID(r)
+	if err := a.requireManageAccess(r, "service", id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	svc, err := a.Store.GetService(r.Context(), teamID, id)
 	if err != nil {
 		mapStoreErr(w, err)

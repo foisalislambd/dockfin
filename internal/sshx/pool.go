@@ -35,13 +35,19 @@ type DialResult struct {
 	IsNewHost   bool
 }
 
+type pooledConn struct {
+	client      *ssh.Client
+	fingerprint string
+	keyType     string
+}
+
 type Pool struct {
 	mu    sync.Mutex
-	conns map[string]*ssh.Client
+	conns map[string]*pooledConn
 }
 
 func NewPool() *Pool {
-	return &Pool{conns: make(map[string]*ssh.Client)}
+	return &Pool{conns: make(map[string]*pooledConn)}
 }
 
 func (p *Pool) key(t Target) string {
@@ -50,7 +56,7 @@ func (p *Pool) key(t Target) string {
 	// another team that dials the same address.
 	sum := sha256.Sum256(t.PrivateKey)
 	cred := base64.RawStdEncoding.EncodeToString(sum[:])
-	base := fmt.Sprintf("%s@%s:%d|%s|%s", t.User, t.Host, t.Port, cred, t.ExpectedFingerprint)
+	base := fmt.Sprintf("%q@%q:%d|%s|%s", t.User, t.Host, t.Port, cred, NormalizeFingerprint(t.ExpectedFingerprint))
 	if t.Jump == nil {
 		return base
 	}
@@ -62,18 +68,38 @@ func FingerprintSHA256(key ssh.PublicKey) string {
 	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
 
+// NormalizeFingerprint accepts the forms users paste from ssh-keygen output:
+// optional SHA256: prefix is kept, base64 padding is stripped.
+func NormalizeFingerprint(fp string) string {
+	fp = strings.TrimSpace(fp)
+	fp = strings.TrimRight(fp, "=")
+	if fp != "" && !strings.HasPrefix(fp, "SHA256:") {
+		fp = "SHA256:" + fp
+	}
+	return fp
+}
+
 func (p *Pool) Dial(t Target) (*DialResult, error) {
+	if strings.TrimSpace(t.Host) == "" || strings.TrimSpace(t.User) == "" {
+		return nil, fmt.Errorf("ssh host and user are required")
+	}
+	if t.Port < 1 || t.Port > 65535 {
+		return nil, fmt.Errorf("invalid ssh port %d", t.Port)
+	}
+	t.ExpectedFingerprint = NormalizeFingerprint(t.ExpectedFingerprint)
 	k := p.key(t)
 	p.mu.Lock()
-	if c, ok := p.conns[k]; ok {
+	if pc, ok := p.conns[k]; ok {
 		p.mu.Unlock()
-		_, _, err := c.SendRequest("dockfin-keepalive", true, nil)
-		if err == nil {
-			return &DialResult{Client: c, Fingerprint: t.ExpectedFingerprint, KeyType: t.ExpectedKeyType}, nil
+		if keepalive(pc.client) {
+			// Return the fingerprint actually seen on this connection, not the
+			// caller's expectation: on a TOFU race the expectation is empty and
+			// the caller must still pin the real key.
+			return &DialResult{Client: pc.client, Fingerprint: pc.fingerprint, KeyType: pc.keyType}, nil
 		}
 		p.mu.Lock()
-		if cur, still := p.conns[k]; still && cur == c {
-			_ = c.Close()
+		if cur, still := p.conns[k]; still && cur == pc {
+			_ = pc.client.Close()
 			delete(p.conns, k)
 		}
 		p.mu.Unlock()
@@ -107,20 +133,16 @@ func (p *Pool) Dial(t Target) (*DialResult, error) {
 		HostKeyCallback: callback,
 		Timeout:         15 * time.Second,
 	}
-	addr := fmt.Sprintf("%s:%d", t.Host, t.Port)
+	if t.ExpectedKeyType != "" && t.ExpectedFingerprint != "" {
+		// Ask for the pinned key type only; a server with several host keys
+		// must not present a different type and look like a MITM.
+		cfg.HostKeyAlgorithms = []string{t.ExpectedKeyType}
+	}
+	addr := net.JoinHostPort(t.Host, fmt.Sprintf("%d", t.Port))
 	client, err := dialSSH(t.Jump, addr, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("ssh dial %s: %w", addr, err)
 	}
-
-	p.mu.Lock()
-	if existing, ok := p.conns[k]; ok {
-		p.mu.Unlock()
-		_ = client.Close()
-		return &DialResult{Client: existing, Fingerprint: t.ExpectedFingerprint, KeyType: t.ExpectedKeyType}, nil
-	}
-	p.conns[k] = client
-	p.mu.Unlock()
 
 	fp := ""
 	kt := ""
@@ -128,7 +150,31 @@ func (p *Pool) Dial(t Target) (*DialResult, error) {
 		fp = FingerprintSHA256(gotKey)
 		kt = gotKey.Type()
 	}
+	p.mu.Lock()
+	if existing, ok := p.conns[k]; ok {
+		p.mu.Unlock()
+		_ = client.Close()
+		return &DialResult{Client: existing.client, Fingerprint: existing.fingerprint, KeyType: existing.keyType, IsNewHost: isNew}, nil
+	}
+	p.conns[k] = &pooledConn{client: client, fingerprint: fp, keyType: kt}
+	p.mu.Unlock()
 	return &DialResult{Client: client, Fingerprint: fp, KeyType: kt, IsNewHost: isNew}, nil
+}
+
+// keepalive probes a pooled connection with a hard deadline. A half-open TCP
+// connection (host rebooted, NAT dropped) must not block a deploy forever.
+func keepalive(c *ssh.Client) bool {
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.SendRequest("dockfin-keepalive", true, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-time.After(5 * time.Second):
+		return false
+	}
 }
 
 // DialClient is a convenience wrapper returning only the client.
@@ -145,9 +191,16 @@ func dialSSH(jump *ssh.Client, addr string, cfg *ssh.ClientConfig) (*ssh.Client,
 		err  error
 	}
 	ch := make(chan dialRes, 1)
+	abandoned := make(chan struct{})
 	go func() {
 		c, err := jump.Dial("tcp", addr)
-		ch <- dialRes{c, err}
+		select {
+		case ch <- dialRes{c, err}:
+		case <-abandoned:
+			if c != nil {
+				_ = c.Close()
+			}
+		}
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -156,13 +209,17 @@ func dialSSH(jump *ssh.Client, addr string, cfg *ssh.ClientConfig) (*ssh.Client,
 		if r.err != nil {
 			return nil, r.err
 		}
+		// cfg.Timeout is only honoured by ssh.Dial; bound the handshake here.
+		_ = r.conn.SetDeadline(time.Now().Add(timeout))
 		ncc, chans, reqs, err := ssh.NewClientConn(r.conn, addr, cfg)
 		if err != nil {
 			_ = r.conn.Close()
 			return nil, err
 		}
+		_ = r.conn.SetDeadline(time.Time{})
 		return ssh.NewClient(ncc, chans, reqs), nil
 	case <-timer.C:
+		close(abandoned)
 		return nil, fmt.Errorf("jump tcp dial timed out after %s", timeout)
 	}
 }
@@ -178,22 +235,92 @@ func (p *Pool) DialClient(t Target) (*ssh.Client, error) {
 func (p *Pool) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for k, c := range p.conns {
-		_ = c.Close()
+	for k, pc := range p.conns {
+		_ = pc.client.Close()
 		delete(p.conns, k)
 	}
 }
 
+// maxRunOutput bounds captured stdout/stderr so a runaway remote command
+// (cat of a huge file, verbose build) cannot OOM the control plane.
+const maxRunOutput = 32 << 20
+
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := maxRunOutput - c.buf.Len(); room > 0 {
+		if len(p) > room {
+			c.buf.Write(p[:room])
+			c.truncated = true
+		} else {
+			c.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		c.truncated = true
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	if c.truncated {
+		return c.buf.String() + "\n[dockfin: output truncated at 32MiB]"
+	}
+	return c.buf.String()
+}
+
 func Run(client *ssh.Client, command string) (stdout, stderr string, err error) {
+	if client == nil {
+		return "", "", fmt.Errorf("ssh client is nil")
+	}
+	if strings.ContainsRune(command, 0) {
+		return "", "", fmt.Errorf("command contains NUL byte")
+	}
 	session, err := client.NewSession()
 	if err != nil {
 		return "", "", err
 	}
 	defer session.Close()
-	var outBuf, errBuf bytes.Buffer
+	var outBuf, errBuf cappedBuffer
 	session.Stdout = &outBuf
 	session.Stderr = &errBuf
 	err = session.Run(command)
+	return outBuf.String(), errBuf.String(), err
+}
+
+// RunWithStdin runs a command feeding data on stdin, so secrets (registry
+// passwords) never appear in the remote process list.
+func RunWithStdin(client *ssh.Client, command string, data []byte) (stdout, stderr string, err error) {
+	if client == nil {
+		return "", "", fmt.Errorf("ssh client is nil")
+	}
+	if strings.ContainsRune(command, 0) {
+		return "", "", fmt.Errorf("command contains NUL byte")
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return "", "", err
+	}
+	defer session.Close()
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return "", "", err
+	}
+	var outBuf, errBuf cappedBuffer
+	session.Stdout = &outBuf
+	session.Stderr = &errBuf
+	if err := session.Start(command); err != nil {
+		_ = stdin.Close()
+		return "", "", err
+	}
+	_, werr := stdin.Write(data)
+	_ = stdin.Close()
+	err = session.Wait()
+	if werr != nil && err == nil {
+		err = werr
+	}
 	return outBuf.String(), errBuf.String(), err
 }
 
@@ -202,6 +329,12 @@ type LineFn func(line string)
 
 // RunStreaming runs a remote command and streams combined stdout/stderr lines to onLine.
 func RunStreaming(client *ssh.Client, command string, onLine LineFn) error {
+	if client == nil {
+		return fmt.Errorf("ssh client is nil")
+	}
+	if strings.ContainsRune(command, 0) {
+		return fmt.Errorf("command contains NUL byte")
+	}
 	session, err := client.NewSession()
 	if err != nil {
 		return err
@@ -222,13 +355,35 @@ func RunStreaming(client *ssh.Client, command string, onLine LineFn) error {
 	}
 
 	var wg sync.WaitGroup
+	var lineMu sync.Mutex
+	emit := func(line string) {
+		if onLine == nil {
+			return
+		}
+		// stdout and stderr scan concurrently; callers append to log buffers
+		// that are not safe for concurrent use.
+		lineMu.Lock()
+		onLine(line)
+		lineMu.Unlock()
+	}
 	scan := func(r io.Reader) {
 		defer wg.Done()
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			if onLine != nil {
-				onLine(sc.Text())
+		// ReadString with chunking: a line longer than the old 1MiB scanner
+		// cap used to stop draining the pipe and deadlock session.Wait.
+		br := bufio.NewReaderSize(r, 64*1024)
+		var pending strings.Builder
+		for {
+			chunk, err := br.ReadString('\n')
+			pending.WriteString(chunk)
+			if strings.HasSuffix(chunk, "\n") || pending.Len() >= 256*1024 {
+				emit(strings.TrimRight(pending.String(), "\r\n"))
+				pending.Reset()
+			}
+			if err != nil {
+				if pending.Len() > 0 {
+					emit(strings.TrimRight(pending.String(), "\r\n"))
+				}
+				return
 			}
 		}
 	}
@@ -255,12 +410,17 @@ func RunArgsContext(ctx context.Context, client *ssh.Client, argv ...string) (st
 	if client == nil {
 		return "", "", fmt.Errorf("ssh client is nil")
 	}
+	for _, a := range argv {
+		if strings.ContainsRune(a, 0) {
+			return "", "", fmt.Errorf("argument contains NUL byte")
+		}
+	}
 	session, err := client.NewSession()
 	if err != nil {
 		return "", "", err
 	}
 	defer session.Close()
-	var outBuf, errBuf bytes.Buffer
+	var outBuf, errBuf cappedBuffer
 	session.Stdout = &outBuf
 	session.Stderr = &errBuf
 	done := make(chan struct{})
@@ -287,6 +447,11 @@ func RunArgsContext(ctx context.Context, client *ssh.Client, argv ...string) (st
 func RunArgsStreaming(client *ssh.Client, onLine LineFn, argv ...string) error {
 	if len(argv) == 0 {
 		return fmt.Errorf("empty argv")
+	}
+	for _, a := range argv {
+		if strings.ContainsRune(a, 0) {
+			return fmt.Errorf("argument contains NUL byte")
+		}
 	}
 	parts := make([]string, len(argv))
 	for i, a := range argv {
@@ -320,7 +485,26 @@ func ValidateDocker(client *ssh.Client) (version string, err error) {
 	return strings.TrimSpace(out), nil
 }
 
+// ValidNetworkName restricts docker network names to Docker's charset so a
+// name can never be parsed as a docker flag (e.g. --driver=host).
+func ValidNetworkName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for i, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '_' || r == '.' || r == '-'
+		if !ok || (i == 0 && r != '_' && !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
 func EnsureNetwork(client *ssh.Client, name string) error {
+	if !ValidNetworkName(name) {
+		return fmt.Errorf("invalid docker network name %q", name)
+	}
 	_, _, err := RunArgs(client, "docker", "network", "inspect", name)
 	if err == nil {
 		return nil
@@ -347,7 +531,10 @@ func EnsureDataDirs(client *ssh.Client) error {
 }
 
 func TCPReachable(host string, port int, timeout time.Duration) error {
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", host, port), timeout)
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("invalid port %d", port)
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, fmt.Sprintf("%d", port)), timeout)
 	if err != nil {
 		return err
 	}

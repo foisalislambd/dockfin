@@ -48,11 +48,13 @@ func DefaultHost(resourceType, resourceID, name string, isFile bool) string {
 	if isFile {
 		kind = "files"
 	}
+	// resourceID is a single path segment; never let it traverse.
+	id := pathSegment(resourceID)
 	switch resourceType {
 	case "database":
-		return path.Join("/data/dockfin/database-files", resourceID, kind, pathSegment(name))
+		return path.Join("/data/dockfin/database-files", id, kind, pathSegment(name))
 	default:
-		return path.Join("/data/dockfin/applications", resourceID, kind, pathSegment(name))
+		return path.Join("/data/dockfin/applications", id, kind, pathSegment(name))
 	}
 }
 
@@ -72,10 +74,14 @@ func ResolveHost(resourceType, resourceID, name, stored string, isFile bool) (st
 // ValidateResourceHost keeps a mount out of another resource and out of control-plane directories.
 func ValidateResourceHost(resourceType, resourceID, host string) error {
 	host = path.Clean(strings.TrimSpace(host))
-	if host == "/" || !strings.HasPrefix(host, "/") || strings.Contains(host, "..") {
+	if host == "/" || !strings.HasPrefix(host, "/") || strings.Contains(host, "..") ||
+		strings.ContainsAny(host, ":\n\r\x00") {
 		return fmt.Errorf("invalid mount host path")
 	}
-	if host == "/data/dockfin/log-drain.env" {
+	// The control-plane tree itself (and its parent) must never be mounted
+	// into a tenant container: it holds .env secrets, the panel database
+	// volume mounts, sentinel tokens and every other tenant's files.
+	if host == "/data" || host == "/data/dockfin" || host == "/data/dockfin/log-drain.env" {
 		return fmt.Errorf("host path %s is reserved", host)
 	}
 	for _, root := range []string{
@@ -86,20 +92,36 @@ func ValidateResourceHost(resourceType, resourceID, host string) error {
 		"/data/dockfin/proxy",
 		"/data/dockfin/backups",
 		"/data/dockfin/services",
+		"/data/dockfin/sentinel",
+		"/data/dockfin/github-runners",
+		// Host system trees: mounting these gives a container the host.
+		"/etc", "/root", "/proc", "/sys", "/dev", "/run", "/var/run",
+		"/boot", "/usr", "/bin", "/sbin", "/lib", "/lib64",
 	} {
 		if within(host, root) {
 			return fmt.Errorf("host path %s is reserved", host)
 		}
 	}
+	if path.Base(host) == "docker.sock" {
+		return fmt.Errorf("host path %s is reserved", host)
+	}
+	// Anything else under /data/dockfin (.env, docker-compose.yml, proxy,
+	// backups, other tenants) is reserved; only the own-resource trees
+	// below may be mounted.
+	if within(host, "/data/dockfin") &&
+		!within(host, "/data/dockfin/applications") &&
+		!within(host, "/data/dockfin/database-files") {
+		return fmt.Errorf("host path %s is reserved", host)
+	}
 	if within(host, "/data/dockfin/applications") {
-		own := "/data/dockfin/applications/" + resourceID
-		if resourceType != "application" || !within(host, own) {
+		own := "/data/dockfin/applications/" + pathSegment(resourceID)
+		if resourceType != "application" || host == "/data/dockfin/applications" || !within(host, own) {
 			return fmt.Errorf("host path belongs to another application")
 		}
 	}
 	if within(host, "/data/dockfin/database-files") {
-		own := "/data/dockfin/database-files/" + resourceID
-		if resourceType != "database" || !within(host, own) {
+		own := "/data/dockfin/database-files/" + pathSegment(resourceID)
+		if resourceType != "database" || host == "/data/dockfin/database-files" || !within(host, own) {
 			return fmt.Errorf("host path belongs to another database")
 		}
 	}
@@ -194,7 +216,8 @@ func Prepare(client *ssh.Client, host string, isFile bool, content string) error
 		return fmt.Errorf("server connection is required to prepare a mount")
 	}
 	host = path.Clean(strings.TrimSpace(host))
-	if !strings.HasPrefix(host, "/") || strings.Contains(host, "..") || host == "/" {
+	if !strings.HasPrefix(host, "/") || strings.Contains(host, "..") || host == "/" ||
+		strings.ContainsAny(host, ":\n\r\x00") {
 		return fmt.Errorf("invalid mount host path")
 	}
 	if isFile {

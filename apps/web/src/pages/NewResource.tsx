@@ -12,6 +12,7 @@ import {
   pageCatalog,
 } from '../lib/new-resource-catalog'
 import { Header } from '../components/ui/Header'
+import { storageSet } from '../lib/storage'
 
 type AppOption = {
   id: string
@@ -281,7 +282,7 @@ export function NewResourcePage() {
   }, [hasMoreServices, visibleCount, q, category])
 
   const goApp = (buildPack: string, sourceType?: string) => {
-    localStorage.setItem(LAST_ENV_KEY, envId)
+    storageSet(LAST_ENV_KEY, envId)
     if (buildPack === 'compose-empty') {
       void nav({
         to: '/projects/$projectId/environments/$envId/services/new',
@@ -302,7 +303,7 @@ export function NewResourcePage() {
   }
 
   const goDb = (engine: string) => {
-    localStorage.setItem(LAST_ENV_KEY, envId)
+    storageSet(LAST_ENV_KEY, envId)
     void nav({
       to: '/projects/$projectId/environments/$envId/databases/new',
       params: { projectId, envId },
@@ -319,7 +320,7 @@ export function NewResourcePage() {
         template: tpl.type,
       }),
     onSuccess: (svc) => {
-      localStorage.setItem(LAST_ENV_KEY, envId)
+      storageSet(LAST_ENV_KEY, envId)
       void qc.invalidateQueries({ queryKey: ['services'] })
       void qc.invalidateQueries({ queryKey: ['services', envId] })
       void nav({

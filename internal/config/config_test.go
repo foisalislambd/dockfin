@@ -27,3 +27,130 @@ func TestAllowsExampleMasterKeyInDevelopment(t *testing.T) {
 		t.Fatal("unsigned webhooks must stay off by default")
 	}
 }
+
+// setBaseEnv pins every variable Load reads so ambient env cannot leak in.
+func setBaseEnv(t *testing.T) {
+	t.Helper()
+	for k, v := range map[string]string{
+		"DOCKFIN_ENV":                "production",
+		"DOCKFIN_HTTP_ADDR":          ":8000",
+		"DOCKFIN_DATABASE_URL":       "postgres://dockfin:s3cret@postgres:5432/dockfin?sslmode=disable",
+		"DOCKFIN_MASTER_KEY":         "kX9$mQ2!vR8#zL5&pW7@nB4*tY6^hJ3%fD1",
+		"DOCKFIN_PUBLIC_URL":         "https://panel.example.com",
+		"DOCKFIN_CORS_ORIGINS":       "https://panel.example.com",
+		"DOCKFIN_COOKIE_SECURE":      "",
+		"DOCKFIN_RATE_LIMIT_STORE":   "memory",
+		"DOCKFIN_BOOTSTRAP_SSH_PORT": "",
+	} {
+		t.Setenv(k, v)
+	}
+}
+
+func TestProductionRejectsWeakMasterKeys(t *testing.T) {
+	for _, key := range []string{
+		"CHANGE-ME-TO-A-32-BYTE-SECRET-KEY!!",
+		"please-change-me-this-is-long-enough!!",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"abcdabcdabcdabcdabcdabcdabcdabcd",
+		"example-master-key-value-1234567890",
+	} {
+		setBaseEnv(t)
+		t.Setenv("DOCKFIN_MASTER_KEY", key)
+		if _, err := config.Load(); err == nil {
+			t.Fatalf("weak master key accepted: %q", key)
+		}
+	}
+	setBaseEnv(t)
+	t.Setenv("DOCKFIN_ENV", " Production ")
+	t.Setenv("DOCKFIN_MASTER_KEY", "change-me-to-a-32-byte-secret-key!!")
+	if _, err := config.Load(); err == nil {
+		t.Fatal("example key accepted with padded/capitalized production env")
+	}
+}
+
+func TestProductionConfigValidation(t *testing.T) {
+	setBaseEnv(t)
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Env != "production" || !cfg.CookieSecure {
+		t.Fatalf("cfg env=%q cookieSecure=%v", cfg.Env, cfg.CookieSecure)
+	}
+	if len(cfg.CORSOrigins) != 1 {
+		t.Fatalf("CORS origins not deduped: %v", cfg.CORSOrigins)
+	}
+
+	setBaseEnv(t)
+	t.Setenv("DOCKFIN_COOKIE_SECURE", "0") // copied from .env.example
+	cfg, err = config.Load()
+	if err != nil || !cfg.CookieSecure {
+		t.Fatalf("https public URL must force Secure cookie: %+v %v", cfg, err)
+	}
+
+	for name, kv := range map[string][2]string{
+		"javascript public url": {"DOCKFIN_PUBLIC_URL", "javascript://panel.example.com"},
+		"userinfo public url":   {"DOCKFIN_PUBLIC_URL", "https://user:pass@panel.example.com"},
+		"missing database url":  {"DOCKFIN_DATABASE_URL", ""},
+		"public db no tls":      {"DOCKFIN_DATABASE_URL", "postgres://dockfin:s3cret@db.example.com:5432/dockfin?sslmode=disable"},
+		"public db prefer":      {"DOCKFIN_DATABASE_URL", "postgres://dockfin:s3cret@db.example.com:5432/dockfin"},
+		"rate store typo":       {"DOCKFIN_RATE_LIMIT_STORE", "postgress"},
+		"bad cors origin":       {"DOCKFIN_CORS_ORIGINS", "panel.example.com"},
+		"cors origin path":      {"DOCKFIN_CORS_ORIGINS", "https://panel.example.com/app"},
+		"bad http addr":         {"DOCKFIN_HTTP_ADDR", "8000"},
+		"bad http port":         {"DOCKFIN_HTTP_ADDR", ":99999"},
+	} {
+		setBaseEnv(t)
+		t.Setenv(kv[0], kv[1])
+		if _, err := config.Load(); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+
+	setBaseEnv(t)
+	t.Setenv("DOCKFIN_DATABASE_URL", "postgres://dockfin:s3cret@db.example.com:5432/dockfin?sslmode=verify-full")
+	if _, err := config.Load(); err != nil {
+		t.Fatalf("public db with verify-full rejected: %v", err)
+	}
+}
+
+func TestSetupTokenFromEnv(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("DOCKFIN_SETUP_TOKEN", "  s3cret-setup-token  ")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SetupToken != "s3cret-setup-token" {
+		t.Fatalf("setup token not trimmed/loaded: %q", cfg.SetupToken)
+	}
+	setBaseEnv(t)
+	t.Setenv("DOCKFIN_SETUP_TOKEN", "")
+	cfg, err = config.Load()
+	if err != nil || cfg.SetupToken != "" {
+		t.Fatalf("empty setup token: %+v %v", cfg, err)
+	}
+}
+
+func TestNumericConfigClampsAndPort(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv("DOCKFIN_RATE_LIMIT_PER_MINUTE", "99999999999999999999999999")
+	t.Setenv("DOCKFIN_AUDIT_RETENTION_DAYS", "99999999999999999999999999")
+	t.Setenv("DOCKFIN_BOOTSTRAP_SSH_PORT", "99999")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RateLimitPerMinute <= 0 || cfg.AuditRetentionDays <= 0 {
+		t.Fatalf("overflow wrapped: rate=%d retention=%d", cfg.RateLimitPerMinute, cfg.AuditRetentionDays)
+	}
+	if cfg.BootstrapSSHPort != 22 {
+		t.Fatalf("out-of-range ssh port kept: %d", cfg.BootstrapSSHPort)
+	}
+	setBaseEnv(t)
+	t.Setenv("DOCKFIN_BOOTSTRAP_SSH_PORT", "2222")
+	cfg, err = config.Load()
+	if err != nil || cfg.BootstrapSSHPort != 2222 {
+		t.Fatalf("ssh port: %+v %v", cfg, err)
+	}
+}

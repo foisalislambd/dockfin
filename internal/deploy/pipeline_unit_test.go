@@ -136,7 +136,7 @@ func TestDockerfileDeployAgainstFakeSSH(t *testing.T) {
 	app.CustomDockerStopTimeout = 20
 	app.CustomLabels = "app=web"
 	app.IsForceHTTPS = true
-	if _, err := st.UpsertVolume(ctx, team.ID, "application", app.ID, "data", "/data", "/data/dockfin/volumes/web", false, nil); err != nil {
+	if _, err := st.UpsertVolume(ctx, team.ID, "application", app.ID, "data", "/data", "/data/dockfin/applications/"+app.ID.String()+"/volumes/web", false, nil); err != nil {
 		t.Fatal(err)
 	}
 	dep, err := st.CreateDeployment(ctx, team.ID, app.ID, nil, "", "", false, false, true, 0)
@@ -398,14 +398,20 @@ func dialReady(t *testing.T) *ssh.Client {
 
 func fakeStdout(command string) string {
 	switch {
-	case strings.Contains(command, "readlink -f"):
+	case strings.Contains(command, "find . -maxdepth"):
+		return "docker-compose.yml\n"
+	case strings.Contains(command, "readlink"):
 		target := "/data/dockfin"
 		for _, field := range strings.Fields(command) {
+			field = strings.Trim(field, "'\"")
 			if strings.HasPrefix(field, "/data/") {
 				target = field
 			}
 		}
-		return "RESOLVED " + target + "\nKIND dir\n"
+		if strings.Contains(command, "RESOLVED") {
+			return "RESOLVED " + target + "\nKIND dir\n"
+		}
+		return target + "\n"
 	case strings.Contains(command, ".State.Running"):
 		return "true\n"
 	case strings.Contains(command, "DOCKFIN_HC"):

@@ -29,7 +29,7 @@ func (s *Store) DatabaseInitScripts(ctx context.Context, teamID, id uuid.UUID) (
 	if enc == "" {
 		return nil, nil
 	}
-	plain, err := s.Box.DecryptString(enc)
+	plain, err := s.decryptString(enc)
 	if err != nil {
 		return nil, err
 	}
@@ -41,13 +41,21 @@ func (s *Store) DatabaseInitScripts(ctx context.Context, teamID, id uuid.UUID) (
 }
 
 func (s *Store) SetDatabaseInitScripts(ctx context.Context, teamID, id uuid.UUID, scripts []DatabaseInitScript) error {
+	if len(scripts) > 64 {
+		return errors.New("too many init scripts (max 64)")
+	}
+	for _, sc := range scripts {
+		if len(sc.Content) > 256<<10 {
+			return errors.New("init script too large (max 256 KiB)")
+		}
+	}
 	enc := ""
 	if len(scripts) > 0 {
 		raw, err := json.Marshal(scripts)
 		if err != nil {
 			return err
 		}
-		enc, err = s.Box.EncryptString(string(raw))
+		enc, err = s.encryptString(string(raw))
 		if err != nil {
 			return err
 		}

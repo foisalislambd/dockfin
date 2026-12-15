@@ -122,19 +122,19 @@ func (a *API) enqueuePreviewDeploy(ctx context.Context, app *store.Application, 
 			return res
 		}
 		assoc := strings.ToUpper(strings.TrimSpace(event.AuthorAssociation))
-		if assoc != "" {
-			trusted := false
-			for _, t := range []string{"OWNER", "MEMBER", "COLLABORATOR"} {
-				if assoc == t {
-					trusted = true
-					break
-				}
+		// Fail closed: providers that cannot prove author trust/fork status
+		// (GitLab/Bitbucket/Gitea payloads leave these empty) are untrusted.
+		trusted := false
+		for _, t := range []string{"OWNER", "MEMBER", "COLLABORATOR"} {
+			if assoc == t {
+				trusted = true
+				break
 			}
-			if !trusted {
-				res.Status = "skipped"
-				res.Message = "untrusted pull request author (enable public PR previews to allow)"
-				return res
-			}
+		}
+		if !trusted {
+			res.Status = "skipped"
+			res.Message = "untrusted pull request author (enable public PR previews to allow)"
+			return res
 		}
 	}
 	// PR/MR must target the app's configured branch.
@@ -166,6 +166,12 @@ func (a *API) enqueuePreviewDeploy(ctx context.Context, app *store.Application, 
 	if err != nil {
 		res.Status = "failed"
 		res.Message = err.Error()
+		return res
+	}
+	if err := a.claimDomainsErr(ctx, app.TeamID, "preview", preview.ID, preview.FQDN); err != nil {
+		_ = a.Store.DeletePreview(ctx, app.TeamID, app.ID, event.PRNumber)
+		res.Status = "failed"
+		res.Message = errDomainClaimed.Error()
 		return res
 	}
 	_ = a.syncManagedDNS(ctx, app.TeamID, "application_preview", preview.ID, dnsHostList(preview.FQDN), a.resolveAppServerID(ctx, app))

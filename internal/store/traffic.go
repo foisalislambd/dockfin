@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/dockfin/dockfin/internal/traffic"
@@ -39,6 +40,12 @@ func (s *Store) AddTraffic(ctx context.Context, serverID uuid.UUID, now time.Tim
 	if retentionDays < 1 {
 		retentionDays = 7
 	}
+	if retentionDays > 365 {
+		retentionDays = 365
+	}
+	if len(rows) > 10000 {
+		rows = rows[:10000]
+	}
 	now = now.UTC()
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -54,12 +61,22 @@ func (s *Store) AddTraffic(ctx context.Context, serverID uuid.UUID, now time.Tim
 			bucket = now
 		}
 		bucket = bucket.UTC().Truncate(time.Minute)
+		host := truncate(row.Host, 255)
+		path := row.Path
+		if i := strings.IndexByte(path, '?'); i >= 0 {
+			path = path[:i]
+		}
+		path = truncate(path, 512)
+		n := row.N
+		if n > 1000000 {
+			n = 1000000
+		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO traffic_requests (server_id, bucket, host, path, method, status_class, requests)
 			VALUES ($1,$2,$3,$4,$5,$6,$7)
 			ON CONFLICT (server_id, bucket, host, path, method, status_class)
 			DO UPDATE SET requests = traffic_requests.requests + EXCLUDED.requests
-		`, serverID, bucket, row.Host, row.Path, row.Method, row.Class, row.N); err != nil {
+		`, serverID, bucket, host, path, truncate(row.Method, 16), truncate(row.Class, 16), n); err != nil {
 			return err
 		}
 		client := traffic.ApplyIPMode(row.Client, mode)
@@ -71,7 +88,7 @@ func (s *Store) AddTraffic(ctx context.Context, serverID uuid.UUID, now time.Tim
 			VALUES ($1,$2,$3,$4,$5)
 			ON CONFLICT (server_id, bucket, host, client)
 			DO UPDATE SET requests = traffic_clients.requests + EXCLUDED.requests
-		`, serverID, bucket, row.Host, client, row.N); err != nil {
+		`, serverID, bucket, host, truncate(client, 64), n); err != nil {
 			return err
 		}
 	}

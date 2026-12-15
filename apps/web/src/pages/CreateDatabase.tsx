@@ -10,6 +10,7 @@ import {
 } from '../components/ui/forms'
 import { FormPageSkeleton } from '../components/ui/Skeleton'
 import { api, fetchAllEnvironments, LAST_ENV_KEY } from '../lib/api'
+import { storageGet, storageSet } from '../lib/storage'
 
 const ENGINES = [
   { id: 'postgresql', title: 'PostgreSQL', description: 'Relational DB — default for most apps.' },
@@ -43,7 +44,7 @@ export function CreateDatabasePage() {
   })
 
   useEffect(() => {
-    const saved = prefillEnv || localStorage.getItem(LAST_ENV_KEY) || ''
+    const saved = prefillEnv || storageGet(LAST_ENV_KEY) || ''
     const list = envs.data || []
     const pick = (saved && list.find((e) => e.id === saved)?.id) || list[0]?.id || ''
     setForm((f) => ({
@@ -81,7 +82,7 @@ export function CreateDatabasePage() {
   const create = useMutation({
     mutationFn: () => api.createDatabase(form),
     onSuccess: (data) => {
-      if (form.environment_id) localStorage.setItem(LAST_ENV_KEY, form.environment_id)
+      if (form.environment_id) storageSet(LAST_ENV_KEY, form.environment_id)
       void qc.invalidateQueries({ queryKey: ['databases'] })
       setCreatedId(data.database.id)
       if (data.password) {

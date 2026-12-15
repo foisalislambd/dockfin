@@ -3,6 +3,17 @@ const API_BASE = ''
 export type User = { id: string; email: string; name: string }
 export type Team = { id: string; name: string; personal: boolean; role?: string }
 
+// GET /auth/me. is_instance_admin is top-level (not on the user object) and
+// is the only gate for instance-wide settings; a team owner/admin role does
+// not imply it. Optional because older backends omit it — callers must
+// treat anything other than === true as not an instance admin.
+export type MeResponse = {
+  user: User
+  team: Team
+  teams: Team[]
+  is_instance_admin?: boolean
+}
+
 export type DeleteResourceBody = {
   confirmation_name?: string
   password?: string
@@ -25,14 +36,18 @@ export type BackgroundJob = {
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  code?: string
+  constructor(status: number, message: string, code?: string) {
     super(message)
+    this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
-export async function waitForJob(id: string): Promise<BackgroundJob> {
+export async function waitForJob(id: string, signal?: AbortSignal): Promise<BackgroundJob> {
   for (let i = 0; i < 120; i++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const job = await api.job(id)
     if (job.status === 'succeeded' || job.status === 'failed' || job.status === 'cancelled') {
       if (job.status !== 'succeeded') throw new Error(job.error || `Job ${job.status}`)
@@ -43,38 +58,70 @@ export async function waitForJob(id: string): Promise<BackgroundJob> {
   throw new Error('The job is still running. Refresh in a moment to see the result.')
 }
 
+const UNAUTHORIZED_EXEMPT = [
+  '/api/v1/auth/login',
+  '/api/v1/auth/register',
+  '/api/v1/auth/me',
+  '/api/v1/auth/passkeys/login',
+  '/api/v1/auth/forgot-password',
+  '/api/v1/auth/reset-password',
+  '/api/v1/invitations/preview',
+]
+
+function errorMessageFromBody(body: unknown, fallback: string): string {
+  if (body && typeof body === 'object') {
+    const err = (body as { error?: unknown; message?: unknown }).error
+    if (typeof err === 'string' && err.trim()) return err
+    const msg = (body as { message?: unknown }).message
+    if (typeof msg === 'string' && msg.trim()) return msg
+  }
+  return fallback
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type') && init?.body) {
     headers.set('Content-Type', 'application/json')
   }
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    credentials: 'include',
-    headers,
-  })
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      credentials: 'include',
+      headers,
+    })
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') throw e
+    throw new ApiError(0, 'Could not reach the Dockfin API. Check your connection and try again.')
+  }
   if (!res.ok) {
-    let msg = res.statusText
+    // HTTP/2 responses often have an empty statusText.
+    let msg = res.statusText || `Request failed (${res.status})`
+    let code: string | undefined
     try {
-      const body = await res.json()
-      msg = body.error || msg
+      const body: unknown = await res.json()
+      msg = errorMessageFromBody(body, msg)
+      if (body && typeof body === 'object') {
+        const c = (body as { code?: unknown }).code
+        if (typeof c === 'string' && c) code = c
+      }
     } catch {
-      /* ignore */
+      /* non-JSON error body — keep status text */
     }
     // Don't emit for login/register/me — AuthProvider owns bootstrap; me 401 is expected when logged out
-    if (
-      res.status === 401 &&
-      !path.includes('/auth/login') &&
-      !path.includes('/auth/register') &&
-      !path.includes('/auth/me') &&
-      !path.includes('/invitations/preview')
-    ) {
+    if (res.status === 401 && !UNAUTHORIZED_EXEMPT.some((prefix) => path.startsWith(prefix))) {
       window.dispatchEvent(new CustomEvent('dockfin:unauthorized'))
     }
-    throw new ApiError(res.status, msg)
+    throw new ApiError(res.status, msg, code)
   }
   if (res.status === 204) return undefined as T
-  return res.json()
+  const text = await res.text()
+  if (!text.trim()) return undefined as T
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new ApiError(res.status, 'The Dockfin API returned an unexpected response.')
+  }
 }
 
 export type CreateServerBody = {
@@ -120,15 +167,16 @@ export type ProvisionedInstance = {
 export const api = {
   health: () => request<{ status: string }>('/health'),
   version: () => request<{ version: string; name: string; license?: string }>('/api/v1/version'),
-  me: () => request<{ user: User; team: Team; teams: Team[] }>('/api/v1/auth/me'),
+  me: () => request<MeResponse>('/api/v1/auth/me'),
   registrationStatus: () =>
-    request<{ registration_enabled: boolean }>('/api/v1/auth/registration'),
+    request<{ registration_enabled: boolean; setup_token_required?: boolean }>(
+      '/api/v1/auth/registration',
+    ),
   login: (email: string, password: string) =>
     request<{
       user?: User
       team?: Team
       teams?: Team[]
-      token?: string
       status?: string
       challenge_id?: string
     }>('/api/v1/auth/login', {
@@ -136,7 +184,7 @@ export const api = {
       body: JSON.stringify({ email, password }),
     }),
   login2FA: (body: { challenge_id: string; code?: string; recovery_code?: string }) =>
-    request<{ user: User; team: Team; teams: Team[]; token: string }>('/api/v1/auth/login/2fa', {
+    request<{ user: User; team: Team; teams: Team[] }>('/api/v1/auth/login/2fa', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -151,7 +199,6 @@ export const api = {
       user?: User
       team?: Team
       teams?: Team[]
-      token?: string
       status?: string
       challenge_id?: string
     }>('/api/v1/auth/passkeys/login/finish', {
@@ -173,12 +220,12 @@ export const api = {
       body: JSON.stringify({ session_id, name, credential }),
     }),
   renamePasskey: (id: string, name: string) =>
-    request<{ status: string }>(`/api/v1/auth/passkeys/${id}`, {
+    request<{ status: string }>(`/api/v1/auth/passkeys/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ name }),
     }),
   deletePasskey: (id: string) =>
-    request<{ status: string }>(`/api/v1/auth/passkeys/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   setPasskeysEnabled: (enabled: boolean) =>
     request<{ enabled: boolean }>('/api/v1/settings/passkeys', {
       method: 'PUT',
@@ -216,11 +263,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ name, description }),
     }),
-  register: (name: string, email: string, password: string) =>
+  register: (name: string, email: string, password: string, setupToken?: string) =>
     request<{
       user: User
       team: Team
-      token: string
       registration_disabled?: boolean
       server?: Server
       bootstrap?: {
@@ -233,7 +279,7 @@ export const api = {
       bootstrap_error?: string
     }>('/api/v1/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ name, email, password }),
+      body: JSON.stringify({ name, email, password, setup_token: setupToken || undefined }),
     }),
   bootstrapSelf: (start_proxy = true) =>
     request<{
@@ -256,51 +302,51 @@ export const api = {
   teams: () => request<{ teams: Team[] }>('/api/v1/teams'),
 
   servers: () => request<{ servers: Server[] }>('/api/v1/servers'),
-  getServer: (id: string) => request<Server>(`/api/v1/servers/${id}`),
+  getServer: (id: string) => request<Server>(`/api/v1/servers/${encodeURIComponent(id)}`),
   createServer: (body: CreateServerBody) =>
     request<Server>('/api/v1/servers', { method: 'POST', body: JSON.stringify(body) }),
   deleteServer: (id: string) =>
-    request<{ status: string }>(`/api/v1/servers/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   validateServer: (id: string) =>
     request<{ reachable?: boolean; usable?: boolean; error?: string }>(
-      `/api/v1/servers/${id}/validate`,
+      `/api/v1/servers/${encodeURIComponent(id)}/validate`,
       { method: 'POST' },
     ),
   startProxy: (id: string) =>
-    request(`/api/v1/servers/${id}/proxy/start`, { method: 'POST' }),
+    request(`/api/v1/servers/${encodeURIComponent(id)}/proxy/start`, { method: 'POST' }),
   stopProxy: (id: string) =>
-    request(`/api/v1/servers/${id}/proxy/stop`, { method: 'POST' }),
+    request(`/api/v1/servers/${encodeURIComponent(id)}/proxy/stop`, { method: 'POST' }),
   proxyLogs: (id: string, tail = 200) =>
-    request<{ logs: string; error?: string }>(`/api/v1/servers/${id}/proxy/logs?tail=${tail}`),
+    request<{ logs: string; error?: string }>(`/api/v1/servers/${encodeURIComponent(id)}/proxy/logs?tail=${encodeURIComponent(String(tail))}`),
   listProxyDynamic: (id: string) =>
-    request<{ configurations: ServerProxyConfiguration[] }>(`/api/v1/servers/${id}/proxy/dynamic`),
+    request<{ configurations: ServerProxyConfiguration[] }>(`/api/v1/servers/${encodeURIComponent(id)}/proxy/dynamic`),
   upsertProxyDynamic: (id: string, body: { name: string; value: string }) =>
-    request<ServerProxyConfiguration>(`/api/v1/servers/${id}/proxy/dynamic`, {
+    request<ServerProxyConfiguration>(`/api/v1/servers/${encodeURIComponent(id)}/proxy/dynamic`, {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
   deleteProxyDynamic: (serverId: string, configId: string) =>
-    request<{ status: string }>(`/api/v1/servers/${serverId}/proxy/dynamic/${configId}`, {
+    request<{ status: string }>(`/api/v1/servers/${encodeURIComponent(serverId)}/proxy/dynamic/${encodeURIComponent(configId)}`, {
       method: 'DELETE',
     }),
-  getServerOps: (id: string) => request<ServerOpsSettings>(`/api/v1/servers/${id}/ops`),
+  getServerOps: (id: string) => request<ServerOpsSettings>(`/api/v1/servers/${encodeURIComponent(id)}/ops`),
   serverTraffic: (id: string, range = '24h') =>
-    request<TrafficReport>(`/api/v1/servers/${id}/traffic?range=${range}`),
+    request<TrafficReport>(`/api/v1/servers/${encodeURIComponent(id)}/traffic?range=${encodeURIComponent(range)}`),
   githubRunners: (id: string) =>
     request<{ config: GithubRunnerConfig | null; executions: GithubRunnerExecution[] }>(
-      `/api/v1/servers/${id}/github-runners`,
+      `/api/v1/servers/${encodeURIComponent(id)}/github-runners`,
     ),
   saveGithubRunners: (id: string, body: GithubRunnerConfigInput) =>
-    request<GithubRunnerConfig>(`/api/v1/servers/${id}/github-runners`, {
+    request<GithubRunnerConfig>(`/api/v1/servers/${encodeURIComponent(id)}/github-runners`, {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
   applicationTraffic: (id: string, range = '24h') =>
-    request<TrafficReport>(`/api/v1/applications/${id}/traffic?range=${range}`),
+    request<TrafficReport>(`/api/v1/applications/${encodeURIComponent(id)}/traffic?range=${encodeURIComponent(range)}`),
   serviceTraffic: (id: string, range = '24h') =>
-    request<TrafficReport>(`/api/v1/services/${id}/traffic?range=${range}`),
+    request<TrafficReport>(`/api/v1/services/${encodeURIComponent(id)}/traffic?range=${encodeURIComponent(range)}`),
   patchServerOps: (id: string, body: Partial<ServerOpsSettings>) =>
-    request<{ status: string; warnings?: string[] }>(`/api/v1/servers/${id}/ops`, {
+    request<{ status: string; warnings?: string[] }>(`/api/v1/servers/${encodeURIComponent(id)}/ops`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
@@ -310,29 +356,29 @@ export const api = {
     cloudflare_tunnel_token?: string,
   ) =>
     request<{ status: string; enabled?: boolean }>(
-      `/api/v1/servers/${id}/cloudflare-tunnel/${action}`,
+      `/api/v1/servers/${encodeURIComponent(id)}/cloudflare-tunnel/${encodeURIComponent(action)}`,
       { method: 'POST', body: JSON.stringify({ cloudflare_tunnel_token }) },
     ),
   checkServerPatches: (id: string) =>
-    request<{ output: string; count: number }>(`/api/v1/servers/${id}/patches/check`, {
+    request<{ output: string; count: number }>(`/api/v1/servers/${encodeURIComponent(id)}/patches/check`, {
       method: 'POST',
     }),
   sentinelAction: (id: string, action: 'install' | 'restart' | 'stop') =>
-    request<{ status: string; sentinel_token?: string }>(`/api/v1/servers/${id}/sentinel/${action}`, {
+    request<{ status: string; sentinel_token?: string }>(`/api/v1/servers/${encodeURIComponent(id)}/sentinel/${encodeURIComponent(action)}`, {
       method: 'POST',
     }),
   rotateSentinelToken: (id: string) =>
-    request<{ sentinel_token: string }>(`/api/v1/servers/${id}/sentinel/rotate-token`, {
+    request<{ sentinel_token: string }>(`/api/v1/servers/${encodeURIComponent(id)}/sentinel/rotate-token`, {
       method: 'POST',
     }),
   sentinelLogs: (id: string, tail = 200) =>
-    request<{ logs: string; error?: string }>(`/api/v1/servers/${id}/sentinel/logs?tail=${tail}`),
+    request<{ logs: string; error?: string }>(`/api/v1/servers/${encodeURIComponent(id)}/sentinel/logs?tail=${encodeURIComponent(String(tail))}`),
   runDockerCleanup: (id: string) =>
     request<{ job: BackgroundJob; execution_id: string; status: string }>(
-      `/api/v1/servers/${id}/docker-cleanup`,
+      `/api/v1/servers/${encodeURIComponent(id)}/docker-cleanup`,
       { method: 'POST' },
     ),
-  job: (id: string) => request<BackgroundJob>(`/api/v1/jobs/${id}`),
+  job: (id: string) => request<BackgroundJob>(`/api/v1/jobs/${encodeURIComponent(id)}`),
   jobs: () => request<{ jobs: BackgroundJob[] }>('/api/v1/jobs'),
   deletions: () =>
     request<{
@@ -356,11 +402,11 @@ export const api = {
     }),
   dockerCleanupExecutions: (id: string, limit = 50) =>
     request<{ executions: DockerCleanupExecution[] }>(
-      `/api/v1/servers/${id}/docker-cleanup/executions?limit=${limit}`,
+      `/api/v1/servers/${encodeURIComponent(id)}/docker-cleanup/executions?limit=${encodeURIComponent(String(limit))}`,
     ),
 
   keys: () => request<{ private_keys: Key[] }>('/api/v1/private-keys'),
-  getKey: (id: string) => request<Key>(`/api/v1/private-keys/${id}`),
+  getKey: (id: string) => request<Key>(`/api/v1/private-keys/${encodeURIComponent(id)}`),
   createKey: (name: string, private_key: string, description = '') =>
     request<Key>('/api/v1/private-keys', {
       method: 'POST',
@@ -372,19 +418,19 @@ export const api = {
       body: JSON.stringify({ type, name, description }),
     }),
   updateKey: (id: string, name: string, description = '') =>
-    request<Key>(`/api/v1/private-keys/${id}`, {
+    request<Key>(`/api/v1/private-keys/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ name, description }),
     }),
   deleteKey: (id: string) =>
-    request<{ status: string }>(`/api/v1/private-keys/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/private-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   cleanupUnusedKeys: () =>
     request<{ status: string; deleted: number }>('/api/v1/private-keys/cleanup-unused', {
       method: 'POST',
     }),
 
   cloudTokens: () => request<{ cloud_tokens: CloudProviderToken[] }>('/api/v1/cloud-tokens'),
-  getCloudToken: (id: string) => request<CloudProviderToken>(`/api/v1/cloud-tokens/${id}`),
+  getCloudToken: (id: string) => request<CloudProviderToken>(`/api/v1/cloud-tokens/${encodeURIComponent(id)}`),
   createCloudToken: (body: {
     provider: 'hetzner' | 'digitalocean' | 'vultr' | 'cloudflare' | 'hostinger'
     name: string
@@ -400,43 +446,43 @@ export const api = {
     id: string,
     body: { name: string; description?: string; token?: string },
   ) =>
-    request<CloudProviderToken>(`/api/v1/cloud-tokens/${id}`, {
+    request<CloudProviderToken>(`/api/v1/cloud-tokens/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
   deleteCloudToken: (id: string) =>
-    request<{ status: string }>(`/api/v1/cloud-tokens/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/cloud-tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   validateCloudToken: (id: string) =>
-    request<{ status: string }>(`/api/v1/cloud-tokens/${id}/validate`, { method: 'POST' }),
+    request<{ status: string }>(`/api/v1/cloud-tokens/${encodeURIComponent(id)}/validate`, { method: 'POST' }),
   syncCloudflareZones: (id: string) =>
     request<{ zones: { id: string; name: string }[]; retained: string[] }>(
-      `/api/v1/cloud-tokens/${id}/dns-zones/sync`,
+      `/api/v1/cloud-tokens/${encodeURIComponent(id)}/dns-zones/sync`,
       { method: 'POST' },
     ),
   cloudProviderDefaults: (id: string) =>
-    request<CloudProviderDefaults>(`/api/v1/cloud-tokens/${id}/defaults`),
+    request<CloudProviderDefaults>(`/api/v1/cloud-tokens/${encodeURIComponent(id)}/defaults`),
   provisionServer: (body: ProvisionServerBody) =>
     request<{ server: Server; cloud: ProvisionedInstance }>(
-      `/api/v1/cloud-tokens/${body.cloud_token_id}/provision`,
+      `/api/v1/cloud-tokens/${encodeURIComponent(body.cloud_token_id)}/provision`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
 
   cloudInitScripts: () =>
     request<{ cloud_init_scripts: CloudInitScript[] }>('/api/v1/cloud-init-scripts'),
   getCloudInitScript: (id: string) =>
-    request<CloudInitScript>(`/api/v1/cloud-init-scripts/${id}`),
+    request<CloudInitScript>(`/api/v1/cloud-init-scripts/${encodeURIComponent(id)}`),
   createCloudInitScript: (name: string, script: string) =>
     request<CloudInitScript>('/api/v1/cloud-init-scripts', {
       method: 'POST',
       body: JSON.stringify({ name, script }),
     }),
   updateCloudInitScript: (id: string, name: string, script: string) =>
-    request<CloudInitScript>(`/api/v1/cloud-init-scripts/${id}`, {
+    request<CloudInitScript>(`/api/v1/cloud-init-scripts/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ name, script }),
     }),
   deleteCloudInitScript: (id: string) =>
-    request<{ status: string }>(`/api/v1/cloud-init-scripts/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/cloud-init-scripts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   integrationTokens: () =>
     request<{ integration_tokens: IntegrationToken[] }>('/api/v1/integration-tokens'),
@@ -452,17 +498,17 @@ export const api = {
       body: JSON.stringify(body),
     }),
   deleteIntegrationToken: (id: string) =>
-    request<{ status: string }>(`/api/v1/integration-tokens/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/integration-tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   validateIntegrationToken: (id: string) =>
-    request<{ status: string }>(`/api/v1/integration-tokens/${id}/validate`, { method: 'POST' }),
+    request<{ status: string }>(`/api/v1/integration-tokens/${encodeURIComponent(id)}/validate`, { method: 'POST' }),
   integrationTokenKeys: (id: string, settings: SecretManagerSettings) =>
-    request<{ keys: string[] }>(`/api/v1/integration-tokens/${id}/keys`, {
+    request<{ keys: string[] }>(`/api/v1/integration-tokens/${encodeURIComponent(id)}/keys`, {
       method: 'POST',
       body: JSON.stringify({ settings }),
     }),
   secretManager: (resourceType: string, resourceId: string) =>
     request<SecretManagerLink>(
-      `/api/v1/secret-manager?resource_type=${encodeURIComponent(resourceType)}&resource_id=${resourceId}`,
+      `/api/v1/secret-manager?resource_type=${encodeURIComponent(resourceType)}&resource_id=${encodeURIComponent(resourceId)}`,
     ),
   saveSecretManager: (body: {
     resource_type: string
@@ -476,7 +522,7 @@ export const api = {
     }),
   deleteSecretManager: (resourceType: string, resourceId: string) =>
     request<{ status: string }>(
-      `/api/v1/secret-manager?resource_type=${encodeURIComponent(resourceType)}&resource_id=${resourceId}`,
+      `/api/v1/secret-manager?resource_type=${encodeURIComponent(resourceType)}&resource_id=${encodeURIComponent(resourceId)}`,
       { method: 'DELETE' },
     ),
   importSecretManager: (resourceType: string, resourceId: string) =>
@@ -486,27 +532,27 @@ export const api = {
     }),
 
   projects: () => request<{ projects: Project[] }>('/api/v1/projects'),
-  getProject: (id: string) => request<Project>(`/api/v1/projects/${id}`),
+  getProject: (id: string) => request<Project>(`/api/v1/projects/${encodeURIComponent(id)}`),
   createProject: (name: string, description = '') =>
     request<{ project: Project; environment: Environment }>('/api/v1/projects', {
       method: 'POST',
       body: JSON.stringify({ name, description }),
     }),
   updateProject: (id: string, name: string, description = '') =>
-    request<Project>(`/api/v1/projects/${id}`, {
+    request<Project>(`/api/v1/projects/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ name, description }),
     }),
   deleteProject: (id: string, body?: DeleteResourceBody) =>
-    request<{ status: string }>(`/api/v1/projects/${id}`, {
+    request<{ status: string }>(`/api/v1/projects/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       body: body ? JSON.stringify(body) : undefined,
     }),
   environments: (projectId: string) =>
-    request<{ environments: Environment[] }>(`/api/v1/projects/${projectId}/environments`),
+    request<{ environments: Environment[] }>(`/api/v1/projects/${encodeURIComponent(projectId)}/environments`),
   getEnvironment: (projectId: string, envId: string) =>
-    request<Environment>(`/api/v1/projects/${projectId}/environments/${envId}`),
-  getEnvironmentById: (envId: string) => request<Environment>(`/api/v1/environments/${envId}`),
+    request<Environment>(`/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(envId)}`),
+  getEnvironmentById: (envId: string) => request<Environment>(`/api/v1/environments/${encodeURIComponent(envId)}`),
   moveResource: (body: {
     resource_type: 'application' | 'database' | 'service'
     resource_id: string
@@ -517,23 +563,23 @@ export const api = {
       body: JSON.stringify(body),
     }),
   createEnvironment: (projectId: string, name: string, description = '') =>
-    request<Environment>(`/api/v1/projects/${projectId}/environments`, {
+    request<Environment>(`/api/v1/projects/${encodeURIComponent(projectId)}/environments`, {
       method: 'POST',
       body: JSON.stringify({ name, description }),
     }),
   updateEnvironment: (projectId: string, envId: string, name: string, description = '') =>
-    request<Environment>(`/api/v1/projects/${projectId}/environments/${envId}`, {
+    request<Environment>(`/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(envId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ name, description }),
     }),
   setDeployFreeze: (projectId: string, envId: string, frozen: boolean, reason = '') =>
-    request<Environment>(`/api/v1/projects/${projectId}/environments/${envId}/freeze`, {
+    request<Environment>(`/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(envId)}/freeze`, {
       method: 'PUT',
       body: JSON.stringify({ frozen, reason }),
     }),
   overview: () => request<TeamOverview>('/api/v1/overview'),
   deleteEnvironment: (projectId: string, envId: string, body?: DeleteResourceBody) =>
-    request<{ status: string }>(`/api/v1/projects/${projectId}/environments/${envId}`, {
+    request<{ status: string }>(`/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(envId)}`, {
       method: 'DELETE',
       body: body ? JSON.stringify(body) : undefined,
     }),
@@ -543,19 +589,19 @@ export const api = {
       applications: number
       databases: number
       services: number
-    }>(`/api/v1/projects/${projectId}/environments/${envId}/clone`, {
+    }>(`/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(envId)}/clone`, {
       method: 'POST',
       body: JSON.stringify({ name, description }),
     }),
   environmentTags: (projectId: string, envId: string) =>
     request<{
       resource_tags: Array<{ resource_type: string; resource_id: string; tags: Tag[] }>
-    }>(`/api/v1/projects/${projectId}/environments/${envId}/tags`),
+    }>(`/api/v1/projects/${encodeURIComponent(projectId)}/environments/${encodeURIComponent(envId)}/tags`),
 
   tags: () => request<{ tags: Tag[] }>('/api/v1/tags'),
   createTag: (name: string, color = '#14b8a6') =>
     request<Tag>('/api/v1/tags', { method: 'POST', body: JSON.stringify({ name, color }) }),
-  deleteTag: (id: string) => request<{ status: string }>(`/api/v1/tags/${id}`, { method: 'DELETE' }),
+  deleteTag: (id: string) => request<{ status: string }>(`/api/v1/tags/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   attachTag: (body: {
     tag_id?: string
     name?: string
@@ -565,26 +611,26 @@ export const api = {
   }) => request<{ tags: Tag[] }>('/api/v1/tags/attach', { method: 'POST', body: JSON.stringify(body) }),
   detachTag: (tagId: string, resource_type: string, resource_id: string) =>
     request<{ status: string }>(
-      `/api/v1/tags/${tagId}/attach?resource_type=${encodeURIComponent(resource_type)}&resource_id=${resource_id}`,
+      `/api/v1/tags/${encodeURIComponent(tagId)}/attach?resource_type=${encodeURIComponent(resource_type)}&resource_id=${encodeURIComponent(resource_id)}`,
       { method: 'DELETE' },
     ),
   tagResources: (tagId: string) =>
-    request<{ resources: TaggedResource[] }>(`/api/v1/tags/${tagId}/resources`),
+    request<{ resources: TaggedResource[] }>(`/api/v1/tags/${encodeURIComponent(tagId)}/resources`),
 
   applications: (environment_id?: string) =>
     request<{ applications: Application[] }>(
-      `/api/v1/applications${environment_id ? `?environment_id=${environment_id}` : ''}`,
+      `/api/v1/applications${environment_id ? `?environment_id=${encodeURIComponent(environment_id)}` : ''}`,
     ),
-  application: (id: string) => request<Application>(`/api/v1/applications/${id}`),
+  application: (id: string) => request<Application>(`/api/v1/applications/${encodeURIComponent(id)}`),
   createApplication: (body: Record<string, unknown>) =>
     request<Application>('/api/v1/applications', { method: 'POST', body: JSON.stringify(body) }),
   deleteApplication: (id: string, body?: DeleteResourceBody) =>
-    request<{ job: BackgroundJob; status: string }>(`/api/v1/applications/${id}`, {
+    request<{ job: BackgroundJob; status: string }>(`/api/v1/applications/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       body: body ? JSON.stringify(body) : undefined,
     }),
   updateApplication: (id: string, body: Record<string, unknown>) =>
-    request<Application & { dns_warnings?: string[] }>(`/api/v1/applications/${id}`, {
+    request<Application & { dns_warnings?: string[] }>(`/api/v1/applications/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
@@ -592,87 +638,87 @@ export const api = {
     request<{
       maintenance_enabled: boolean
       maintenance_message: string
-    }>(`/api/v1/${kind}/${id}/maintenance`),
+    }>(`/api/v1/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/maintenance`),
   setMaintenance: (kind: 'applications' | 'services', id: string, enabled: boolean, message: string) =>
     request<{ maintenance_enabled: boolean; maintenance_message: string; warnings?: string[] }>(
-      `/api/v1/${kind}/${id}/maintenance`,
+      `/api/v1/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/maintenance`,
       { method: 'PUT', body: JSON.stringify({ enabled, message }) },
     ),
   containerFiles: (kind: 'applications' | 'services' | 'databases', id: string, path: string, container?: string) =>
     request<{ path: string; container: string; entries: ContainerFile[] }>(
-      `/api/v1/${kind}/${id}/files?path=${encodeURIComponent(path)}${container ? `&container=${encodeURIComponent(container)}` : ''}`,
+      `/api/v1/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}${container ? `&container=${encodeURIComponent(container)}` : ''}`,
     ),
   readContainerFile: (kind: 'applications' | 'services' | 'databases', id: string, path: string, container?: string) =>
     request<{ path: string; container: string; size: number; content: string }>(
-      `/api/v1/${kind}/${id}/files/content?path=${encodeURIComponent(path)}${container ? `&container=${encodeURIComponent(container)}` : ''}`,
+      `/api/v1/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/files/content?path=${encodeURIComponent(path)}${container ? `&container=${encodeURIComponent(container)}` : ''}`,
     ),
   writeContainerFile: (kind: 'applications' | 'services' | 'databases', id: string, body: { path: string; container?: string; content: string }) =>
-    request<{ status: string }>(`/api/v1/${kind}/${id}/files/content`, { method: 'PUT', body: JSON.stringify(body) }),
+    request<{ status: string }>(`/api/v1/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/files/content`, { method: 'PUT', body: JSON.stringify(body) }),
   mkdirContainer: (kind: 'applications' | 'services' | 'databases', id: string, body: { path: string; container?: string }) =>
-    request<{ status: string }>(`/api/v1/${kind}/${id}/files/mkdir`, { method: 'POST', body: JSON.stringify(body) }),
+    request<{ status: string }>(`/api/v1/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/files/mkdir`, { method: 'POST', body: JSON.stringify(body) }),
   deleteContainerFile: (kind: 'applications' | 'services' | 'databases', id: string, body: { path: string; container?: string; confirm: string }) =>
-    request<{ status: string }>(`/api/v1/${kind}/${id}/files/content`, { method: 'DELETE', body: JSON.stringify(body) }),
+    request<{ status: string }>(`/api/v1/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/files/content`, { method: 'DELETE', body: JSON.stringify(body) }),
   flushDatabaseCache: (id: string) =>
-    request<{ status: string; output: string }>(`/api/v1/databases/${id}/flush-cache`, {
+    request<{ status: string; output: string }>(`/api/v1/databases/${encodeURIComponent(id)}/flush-cache`, {
       method: 'POST',
       body: JSON.stringify({ confirm: 'FLUSH' }),
     }),
-  serverHealth: (id: string) => request<ServerHealth>(`/api/v1/servers/${id}/health`),
+  serverHealth: (id: string) => request<ServerHealth>(`/api/v1/servers/${encodeURIComponent(id)}/health`),
   checkServerHealth: (id: string) =>
     request<{ health: ServerHealth; notices: Array<{ type: string; title: string; message: string }>; warnings?: string[] }>(
-      `/api/v1/servers/${id}/health/check`,
+      `/api/v1/servers/${encodeURIComponent(id)}/health/check`,
       { method: 'POST' },
     ),
   detectPublicIP: () =>
     request<{ public_ipv4: string; public_ipv6: string }>('/api/v1/settings/detect-public-ip', { method: 'POST' }),
   deployApplication: (id: string, force_rebuild = false, override_freeze = false) =>
-    request<Deployment>(`/api/v1/applications/${id}/deploy`, {
+    request<Deployment>(`/api/v1/applications/${encodeURIComponent(id)}/deploy`, {
       method: 'POST',
       body: JSON.stringify({ force_rebuild, override_freeze }),
     }),
   startApplication: (id: string) =>
-    request<Application>(`/api/v1/applications/${id}/start`, { method: 'POST' }),
+    request<Application>(`/api/v1/applications/${encodeURIComponent(id)}/start`, { method: 'POST' }),
   stopApplication: (id: string) =>
-    request<Application>(`/api/v1/applications/${id}/stop`, { method: 'POST' }),
+    request<Application>(`/api/v1/applications/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   restartApplication: (id: string) =>
-    request<Application>(`/api/v1/applications/${id}/restart`, { method: 'POST' }),
+    request<Application>(`/api/v1/applications/${encodeURIComponent(id)}/restart`, { method: 'POST' }),
   applicationContainers: (id: string) =>
-    request<{ containers: string[] }>(`/api/v1/applications/${id}/containers`),
+    request<{ containers: string[] }>(`/api/v1/applications/${encodeURIComponent(id)}/containers`),
   applicationBackups: (id: string) =>
-    request<{ backup_executions: BackupExecution[] }>(`/api/v1/applications/${id}/backups`),
+    request<{ backup_executions: BackupExecution[] }>(`/api/v1/applications/${encodeURIComponent(id)}/backups`),
   runApplicationBackup: (id: string) =>
-    request<BackupExecution>(`/api/v1/applications/${id}/backups`, { method: 'POST' }),
+    request<BackupExecution>(`/api/v1/applications/${encodeURIComponent(id)}/backups`, { method: 'POST' }),
   additionalDestinations: (id: string) =>
-    request<{ destination_ids: string[] }>(`/api/v1/applications/${id}/additional-destinations`),
+    request<{ destination_ids: string[] }>(`/api/v1/applications/${encodeURIComponent(id)}/additional-destinations`),
   setAdditionalDestinations: (id: string, destination_ids: string[]) =>
-    request<{ destination_ids: string[] }>(`/api/v1/applications/${id}/additional-destinations`, {
+    request<{ destination_ids: string[] }>(`/api/v1/applications/${encodeURIComponent(id)}/additional-destinations`, {
       method: 'PUT',
       body: JSON.stringify({ destination_ids }),
     }),
   applicationMetrics: (id: string) =>
-    request<{ containers: AppContainerMetric[] }>(`/api/v1/applications/${id}/metrics`),
+    request<{ containers: AppContainerMetric[] }>(`/api/v1/applications/${encodeURIComponent(id)}/metrics`),
   serviceMetrics: (id: string) =>
-    request<{ containers: AppContainerMetric[] }>(`/api/v1/services/${id}/metrics`),
+    request<{ containers: AppContainerMetric[] }>(`/api/v1/services/${encodeURIComponent(id)}/metrics`),
   databaseMetrics: (id: string) =>
-    request<{ containers: AppContainerMetric[] }>(`/api/v1/databases/${id}/metrics`),
+    request<{ containers: AppContainerMetric[] }>(`/api/v1/databases/${encodeURIComponent(id)}/metrics`),
   listAppVolumes: (id: string) =>
-    request<{ volumes: AppVolume[] }>(`/api/v1/applications/${id}/volumes`),
+    request<{ volumes: AppVolume[] }>(`/api/v1/applications/${encodeURIComponent(id)}/volumes`),
   upsertAppVolume: (
     id: string,
     body: { name: string; mount_path: string; host_path?: string; is_file?: boolean; content?: string },
   ) =>
-    request<AppVolume>(`/api/v1/applications/${id}/volumes`, {
+    request<AppVolume>(`/api/v1/applications/${encodeURIComponent(id)}/volumes`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
   deleteAppVolume: (id: string, volumeId: string) =>
-    request<{ status: string }>(`/api/v1/applications/${id}/volumes/${volumeId}`, {
+    request<{ status: string }>(`/api/v1/applications/${encodeURIComponent(id)}/volumes/${encodeURIComponent(volumeId)}`, {
       method: 'DELETE',
     }),
   listResourceVolumes: (resource: 'application' | 'database', id: string) =>
     request<{ volumes: AppVolume[] }>(volumeURL(resource, id)),
   getResourceVolume: (resource: 'application' | 'database', id: string, volumeId: string) =>
-    request<AppVolume>(`${volumeURL(resource, id)}/${volumeId}`),
+    request<AppVolume>(`${volumeURL(resource, id)}/${encodeURIComponent(volumeId)}`),
   upsertResourceVolume: (
     resource: 'application' | 'database',
     id: string,
@@ -683,7 +729,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   deleteResourceVolume: (resource: 'application' | 'database', id: string, volumeId: string) =>
-    request<{ status: string }>(`${volumeURL(resource, id)}/${volumeId}`, { method: 'DELETE' }),
+    request<{ status: string }>(`${volumeURL(resource, id)}/${encodeURIComponent(volumeId)}`, { method: 'DELETE' }),
   detectCompose: (body: {
     git_repository: string
     git_branch?: string
@@ -696,7 +742,7 @@ export const api = {
     }),
   detectComposeForApp: (id: string, save = true) =>
     request<{ location: string; candidates: string[]; saved?: boolean }>(
-      `/api/v1/applications/${id}/detect-compose`,
+      `/api/v1/applications/${encodeURIComponent(id)}/detect-compose`,
       { method: 'POST', body: JSON.stringify({ save }) },
     ),
   loadComposeForApp: (
@@ -718,22 +764,22 @@ export const api = {
         type: string
       }>
       application: Application
-    }>(`/api/v1/applications/${id}/load-compose`, {
+    }>(`/api/v1/applications/${encodeURIComponent(id)}/load-compose`, {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
   rollbackApplication: (id: string, force_rebuild = true, commit_sha?: string, override_freeze = false) =>
-    request<Deployment>(`/api/v1/applications/${id}/rollback`, {
+    request<Deployment>(`/api/v1/applications/${encodeURIComponent(id)}/rollback`, {
       method: 'POST',
       body: JSON.stringify({ force_rebuild, commit_sha: commit_sha || undefined, override_freeze }),
     }),
   restoreApplicationBackup: (id: string, body: { execution_id?: string; filename?: string }) =>
-    request<{ status: string; filename: string }>(`/api/v1/applications/${id}/backups/restore`, {
+    request<{ status: string; filename: string }>(`/api/v1/applications/${encodeURIComponent(id)}/backups/restore`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
   cloneApplication: (id: string, body: { name?: string; environment_id?: string }) =>
-    request<Application>(`/api/v1/applications/${id}/clone`, {
+    request<Application>(`/api/v1/applications/${encodeURIComponent(id)}/clone`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -748,37 +794,37 @@ export const api = {
     },
   ) =>
     request<{ preview: ApplicationPreview; deployment_id: string; status: string }>(
-      `/api/v1/applications/${id}/previews/deploy`,
+      `/api/v1/applications/${encodeURIComponent(id)}/previews/deploy`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
   stopCleanupApplication: (id: string) =>
-    request<Application>(`/api/v1/applications/${id}/stop-cleanup`, { method: 'POST' }),
+    request<Application>(`/api/v1/applications/${encodeURIComponent(id)}/stop-cleanup`, { method: 'POST' }),
   listApplicationImages: (id: string) =>
-    request<{ images: string[] }>(`/api/v1/applications/${id}/images`),
+    request<{ images: string[] }>(`/api/v1/applications/${encodeURIComponent(id)}/images`),
   resourceTags: (resource_type: string, resource_id: string) =>
     request<{ tags: Tag[] }>(
-      `/api/v1/resource-tags?resource_type=${encodeURIComponent(resource_type)}&resource_id=${resource_id}`,
+      `/api/v1/resource-tags?resource_type=${encodeURIComponent(resource_type)}&resource_id=${encodeURIComponent(resource_id)}`,
     ),
   listPreviews: (appId: string) =>
-    request<{ previews: ApplicationPreview[] }>(`/api/v1/applications/${appId}/previews`),
+    request<{ previews: ApplicationPreview[] }>(`/api/v1/applications/${encodeURIComponent(appId)}/previews`),
   deletePreview: (appId: string, prId: number) =>
-    request<{ job: BackgroundJob; status: string }>(`/api/v1/applications/${appId}/previews/${prId}`, {
+    request<{ job: BackgroundJob; status: string }>(`/api/v1/applications/${encodeURIComponent(appId)}/previews/${encodeURIComponent(prId)}`, {
       method: 'DELETE',
     }),
   setWebhookSecret: (id: string, secret = '') =>
-    request<{ secret: string }>(`/api/v1/applications/${id}/webhook-secret`, {
+    request<{ secret: string }>(`/api/v1/applications/${encodeURIComponent(id)}/webhook-secret`, {
       method: 'POST',
       body: JSON.stringify({ secret }),
     }),
   deployments: (appId: string) =>
-    request<{ deployments: Deployment[] }>(`/api/v1/applications/${appId}/deployments`),
-  getDeployment: (id: string) => request<Deployment>(`/api/v1/deployments/${id}`),
+    request<{ deployments: Deployment[] }>(`/api/v1/applications/${encodeURIComponent(appId)}/deployments`),
+  getDeployment: (id: string) => request<Deployment>(`/api/v1/deployments/${encodeURIComponent(id)}`),
   cancelDeployment: (id: string) =>
-    request<{ status: string }>(`/api/v1/deployments/${id}/cancel`, { method: 'POST' }),
+    request<{ status: string }>(`/api/v1/deployments/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
 
   envVars: (resourceType: string, resourceId: string, reveal = false, isPreview?: boolean) =>
     request<{ environment_variables: EnvVar[] }>(
-      `/api/v1/env-vars?resource_type=${encodeURIComponent(resourceType)}&resource_id=${resourceId}${reveal ? '&reveal=1' : ''}${
+      `/api/v1/env-vars?resource_type=${encodeURIComponent(resourceType)}&resource_id=${encodeURIComponent(resourceId)}${reveal ? '&reveal=1' : ''}${
         isPreview === undefined ? '' : `&is_preview=${isPreview ? 'true' : 'false'}`
       }`,
     ),
@@ -798,21 +844,29 @@ export const api = {
     keep_value?: boolean
   }) => request<EnvVar>('/api/v1/env-vars', { method: 'POST', body: JSON.stringify(body) }),
   lockEnvVar: (id: string, locked: boolean) =>
-    request<EnvVar>(`/api/v1/env-vars/${id}/lock`, {
+    request<EnvVar>(`/api/v1/env-vars/${encodeURIComponent(id)}/lock`, {
       method: 'POST',
       body: JSON.stringify({ locked }),
     }),
   deleteEnvVar: (id: string) =>
-    request(`/api/v1/env-vars/${id}`, { method: 'DELETE' }),
+    request(`/api/v1/env-vars/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  envVarValue: (id: string) =>
+    request<{ id: string; key: string; value: string; has_value: boolean }>(
+      `/api/v1/env-vars/${encodeURIComponent(id)}/value`,
+    ),
+  sharedEnvVarValue: (id: string) =>
+    request<{ id: string; key: string; value: string; has_value: boolean }>(
+      `/api/v1/shared-env-vars/${encodeURIComponent(id)}/value`,
+    ),
   serverExec: (id: string, command: string) =>
     request<{ stdout?: string; stderr?: string; output?: string; error?: string; exit_error?: boolean }>(
-      `/api/v1/servers/${id}/exec`,
+      `/api/v1/servers/${encodeURIComponent(id)}/exec`,
       { method: 'POST', body: JSON.stringify({ command }) },
     ),
 
   sharedEnvVars: (scope_type = 'team', scope_id?: string, reveal = false) =>
     request<{ shared_environment_variables: SharedEnvVar[] }>(
-      `/api/v1/shared-env-vars?scope_type=${encodeURIComponent(scope_type)}${scope_id ? `&scope_id=${scope_id}` : ''}${reveal ? '&reveal=1' : ''}`,
+      `/api/v1/shared-env-vars?scope_type=${encodeURIComponent(scope_type)}${scope_id ? `&scope_id=${encodeURIComponent(scope_id)}` : ''}${reveal ? '&reveal=1' : ''}`,
     ),
   upsertSharedEnvVar: (body: {
     scope_type: string
@@ -828,9 +882,9 @@ export const api = {
 
   databases: (environment_id?: string) =>
     request<{ databases: Database[] }>(
-      `/api/v1/databases${environment_id ? `?environment_id=${environment_id}` : ''}`,
+      `/api/v1/databases${environment_id ? `?environment_id=${encodeURIComponent(environment_id)}` : ''}`,
     ),
-  getDatabase: (id: string) => request<Database>(`/api/v1/databases/${id}`),
+  getDatabase: (id: string) => request<Database>(`/api/v1/databases/${encodeURIComponent(id)}`),
   createDatabase: (body: Record<string, unknown>) =>
     request<{ database: Database; password: string }>('/api/v1/databases', {
       method: 'POST',
@@ -848,10 +902,10 @@ export const api = {
       destination_id?: string
       sqlite_databases?: string
     },
-  ) => request<Database>(`/api/v1/databases/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  ) => request<Database>(`/api/v1/databases/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   connectSqliteApplication: (id: string, application_id: string, mount_path?: string) =>
     request<{ status: string; compose?: string; mount_path?: string; host_path?: string }>(
-      `/api/v1/databases/${id}/connect-application`,
+      `/api/v1/databases/${encodeURIComponent(id)}/connect-application`,
       { method: 'POST', body: JSON.stringify({ application_id, mount_path }) },
     ),
   databaseTLS: (id: string) =>
@@ -863,26 +917,26 @@ export const api = {
       subject_alternative_names?: string[]
       ca_common_name?: string
       ca_valid_until?: string
-    }>(`/api/v1/databases/${id}/tls`),
+    }>(`/api/v1/databases/${encodeURIComponent(id)}/tls`),
   databaseCA: (id: string) =>
-    request<{ common_name: string; certificate: string }>(`/api/v1/databases/${id}/tls/ca`),
+    request<{ common_name: string; certificate: string }>(`/api/v1/databases/${encodeURIComponent(id)}/tls/ca`),
   regenerateDatabaseTLS: (id: string) =>
-    request<{ status: string }>(`/api/v1/databases/${id}/tls/regenerate`, { method: 'POST' }),
+    request<{ status: string }>(`/api/v1/databases/${encodeURIComponent(id)}/tls/regenerate`, { method: 'POST' }),
   databaseInitScripts: (id: string) =>
     request<{ supported: boolean; scripts: { filename: string; content: string }[] }>(
-      `/api/v1/databases/${id}/init-scripts`,
+      `/api/v1/databases/${encodeURIComponent(id)}/init-scripts`,
     ),
   saveDatabaseInitScripts: (id: string, scripts: { filename: string; content: string }[]) =>
     request<{ supported: boolean; scripts: { filename: string; content: string }[] }>(
-      `/api/v1/databases/${id}/init-scripts`,
+      `/api/v1/databases/${encodeURIComponent(id)}/init-scripts`,
       { method: 'PUT', body: JSON.stringify({ scripts }) },
     ),
   startDatabase: (id: string) =>
-    request(`/api/v1/databases/${id}/start`, { method: 'POST' }),
+    request(`/api/v1/databases/${encodeURIComponent(id)}/start`, { method: 'POST' }),
   stopDatabase: (id: string) =>
-    request(`/api/v1/databases/${id}/stop`, { method: 'POST' }),
+    request(`/api/v1/databases/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   deleteDatabase: (id: string, body?: DeleteResourceBody) =>
-    request<{ job: BackgroundJob; status: string }>(`/api/v1/databases/${id}`, {
+    request<{ job: BackgroundJob; status: string }>(`/api/v1/databases/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       body: body ? JSON.stringify(body) : undefined,
     }),
@@ -891,29 +945,29 @@ export const api = {
     body: { filename?: string; content_base64: string; restore?: boolean },
   ) =>
     request<{ status: string; filename: string; size_bytes: number }>(
-      `/api/v1/databases/${dbId}/backups/import`,
+      `/api/v1/databases/${encodeURIComponent(dbId)}/backups/import`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
 
   services: (environment_id?: string) =>
     request<{ services: Service[] }>(
-      `/api/v1/services${environment_id ? `?environment_id=${environment_id}` : ''}`,
+      `/api/v1/services${environment_id ? `?environment_id=${encodeURIComponent(environment_id)}` : ''}`,
     ),
-  getService: (id: string) => request<Service>(`/api/v1/services/${id}`),
+  getService: (id: string) => request<Service>(`/api/v1/services/${encodeURIComponent(id)}`),
   serviceDomains: (id: string) =>
-    request<{ domains: ServiceDomain[] }>(`/api/v1/services/${id}/domains`),
+    request<{ domains: ServiceDomain[] }>(`/api/v1/services/${encodeURIComponent(id)}/domains`),
   createServiceDomain: (id: string, body: ServiceDomainInput) =>
-    request<ServiceDomain & { dns_warnings?: string[] }>(`/api/v1/services/${id}/domains`, {
+    request<ServiceDomain & { dns_warnings?: string[] }>(`/api/v1/services/${encodeURIComponent(id)}/domains`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
   updateServiceDomain: (id: string, domainId: string, body: ServiceDomainInput) =>
-    request<ServiceDomain & { dns_warnings?: string[] }>(`/api/v1/services/${id}/domains/${domainId}`, {
+    request<ServiceDomain & { dns_warnings?: string[] }>(`/api/v1/services/${encodeURIComponent(id)}/domains/${encodeURIComponent(domainId)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
   deleteServiceDomain: (id: string, domainId: string) =>
-    request<{ status: string; dns_warnings?: string[] }>(`/api/v1/services/${id}/domains/${domainId}`, { method: 'DELETE' }),
+    request<{ status: string; dns_warnings?: string[] }>(`/api/v1/services/${encodeURIComponent(id)}/domains/${encodeURIComponent(domainId)}`, { method: 'DELETE' }),
   updateService: (
     id: string,
     body: {
@@ -923,15 +977,15 @@ export const api = {
       docker_compose_raw?: string
       is_force_https?: boolean
     },
-  ) => request<Service>(`/api/v1/services/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  ) => request<Service>(`/api/v1/services/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   serviceContainers: (id: string) =>
-    request<{ containers: string[] }>(`/api/v1/services/${id}/containers`),
+    request<{ containers: string[] }>(`/api/v1/services/${encodeURIComponent(id)}/containers`),
   stopService: (id: string) =>
-    request<Service>(`/api/v1/services/${id}/stop`, { method: 'POST' }),
+    request<Service>(`/api/v1/services/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
   restartService: (id: string) =>
-    request<Service>(`/api/v1/services/${id}/restart`, { method: 'POST' }),
+    request<Service>(`/api/v1/services/${encodeURIComponent(id)}/restart`, { method: 'POST' }),
   deleteService: (id: string, body?: DeleteResourceBody) =>
-    request<{ job: BackgroundJob; status: string }>(`/api/v1/services/${id}`, {
+    request<{ job: BackgroundJob; status: string }>(`/api/v1/services/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       body: body ? JSON.stringify(body) : undefined,
     }),
@@ -939,16 +993,16 @@ export const api = {
   createService: (body: Record<string, unknown>) =>
     request<Service>('/api/v1/services', { method: 'POST', body: JSON.stringify(body) }),
   deployService: (id: string) =>
-    request(`/api/v1/services/${id}/deploy`, { method: 'POST' }),
+    request(`/api/v1/services/${encodeURIComponent(id)}/deploy`, { method: 'POST' }),
   serviceWebhook: (id: string) =>
     request<{
       uuid: string
       has_secret: boolean
       deploy_url: string
       deploy_webhook_url: string
-    }>(`/api/v1/services/${id}/webhook`),
+    }>(`/api/v1/services/${encodeURIComponent(id)}/webhook`),
   setServiceWebhookSecret: (id: string, secret = '') =>
-    request<{ secret: string }>(`/api/v1/services/${id}/webhook-secret`, {
+    request<{ secret: string }>(`/api/v1/services/${encodeURIComponent(id)}/webhook-secret`, {
       method: 'POST',
       body: JSON.stringify({ secret }),
     }),
@@ -960,58 +1014,62 @@ export const api = {
     overrideFreeze = false,
   ): Promise<{ status: string }> => {
     const freeze = overrideFreeze ? '&override_freeze=1' : ''
-    const res = await fetch(`${API_BASE}/api/v1/services/${id}/deploy?stream=1${freeze}`, {
+    const res = await fetch(`${API_BASE}/api/v1/services/${encodeURIComponent(id)}/deploy?stream=1${freeze}`, {
       method: 'POST',
       credentials: 'include',
       headers: { Accept: 'text/event-stream' },
       signal,
     })
     if (!res.ok || !res.body) {
-      let msg = res.statusText
+      let msg = res.statusText || `Request failed (${res.status})`
       try {
-        const body = await res.json()
-        msg = body.error || msg
+        msg = errorMessageFromBody(await res.json(), msg)
       } catch {
         /* ignore */
       }
+      if (res.status === 401) window.dispatchEvent(new CustomEvent('dockfin:unauthorized'))
       throw new ApiError(res.status, msg)
     }
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
     let finalStatus = 'running'
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const parts = buffer.split('\n\n')
-      buffer = parts.pop() || ''
-      for (const chunk of parts) {
-        const dataLine = chunk
-          .split('\n')
-          .map((l) => l.trim())
-          .find((l) => l.startsWith('data:'))
-        if (!dataLine) continue
-        const raw = dataLine.replace(/^data:\s?/, '')
-        try {
-          const ev = JSON.parse(raw) as { stage?: string; line?: string; status?: string }
-          onLine({
-            stage: ev.stage || '',
-            line: ev.line || raw,
-            status: ev.status,
-          })
-          if (ev.status === 'failed') {
-            finalStatus = 'failed'
-            throw new ApiError(500, ev.line || 'Deploy failed')
-          }
-          if (ev.status === 'running' || ev.stage === 'done') {
-            finalStatus = 'running'
-          }
-        } catch (e) {
-          if (e instanceof ApiError) throw e
-          onLine({ stage: '', line: raw })
+    const handleChunk = (chunk: string) => {
+      const dataLines = chunk
+        .split('\n')
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.replace(/^data:\s?/, ''))
+      if (!dataLines.length) return
+      const raw = dataLines.join('\n')
+      try {
+        const ev = JSON.parse(raw) as { stage?: unknown; line?: unknown; status?: unknown }
+        const line = typeof ev.line === 'string' ? ev.line : raw
+        const status = typeof ev.status === 'string' ? ev.status : undefined
+        onLine({ stage: typeof ev.stage === 'string' ? ev.stage : '', line, status })
+        if (status === 'failed') {
+          finalStatus = 'failed'
+          throw new ApiError(500, line || 'Deploy failed')
         }
+        if (status === 'finished' || status === 'succeeded' || ev.stage === 'done') {
+          finalStatus = 'finished'
+        }
+      } catch (e) {
+        if (e instanceof ApiError) throw e
+        onLine({ stage: '', line: raw })
       }
+    }
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
+        const parts = buffer.split('\n\n')
+        buffer = parts.pop() || ''
+        for (const chunk of parts) handleChunk(chunk)
+      }
+      if (buffer.trim()) handleChunk(buffer)
+    } finally {
+      await reader.cancel().catch(() => undefined)
     }
     return { status: finalStatus }
   },
@@ -1033,7 +1091,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   deleteS3Storage: (id: string) =>
-    request<{ status: string }>(`/api/v1/s3-storages/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/s3-storages/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   dockerRegistries: () =>
     request<{ docker_registries: DockerRegistry[] }>('/api/v1/docker-registries'),
@@ -1051,21 +1109,21 @@ export const api = {
     id: string,
     body: { name?: string; url?: string; username?: string; password?: string },
   ) =>
-    request<DockerRegistry>(`/api/v1/docker-registries/${id}`, {
+    request<DockerRegistry>(`/api/v1/docker-registries/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
   deleteDockerRegistry: (id: string) =>
-    request<{ status: string }>(`/api/v1/docker-registries/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/docker-registries/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   notifications: () => request<{ notifications: NotificationSetting[] }>('/api/v1/notifications'),
   upsertNotification: (channel: string, body: { enabled: boolean; config: unknown; events?: string[] }) =>
-    request<{ status: string }>(`/api/v1/notifications/${channel}`, {
+    request<{ status: string }>(`/api/v1/notifications/${encodeURIComponent(channel)}`, {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
   testNotification: (channel: string, body?: { email?: string }) =>
-    request<{ status: string }>(`/api/v1/notifications/${channel}/test`, {
+    request<{ status: string }>(`/api/v1/notifications/${encodeURIComponent(channel)}/test`, {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
@@ -1078,7 +1136,7 @@ export const api = {
     }),
   oauthSettings: () => request<{ oauth_settings: OauthSetting[] }>('/api/v1/settings/oauth'),
   patchOauthSetting: (provider: string, body: Partial<OauthSettingPatch>) =>
-    request<{ oauth_setting: OauthSetting }>(`/api/v1/settings/oauth/${provider}`, {
+    request<{ oauth_setting: OauthSetting }>(`/api/v1/settings/oauth/${encodeURIComponent(provider)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
@@ -1111,18 +1169,18 @@ export const api = {
   teamMembers: () => request<{ members: TeamMember[] }>('/api/v1/team/members'),
   memberProjects: (userId: string) =>
     request<{ projects: Array<{ project_id: string; permission: string }> }>(
-      `/api/v1/team/members/${userId}/projects`,
+      `/api/v1/team/members/${encodeURIComponent(userId)}/projects`,
     ),
   setMemberProjects: (
     userId: string,
     body: { access_scope: 'all' | 'projects'; projects: Array<{ project_id: string; permission: string }> },
   ) =>
     request<{ access_scope: string; projects: Array<{ project_id: string; permission: string }> }>(
-      `/api/v1/team/members/${userId}/projects`,
+      `/api/v1/team/members/${encodeURIComponent(userId)}/projects`,
       { method: 'PUT', body: JSON.stringify(body) },
     ),
   removeTeamMember: (userId: string) =>
-    request<{ status: string }>(`/api/v1/team/members/${userId}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/team/members/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
   teamInvitations: () => request<{ invitations: TeamInvitation[] }>('/api/v1/team/invitations'),
   createInvitation: (email: string, role = 'member') =>
     request<{ invitation: TeamInvitation; token: string; invite_url: string }>(
@@ -1138,7 +1196,7 @@ export const api = {
       invitation: { email: string; role: string; team_name: string; expires_at: string }
     }>(`/api/v1/invitations/preview?token=${encodeURIComponent(token)}`),
   deleteInvitation: (id: string) =>
-    request<{ status: string }>(`/api/v1/team/invitations/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/team/invitations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   acceptInvitation: (token: string) =>
     request<{ status: string; team: Team }>('/api/v1/team/invitations/accept', {
       method: 'POST',
@@ -1152,14 +1210,14 @@ export const api = {
       body: JSON.stringify({ name, abilities, expires_in_days }),
     }),
   deleteApiToken: (id: string) =>
-    request<{ status: string }>(`/api/v1/api-tokens/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/api-tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   patchApiToken: (id: string, body: { name?: string; abilities?: string[]; paused?: boolean; expires_in_days?: number }) =>
-    request<{ api_token: ApiToken }>(`/api/v1/api-tokens/${id}`, {
+    request<{ api_token: ApiToken }>(`/api/v1/api-tokens/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
   rollApiToken: (id: string) =>
-    request<{ api_token: ApiToken; token: string }>(`/api/v1/api-tokens/${id}/roll`, { method: 'POST' }),
+    request<{ api_token: ApiToken; token: string }>(`/api/v1/api-tokens/${encodeURIComponent(id)}/roll`, { method: 'POST' }),
 
   scheduledBackups: () => request<{ scheduled_backups: ScheduledBackup[] }>('/api/v1/scheduled-backups'),
   createScheduledBackup: (body: {
@@ -1185,27 +1243,27 @@ export const api = {
       s3_storage_ids?: string[]
     },
   ) =>
-    request<ScheduledBackup>(`/api/v1/scheduled-backups/${id}`, {
+    request<ScheduledBackup>(`/api/v1/scheduled-backups/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
   deleteScheduledBackup: (id: string) =>
-    request<{ status: string }>(`/api/v1/scheduled-backups/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/scheduled-backups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   databaseBackups: (dbId: string) =>
-    request<{ backup_executions: BackupExecution[] }>(`/api/v1/databases/${dbId}/backups`),
+    request<{ backup_executions: BackupExecution[] }>(`/api/v1/databases/${encodeURIComponent(dbId)}/backups`),
   runDatabaseBackup: (dbId: string) =>
-    request<BackupExecution>(`/api/v1/databases/${dbId}/backups`, { method: 'POST' }),
+    request<BackupExecution>(`/api/v1/databases/${encodeURIComponent(dbId)}/backups`, { method: 'POST' }),
   restoreDatabaseBackup: (dbId: string, body: { execution_id?: string; filename?: string }) =>
-    request<{ status: string; filename: string }>(`/api/v1/databases/${dbId}/backups/restore`, {
+    request<{ status: string; filename: string }>(`/api/v1/databases/${encodeURIComponent(dbId)}/backups/restore`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
   serviceBackups: (id: string) =>
-    request<{ backup_executions: BackupExecution[] }>(`/api/v1/services/${id}/backups`),
+    request<{ backup_executions: BackupExecution[] }>(`/api/v1/services/${encodeURIComponent(id)}/backups`),
   runServiceBackup: (id: string) =>
-    request<BackupExecution>(`/api/v1/services/${id}/backups`, { method: 'POST' }),
+    request<BackupExecution>(`/api/v1/services/${encodeURIComponent(id)}/backups`, { method: 'POST' }),
   restoreServiceBackup: (id: string, body: { execution_id?: string; filename?: string }) =>
-    request<{ status: string; filename: string }>(`/api/v1/services/${id}/backups/restore`, {
+    request<{ status: string; filename: string }>(`/api/v1/services/${encodeURIComponent(id)}/backups/restore`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -1235,7 +1293,7 @@ export const api = {
     )
   },
   updateMemberRole: (userId: string, role: string) =>
-    request<{ status: string; role: string }>(`/api/v1/team/members/${userId}`, {
+    request<{ status: string; role: string }>(`/api/v1/team/members/${encodeURIComponent(userId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ role }),
     }),
@@ -1275,19 +1333,19 @@ export const api = {
       enabled?: boolean
     },
   ) =>
-    request<ScheduledTask>(`/api/v1/scheduled-tasks/${id}`, {
+    request<ScheduledTask>(`/api/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
   deleteScheduledTask: (id: string) =>
-    request<{ status: string }>(`/api/v1/scheduled-tasks/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/scheduled-tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   runScheduledTask: (id: string) =>
-    request<{ execution_id: string; status: string }>(`/api/v1/scheduled-tasks/${id}/run`, {
+    request<{ execution_id: string; status: string }>(`/api/v1/scheduled-tasks/${encodeURIComponent(id)}/run`, {
       method: 'POST',
     }),
   scheduledTaskExecutions: (id: string) =>
     request<{ executions: ScheduledTaskExecution[] }>(
-      `/api/v1/scheduled-tasks/${id}/executions`,
+      `/api/v1/scheduled-tasks/${encodeURIComponent(id)}/executions`,
     ),
   scheduledTaskExecutionsForTeam: (status?: string, limit = 50) =>
     request<{ executions: ScheduledTaskExecutionWithTask[] }>(
@@ -1307,10 +1365,10 @@ export const api = {
     request<{
       images: Array<{ repository: string; tag: string; id: string; size: string; created: string }>
       truncated?: boolean
-    }>(`/api/v1/servers/${id}/images`),
+    }>(`/api/v1/servers/${encodeURIComponent(id)}/images`),
   serverMetrics: (id: string, limit = 60, live = false) =>
     request<{ metrics: ServerMetric[] }>(
-      `/api/v1/servers/${id}/metrics?limit=${limit}${live ? '&live=1' : ''}`,
+      `/api/v1/servers/${encodeURIComponent(id)}/metrics?limit=${encodeURIComponent(String(limit))}${live ? '&live=1' : ''}`,
     ),
 
   patchServerSettings: (
@@ -1324,7 +1382,7 @@ export const api = {
       jump_host_id?: string | null
     },
   ) =>
-    request<{ status: string }>(`/api/v1/servers/${id}/settings`, {
+    request<{ status: string }>(`/api/v1/servers/${encodeURIComponent(id)}/settings`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
@@ -1368,12 +1426,12 @@ export const api = {
     serverId: string,
     body: { name: string; kind?: string; network?: string },
   ) =>
-    request<Destination>(`/api/v1/servers/${serverId}/destinations`, {
+    request<Destination>(`/api/v1/servers/${encodeURIComponent(serverId)}/destinations`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
   createTerminal: (serverId: string, container?: string, attach?: boolean) =>
-    request<{ session_id: string }>(`/api/v1/servers/${serverId}/terminal`, {
+    request<{ session_id: string }>(`/api/v1/servers/${encodeURIComponent(serverId)}/terminal`, {
       method: 'POST',
       body: JSON.stringify({ container: container || '', attach: Boolean(attach) }),
     }),
@@ -1403,13 +1461,13 @@ export const api = {
       projects: number
       projects_split: number
       warnings: string[]
-    }>(`/api/v1/servers/${serverId}/transfer`, {
+    }>(`/api/v1/servers/${encodeURIComponent(serverId)}/transfer`, {
       method: 'POST',
       body: JSON.stringify({ team_id: teamId, confirm }),
     }),
-  exportServer: (serverId: string) => request<Record<string, unknown>>(`/api/v1/servers/${serverId}/export`),
+  exportServer: (serverId: string) => request<Record<string, unknown>>(`/api/v1/servers/${encodeURIComponent(serverId)}/export`),
   exportBundle: (serverId: string, passphrase: string) =>
-    request<{ bundle: string }>(`/api/v1/servers/${serverId}/bundle`, {
+    request<{ bundle: string }>(`/api/v1/servers/${encodeURIComponent(serverId)}/bundle`, {
       method: 'POST',
       body: JSON.stringify({ passphrase }),
     }),
@@ -1462,14 +1520,14 @@ export const api = {
       floating?: boolean
       digests?: Record<string, string>
       note: string
-    }>(`/api/v1/image-scans/${scanId}/candidates`, { method: 'POST', body: '{}' }),
+    }>(`/api/v1/image-scans/${encodeURIComponent(scanId)}/candidates`, { method: 'POST', body: '{}' }),
   imageUpgrade: (appId: string, confirm: string, tag?: string) =>
-    request<{ id: string }>(`/api/v1/applications/${appId}/image-upgrade`, {
+    request<{ id: string }>(`/api/v1/applications/${encodeURIComponent(appId)}/image-upgrade`, {
       method: 'POST',
       body: JSON.stringify({ confirm, tag: tag || '' }),
     }),
   scanApplication: (appId: string, image?: string) =>
-    request<BackgroundJob>(`/api/v1/applications/${appId}/image-scans`, {
+    request<BackgroundJob>(`/api/v1/applications/${encodeURIComponent(appId)}/image-scans`, {
       method: 'POST',
       body: JSON.stringify({ image: image || '' }),
     }),
@@ -1501,15 +1559,15 @@ export const api = {
       body: JSON.stringify({ gitlab_url, token }),
     }),
   deleteGitLabSystemHook: (id: string) =>
-    request<{ status: string }>(`/api/v1/gitlab/system-hooks/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/gitlab/system-hooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   hostingerOptions: (tokenId: string) =>
     request<{
       virtual_machines: Array<{ id: number; state: string; ipv4?: Array<{ address: string }> }>
       catalog: Array<{ id?: string; name?: string }>
       limits: string[]
-    }>(`/api/v1/cloud-tokens/${tokenId}/hostinger`),
+    }>(`/api/v1/cloud-tokens/${encodeURIComponent(tokenId)}/hostinger`),
   hostingerLink: (tokenId: string, body: { virtual_machine_id: number; name?: string; private_key_id?: string; proxy_type?: string }) =>
-    request<{ server: { id: string } }>(`/api/v1/cloud-tokens/${tokenId}/hostinger/link`, {
+    request<{ server: { id: string } }>(`/api/v1/cloud-tokens/${encodeURIComponent(tokenId)}/hostinger/link`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -1527,12 +1585,12 @@ export const api = {
     },
   ) =>
     request<{ server?: { id: string }; status?: string; message?: string; virtual_machine_id?: number }>(
-      `/api/v1/cloud-tokens/${tokenId}/hostinger/purchase`,
+      `/api/v1/cloud-tokens/${encodeURIComponent(tokenId)}/hostinger/purchase`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
 
   gitSources: () => request<{ git_sources: GitSource[] }>('/api/v1/git-sources'),
-  getGitSource: (id: string) => request<GitSource>(`/api/v1/git-sources/${id}`),
+  getGitSource: (id: string) => request<GitSource>(`/api/v1/git-sources/${encodeURIComponent(id)}`),
   createGitSource: (body: {
     name: string
     provider?: string
@@ -1553,14 +1611,14 @@ export const api = {
       body: JSON.stringify(body),
     }),
   updateGitSource: (id: string, body: Record<string, unknown>) =>
-    request<GitSource>(`/api/v1/git-sources/${id}`, {
+    request<GitSource>(`/api/v1/git-sources/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
   deleteGitSource: (id: string) =>
-    request<{ status: string }>(`/api/v1/git-sources/${id}`, { method: 'DELETE' }),
+    request<{ status: string }>(`/api/v1/git-sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   gitSourceInstallURL: (id: string) =>
-    request<{ install_url: string; state: string }>(`/api/v1/git-sources/${id}/install-url`),
+    request<{ install_url: string; state: string }>(`/api/v1/git-sources/${encodeURIComponent(id)}/install-url`),
   gitSourceManifest: (
     id: string,
     opts?: { endpoint?: string; preview?: boolean },
@@ -1574,19 +1632,19 @@ export const api = {
       action_url: string
       manifest: Record<string, unknown>
       endpoint: string
-    }>(`/api/v1/git-sources/${id}/manifest${qs ? `?${qs}` : ''}`)
+    }>(`/api/v1/git-sources/${encodeURIComponent(id)}/manifest${qs ? `?${qs}` : ''}`)
   },
   gitSourceRepositories: (id: string, page = 1) =>
     request<{ repositories: Record<string, unknown>[]; page: number; count: number }>(
-      `/api/v1/git-sources/${id}/repositories?page=${page}`,
+      `/api/v1/git-sources/${encodeURIComponent(id)}/repositories?page=${encodeURIComponent(String(page))}`,
     ),
   gitSourceRepositoriesAll: (id: string) =>
     request<{ repositories: Record<string, unknown>[]; count: number }>(
-      `/api/v1/git-sources/${id}/repositories?all=1`,
+      `/api/v1/git-sources/${encodeURIComponent(id)}/repositories?all=1`,
     ),
   gitSourceBranches: (id: string, owner: string, repo: string) =>
     request<{ branches: string[] }>(
-      `/api/v1/git-sources/${id}/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`,
+      `/api/v1/git-sources/${encodeURIComponent(id)}/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`,
     ),
   gitSourceApplications: (id: string) =>
     request<{
@@ -1599,7 +1657,7 @@ export const api = {
         environment_name: string
         build_pack: string
       }>
-    }>(`/api/v1/git-sources/${id}/applications`),
+    }>(`/api/v1/git-sources/${encodeURIComponent(id)}/applications`),
 }
 
 export type Server = {
@@ -2093,6 +2151,7 @@ export type EnvVar = {
   id: string
   key: string
   value?: string
+  has_value?: boolean
   is_runtime: boolean
   is_buildtime: boolean
   is_literal: boolean
@@ -2104,7 +2163,7 @@ export type EnvVar = {
 }
 function volumeURL(resource: 'application' | 'database', id: string) {
   const root = resource === 'database' ? 'databases' : 'applications'
-  return `/api/v1/${root}/${id}/volumes`
+  return `/api/v1/${encodeURIComponent(root)}/${encodeURIComponent(id)}/volumes`
 }
 
 export type AppVolume = {
@@ -2123,6 +2182,7 @@ export type SharedEnvVar = {
   scope_id?: string | null
   key: string
   value?: string
+  has_value?: boolean
   is_literal: boolean
 }
 export type Database = {

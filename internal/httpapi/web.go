@@ -26,9 +26,8 @@ func resolveWebDir(configured string) string {
 
 func (a *API) mountWebOrRoot(r chi.Router) {
 	if dir := services.ResolveLogosDir(); dir != "" {
-		fileServer := http.StripPrefix("/svgs/", http.FileServer(http.Dir(dir)))
 		r.Get("/svgs/*", func(w http.ResponseWriter, req *http.Request) {
-			fileServer.ServeHTTP(w, req)
+			serveContainedFile(w, req, dir, strings.TrimPrefix(req.URL.Path, "/svgs/"))
 		})
 	}
 
@@ -38,20 +37,17 @@ func (a *API) mountWebOrRoot(r chi.Router) {
 	}
 	webDir := resolveWebDir(configured)
 	if webDir != "" {
-		fileServer := http.FileServer(http.Dir(webDir))
 		r.Get("/*", func(w http.ResponseWriter, req *http.Request) {
 			path := req.URL.Path
+			if strings.HasPrefix(path, "/api/") {
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
 			if path == "/" {
 				http.ServeFile(w, req, filepath.Join(webDir, "index.html"))
 				return
 			}
-			full := filepath.Join(webDir, filepath.Clean("/"+path))
-			if !strings.HasPrefix(full, filepath.Clean(webDir)+string(os.PathSeparator)) && filepath.Clean(full) != filepath.Clean(webDir) {
-				http.NotFound(w, req)
-				return
-			}
-			if st, err := os.Stat(full); err == nil && !st.IsDir() {
-				fileServer.ServeHTTP(w, req)
+			if serveContainedFile(w, req, webDir, path) {
 				return
 			}
 			http.ServeFile(w, req, filepath.Join(webDir, "index.html"))
@@ -60,6 +56,31 @@ func (a *API) mountWebOrRoot(r chi.Router) {
 	}
 
 	r.Get("/", a.handleRoot)
+}
+
+// serveContainedFile serves one regular file under root, rejecting
+// directory listings and symlink escapes. Returns false when no such
+// file exists (caller decides the fallback).
+func serveContainedFile(w http.ResponseWriter, req *http.Request, root, urlPath string) bool {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	full := filepath.Join(realRoot, filepath.Clean("/"+urlPath))
+	real, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return false
+	}
+	if real != realRoot && !strings.HasPrefix(real, realRoot+string(os.PathSeparator)) {
+		http.NotFound(w, req)
+		return true
+	}
+	st, err := os.Stat(real)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	http.ServeFile(w, req, real)
+	return true
 }
 
 func (a *API) handleRoot(w http.ResponseWriter, r *http.Request) {

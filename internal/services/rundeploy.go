@@ -375,6 +375,12 @@ func looksLikeUnpreparedCompose(raw, prepared string) bool {
 	if strings.Contains(prepared, "$SERVICE_") {
 		return true
 	}
+	// Stored compose prepared before sanitizeComposeDoc existed can still
+	// carry host-global names / unprepared includes; re-prepare it once.
+	if regexp.MustCompile(`(?m)^\s*container_name\s*:`).MatchString(prepared) ||
+		regexp.MustCompile(`(?m)^(name|include)\s*:`).MatchString(prepared) {
+		return true
+	}
 	if regexp.MustCompile(`(?m)^\s*-\s+SERVICE_(URL|FQDN|PASSWORD|USER)_[A-Z0-9_]+\s*$`).MatchString(prepared) {
 		return true
 	}
@@ -505,8 +511,10 @@ func writeServiceEnvFile(ctx context.Context, p DeployParams, remoteDir string) 
 	if err != nil {
 		return fmt.Errorf("resolve environment: %w", err)
 	}
-	if len(m) == 0 {
-		return nil
+	// Always write, even when empty: leaving a previous .env in place
+	// would keep deleted secrets interpolating into the compose file.
+	if m == nil {
+		m = map[string]string{}
 	}
 	if err := sshx.WriteFile(p.Client, remoteDir+"/.env", []byte(FormatEnvFile(m))); err != nil {
 		return fmt.Errorf("write service env: %w", err)

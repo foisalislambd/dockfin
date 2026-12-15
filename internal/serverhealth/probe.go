@@ -3,6 +3,7 @@ package serverhealth
 import (
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dockfin/dockfin/internal/proxy"
 	"github.com/dockfin/dockfin/internal/sshx"
@@ -20,7 +21,7 @@ type Notice struct {
 // Probe talks to one server and returns the snapshot plus alerts that newly apply.
 // A nil client counts as an unreachable check.
 func Probe(client *ssh.Client, prev store.ServerHealth, serverName string, threshold int, proxyType string, checkPatches bool, dialErr error, now time.Time) (store.ServerHealth, []Notice) {
-	if threshold <= 0 {
+	if threshold <= 0 || threshold > 100 {
 		threshold = 80
 	}
 	next := prev
@@ -103,19 +104,21 @@ func Probe(client *ssh.Client, prev store.ServerHealth, serverName string, thres
 	}
 
 	if checkPatches {
-		patchOut, _, _ := sshx.Run(client, PatchCommand)
-		next.PatchCount = CountPackageLines(patchOut)
-		next.LastPatchCheckAt = &now
-		if next.PatchCount > 0 && next.PatchCount != next.PatchNotifiedCount {
-			next.PatchNotifiedCount = next.PatchCount
-			notices = append(notices, Notice{
-				Type:    "server_patch",
-				Title:   "Server patching",
-				Message: serverName + " has " + itoa(next.PatchCount) + " pending package update(s).",
-			})
-		}
-		if next.PatchCount == 0 {
-			next.PatchNotifiedCount = 0
+		patchOut, _, patchErr := sshx.Run(client, PatchCommand)
+		if patchErr == nil {
+			next.PatchCount = CountPackageLines(patchOut)
+			next.LastPatchCheckAt = &now
+			if next.PatchCount > 0 && next.PatchCount != next.PatchNotifiedCount {
+				next.PatchNotifiedCount = next.PatchCount
+				notices = append(notices, Notice{
+					Type:    "server_patch",
+					Title:   "Server patching",
+					Message: serverName + " has " + itoa(next.PatchCount) + " pending package update(s).",
+				})
+			}
+			if next.PatchCount == 0 {
+				next.PatchNotifiedCount = 0
+			}
 		}
 	}
 	return next, notices
@@ -124,7 +127,11 @@ func Probe(client *ssh.Client, prev store.ServerHealth, serverName string, thres
 func trim(s string, n int) string {
 	s = strings.TrimSpace(s)
 	if len(s) > n {
-		return s[:n]
+		s = s[:n]
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+		return s
 	}
 	return s
 }

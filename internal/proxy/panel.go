@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 
 	"github.com/dockfin/dockfin/internal/sshx"
@@ -21,8 +22,14 @@ func SyncPanelRoute(client *ssh.Client, publicURL, panelServiceURL string) error
 	if panelServiceURL == "" {
 		panelServiceURL = "http://dockfin:8000"
 	}
+	if u, err := url.Parse(panelServiceURL); err != nil ||
+		(u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		strings.ContainsAny(panelServiceURL, " \t\r\n") {
+		return fmt.Errorf("invalid panel service URL %q", panelServiceURL)
+	}
 	host := sanitizePanelHost(PrimaryHost(publicURL))
-	if host == "" || host == "localhost" || host == "127.0.0.1" || IsMagicDomainHost(host) || net.ParseIP(host) != nil {
+	if host == "" || !strings.Contains(host, ".") || !validHostname(host) ||
+		host == "localhost" || host == "127.0.0.1" || IsMagicDomainHost(host) || net.ParseIP(host) != nil {
 		_, _, _ = sshx.Run(client, "rm -f "+panelDynamicPath)
 		return nil
 	}
@@ -119,13 +126,13 @@ func ensurePanelOnProxyNetwork(client *ssh.Client) error {
 		idOut, _, _ = sshx.Run(client, `docker ps -qf 'name=dockfin-dockfin' | head -1`)
 		id = strings.TrimSpace(idOut)
 	}
-	if id == "" {
+	if id == "" || !isDockerID(id) {
 		return fmt.Errorf("dockfin panel container not found on host")
 	}
 
 	aliasOut, _, _ := sshx.Run(client, fmt.Sprintf(
 		`docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{if eq $k "dockfin"}}{{range $v.Aliases}}{{.}} {{end}}{{end}}{{end}}' %s`,
-		id,
+		sshx.Quote(id),
 	))
 	hasAlias := strings.Contains(" "+aliasOut+" ", " dockfin ")
 
@@ -144,4 +151,16 @@ func ensurePanelOnProxyNetwork(client *ssh.Client) error {
 		return fmt.Errorf("network connect: %v %s", connErr, errOut)
 	}
 	return nil
+}
+
+func isDockerID(id string) bool {
+	if len(id) < 12 || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }

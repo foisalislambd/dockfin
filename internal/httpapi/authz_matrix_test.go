@@ -82,10 +82,10 @@ func TestAuthzAndEdgeMatrix(t *testing.T) {
 	if res.StatusCode != http.StatusCreated {
 		t.Fatalf("register %d %v", res.StatusCode, parsed)
 	}
-	ownerToken, _ := parsed["token"].(string)
-	if ownerToken == "" {
-		t.Fatal("register did not return a token")
+	if _, leaked := parsed["token"]; leaked {
+		t.Fatal("register response must not contain a session token")
 	}
+	ownerToken := sessionTokenFromCookies(t, res)
 	cookie := res.Header.Get("Set-Cookie")
 	if !strings.Contains(cookie, "HttpOnly") || !strings.Contains(cookie, "SameSite=Lax") {
 		t.Fatalf("session cookie flags: %s", cookie)

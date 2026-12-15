@@ -26,6 +26,21 @@ IMAGE="${DOCKFIN_IMAGE:-dockfin:local}"
 VERSION="${DOCKFIN_VERSION:-dev}"
 HOST_PORT="${DOCKFIN_HOST_PORT:-8000}"
 
+# Reject values that would break out of the generated .env / compose YAML.
+case "${DOCKFIN_DIR}" in
+  /*) ;;
+  *) echo "DOCKFIN_DIR must be an absolute path" >&2; exit 1 ;;
+esac
+case "${DOCKFIN_DIR}" in
+  *[[:space:]:]*) echo "DOCKFIN_DIR must not contain whitespace or ':'" >&2; exit 1 ;;
+esac
+if ! [[ "${IMAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; then
+  echo "Invalid image reference: ${IMAGE}" >&2; exit 1
+fi
+if ! [[ "${HOST_PORT}" =~ ^[0-9]+$ ]] || (( HOST_PORT < 1 || HOST_PORT > 65535 )); then
+  echo "DOCKFIN_HOST_PORT must be 1-65535" >&2; exit 1
+fi
+
 echo "==> Dockfin development installer"
 echo "    Repo:        ${REPO_ROOT}"
 echo "    Install dir: ${DOCKFIN_DIR}"
@@ -54,6 +69,10 @@ if ! docker compose version >/dev/null 2>&1; then
   exit 1
 fi
 
+for cmd in curl openssl; do
+  command -v "${cmd}" >/dev/null 2>&1 || { echo "Required command not found: ${cmd}" >&2; exit 1; }
+done
+
 echo "==> Building ${IMAGE} from source…"
 docker build \
   -f "${REPO_ROOT}/deploy/docker/Dockerfile.api" \
@@ -68,14 +87,19 @@ PUBLIC_IP="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null \
   || curl -4 -fsS --max-time 5 https://ifconfig.me/ip 2>/dev/null \
   || hostname -I 2>/dev/null | awk '{print $1}')"
 PUBLIC_IP="$(echo "${PUBLIC_IP}" | tr -d '[:space:]')"
-if [[ -z "${PUBLIC_IP}" ]]; then
+if ! [[ "${PUBLIC_IP}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
   PUBLIC_IP="127.0.0.1"
 fi
 
+SETUP_TOKEN=""
+SETUP_TOKEN_GENERATED=0
 if [[ ! -f "${ENV_FILE}" ]]; then
-  MASTER_KEY=$(openssl rand -base64 48 | tr -d '\n' | head -c 48)
-  DB_PASS=$(openssl rand -base64 24 | tr -d '\n=/+' | head -c 24)
-  cat > "${ENV_FILE}" <<EOF
+  MASTER_KEY=$(openssl rand -hex 32)
+  DB_PASS=$(openssl rand -hex 24)
+  SETUP_TOKEN=$(openssl rand -hex 32)
+  SETUP_TOKEN_GENERATED=1
+  METRICS_TOKEN=$(openssl rand -hex 32)
+  (umask 077; cat > "${ENV_FILE}" <<EOF
 DOCKFIN_ENV=development
 DOCKFIN_HTTP_ADDR=:8000
 DOCKFIN_DATABASE_URL=postgres://dockfin:${DB_PASS}@postgres:5432/dockfin?sslmode=disable
@@ -88,7 +112,10 @@ DOCKFIN_DATA_DIR=/data
 DOCKFIN_TEMPLATES_DIR=/app/templates
 DOCKFIN_WEB_DIR=/app/web
 POSTGRES_PASSWORD=${DB_PASS}
+DOCKFIN_METRICS_TOKEN=${METRICS_TOKEN}
+DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}
 EOF
+  )
   chmod 600 "${ENV_FILE}"
   echo "==> Generated .env for development"
 else
@@ -97,8 +124,18 @@ else
     DBPASS=$(echo "$DBURL" | sed -n 's#.*dockfin:\([^@]*\)@.*#\1#p')
     if [[ -n "${DBPASS}" ]]; then
       echo "POSTGRES_PASSWORD=${DBPASS}" >> "${ENV_FILE}"
+    else
+      echo "Existing ${ENV_FILE} has no POSTGRES_PASSWORD and none could be read from DOCKFIN_DATABASE_URL." >&2
+      echo "Fix ${ENV_FILE} manually; refusing to start Postgres with an empty password." >&2
+      exit 1
     fi
   fi
+  if ! grep -q '^DOCKFIN_SETUP_TOKEN=' "${ENV_FILE}"; then
+    SETUP_TOKEN=$(openssl rand -hex 32)
+    echo "DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}" >> "${ENV_FILE}"
+    SETUP_TOKEN_GENERATED=1
+  fi
+  chmod 600 "${ENV_FILE}"
   echo "==> Using existing ${ENV_FILE}"
 fi
 
@@ -111,12 +148,13 @@ chmod 600 "${SSH_USER_HOME}/.ssh/authorized_keys"
 
 echo "==> Ensuring shared Docker network (Traefik ↔ panel)…"
 docker network create dockfin >/dev/null 2>&1 || true
-mkdir -p /data/dockfin/proxy/traefik/dynamic /data/dockfin/proxy/traefik/letsencrypt
+mkdir -p "${DOCKFIN_DIR}/proxy/traefik/dynamic" "${DOCKFIN_DIR}/proxy/traefik/letsencrypt"
 
 # Same volume names as production so switching install.sh ↔ install-dev.sh keeps DB/data.
 # Mount host root .ssh so AuthorizePublicKey writes the bootstrap key on the VPS
 # (container filesystem alone cannot SSH back to the host → "No Docker").
 # Join external "dockfin" network so Traefik can route Settings Domain → panel :8000.
+if [[ -f "${COMPOSE_FILE}" ]]; then cp -a "${COMPOSE_FILE}" "${COMPOSE_FILE}.bak"; fi
 cat > "${COMPOSE_FILE}" <<EOF
 services:
   postgres:
@@ -192,8 +230,8 @@ echo ""
 if [[ "${ok}" -eq 1 ]]; then
   echo "Dockfin is ready (development)."
 else
-  echo "Containers started; check logs:"
-  echo "  cd ${DOCKFIN_DIR} && docker compose logs -f dockfin"
+  echo "Containers started but Dockfin did not become healthy." >&2
+  echo "  cd ${DOCKFIN_DIR} && docker compose logs -f dockfin" >&2
 fi
 echo ""
 echo "  Dashboard: http://${IP}:${HOST_PORT}/"
@@ -201,9 +239,19 @@ echo "  Health:    http://${IP}:${HOST_PORT}/health"
 echo "  Data:      ${DOCKFIN_DIR}"
 echo "  Image:     ${IMAGE}"
 echo ""
+if [[ "${SETUP_TOKEN_GENERATED}" -eq 1 ]]; then
+  echo "Register your admin account using this one-time setup link:"
+  echo "  http://${IP}:${HOST_PORT}/register?setup=${SETUP_TOKEN}"
+  echo "The setup token is required for the first account and is saved in ${ENV_FILE}."
+  echo "If an admin account already exists, the token is no longer needed."
+  echo ""
+fi
 echo "Rebuild after code changes:"
 echo "  sudo bash ${SCRIPT_DIR}/install-dev.sh"
 echo ""
 echo "Switch to production image (GHCR):"
 echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/main/scripts/install.sh | sudo bash"
 echo ""
+if [[ "${ok}" -ne 1 ]]; then
+  exit 1
+fi

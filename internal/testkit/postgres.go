@@ -53,6 +53,8 @@ func OpenStore(t *testing.T) *store.Store {
 	}
 	pool, err := pgxpool.New(ctx, isolated.String())
 	if err != nil {
+		_, _ = admin.Exec(context.Background(), "DROP DATABASE "+name)
+		admin.Close()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

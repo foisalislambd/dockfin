@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/dockfin/dockfin/internal/git"
-	"github.com/dockfin/dockfin/internal/redact"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -673,7 +672,41 @@ func (s *Store) DeleteEnvironment(ctx context.Context, teamID, projectID, envID 
 	return tx.Commit(ctx)
 }
 
+// verifyAppRefs checks every foreign reference on an application belongs
+// to the application's team (environment, destination/server, git source,
+// private key, registry). Without this a caller could point an app at
+// another team's server and deploy onto it.
+func (s *Store) verifyAppRefs(ctx context.Context, q rowQuerier, app *Application) error {
+	if err := verifyOwned(ctx, q, "environments", app.TeamID, app.EnvironmentID); err != nil {
+		return err
+	}
+	if app.DestinationID != nil {
+		if err := verifyOwned(ctx, q, "destinations", app.TeamID, *app.DestinationID); err != nil {
+			return err
+		}
+	}
+	if app.GitSourceID != nil {
+		if err := verifyOwned(ctx, q, "git_sources", app.TeamID, *app.GitSourceID); err != nil {
+			return err
+		}
+	}
+	if app.PrivateKeyID != nil {
+		if err := verifyOwned(ctx, q, "private_keys", app.TeamID, *app.PrivateKeyID); err != nil {
+			return err
+		}
+	}
+	if app.DockerRegistryID != nil {
+		if err := verifyOwned(ctx, q, "docker_registries", app.TeamID, *app.DockerRegistryID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) CreateApplication(ctx context.Context, app *Application) (*Application, error) {
+	if err := s.verifyAppRefs(ctx, s.Pool, app); err != nil {
+		return nil, err
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -761,7 +794,11 @@ func (s *Store) getApplication(ctx context.Context, teamID, id uuid.UUID, includ
 	if err != nil {
 		return nil, err
 	}
-	if c, cerr := s.GetResourceControl(ctx, teamID, "application", id); cerr == nil && c != nil {
+	c, cerr := s.GetResourceControl(ctx, teamID, "application", id)
+	if cerr != nil {
+		return nil, cerr
+	}
+	if c != nil {
 		a.RedirectPermanent = c.RedirectPermanent
 		a.MaintenanceEnabled = c.MaintenanceEnabled
 		a.MaintenanceMessage = c.MaintenanceMessage
@@ -777,7 +814,7 @@ func (s *Store) DeleteApplication(ctx context.Context, teamID, id uuid.UUID) err
 	defer tx.Rollback(ctx)
 
 	var exists uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT id FROM applications WHERE id=$1 AND team_id=$2`, id, teamID).Scan(&exists)
+	err = tx.QueryRow(ctx, `SELECT id FROM applications WHERE id=$1 AND team_id=$2 FOR UPDATE`, id, teamID).Scan(&exists)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -832,6 +869,9 @@ func (s *Store) UpdateApplicationGitCommitSHA(ctx context.Context, id uuid.UUID,
 }
 
 func (s *Store) UpdateApplication(ctx context.Context, app *Application) error {
+	if err := s.verifyAppRefs(ctx, s.Pool, app); err != nil {
+		return err
+	}
 	domains := app.DockerComposeDomains
 	if len(domains) == 0 {
 		domains = json.RawMessage(`{}`)
@@ -840,7 +880,7 @@ func (s *Store) UpdateApplication(ctx context.Context, app *Application) error {
 	if base == "" {
 		base = "/"
 	}
-	_, err := s.Pool.Exec(ctx, `
+	tag, err := s.Pool.Exec(ctx, `
 		UPDATE applications SET
 			name=$2, description=$3, fqdn=$4, git_repository=$5, git_branch=$6,
 			ports_exposes=$7, docker_registry_image_name=$8, docker_registry_image_tag=$9,
@@ -887,7 +927,13 @@ func (s *Store) UpdateApplication(ctx context.Context, app *Application) error {
 		app.SwarmReplicas, app.SwarmPlacementConstraints,
 		app.BuildPack,
 		app.TeamID)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) SetApplicationBuildServerEnabled(ctx context.Context, teamID, appID uuid.UUID, enabled bool) error {
@@ -976,7 +1022,12 @@ func (s *Store) SetApplicationWatchPaths(ctx context.Context, teamID, appID uuid
 
 func (s *Store) SetApplicationForceHTTPS(ctx context.Context, teamID, appID uuid.UUID, enabled bool) error {
 	// Keep applications + settings columns in sync (GET uses COALESCE of both).
-	tag, err := s.Pool.Exec(ctx, `
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `
 		UPDATE applications SET is_force_https=$3, updated_at=NOW()
 		WHERE id=$1 AND team_id=$2
 	`, appID, teamID, enabled)
@@ -986,11 +1037,13 @@ func (s *Store) SetApplicationForceHTTPS(ctx context.Context, teamID, appID uuid
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	_, err = s.Pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE application_settings SET is_force_https_enabled=$2, updated_at=NOW()
 		WHERE application_id=$1
-	`, appID, enabled)
-	return err
+	`, appID, enabled); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // SetApplicationAdvancedSettings updates Coolify-style advanced deploy flags on application_settings.
@@ -1003,9 +1056,33 @@ func (s *Store) SetApplicationAdvancedSettings(ctx context.Context, teamID, appI
 	if keep <= 0 {
 		keep = 5
 	}
+	if keep > 100 {
+		keep = 100
+	}
 	logsLimit := in.LogsLineLimit
 	if logsLimit <= 0 {
 		logsLimit = 1000
+	}
+	if logsLimit > 100000 {
+		logsLimit = 100000
+	}
+	if in.GPUCount < 0 {
+		in.GPUCount = 0
+	}
+	if in.GPUCount > 64 {
+		in.GPUCount = 64
+	}
+	if in.CustomDockerStopTimeout < 0 {
+		in.CustomDockerStopTimeout = 0
+	}
+	if in.CustomDockerStopTimeout > 3600 {
+		in.CustomDockerStopTimeout = 3600
+	}
+	if in.CustomDockerMaxRestartCount < 0 {
+		in.CustomDockerMaxRestartCount = 0
+	}
+	if in.CustomDockerMaxRestartCount > 10000 {
+		in.CustomDockerMaxRestartCount = 10000
 	}
 	driver := strings.TrimSpace(in.GPUDriver)
 	if driver == "" {
@@ -1173,14 +1250,24 @@ func (s *Store) CloneApplication(ctx context.Context, teamID, appID uuid.UUID, n
 		IsIncludeTimestamps:              src.IsIncludeTimestamps,
 		LogsLineLimit:                    src.LogsLineLimit,
 	}
-	_ = s.SetApplicationAdvancedSettings(ctx, teamID, created.ID, adv)
-	_ = s.SetApplicationPreviewEnabled(ctx, teamID, created.ID, src.IsPreviewEnabled)
-	_ = s.SetApplicationAutoDeployEnabled(ctx, teamID, created.ID, src.IsAutoDeployEnabled)
-	_ = s.SetApplicationGitSubmodulesEnabled(ctx, teamID, created.ID, src.IsGitSubmodulesEnabled)
-	_ = s.SetApplicationPreserveRepositoryEnabled(ctx, teamID, created.ID, src.IsPreserveRepositoryEnabled)
-	_ = s.SetApplicationWatchPaths(ctx, teamID, created.ID, src.WatchPaths)
-	_ = s.SetApplicationBuildServerEnabled(ctx, teamID, created.ID, src.IsBuildServerEnabled)
-	_ = s.SetApplicationForceHTTPS(ctx, teamID, created.ID, src.IsForceHTTPS)
+	setters := []func() error{
+		func() error { return s.SetApplicationAdvancedSettings(ctx, teamID, created.ID, adv) },
+		func() error { return s.SetApplicationPreviewEnabled(ctx, teamID, created.ID, src.IsPreviewEnabled) },
+		func() error { return s.SetApplicationAutoDeployEnabled(ctx, teamID, created.ID, src.IsAutoDeployEnabled) },
+		func() error { return s.SetApplicationGitSubmodulesEnabled(ctx, teamID, created.ID, src.IsGitSubmodulesEnabled) },
+		func() error {
+			return s.SetApplicationPreserveRepositoryEnabled(ctx, teamID, created.ID, src.IsPreserveRepositoryEnabled)
+		},
+		func() error { return s.SetApplicationWatchPaths(ctx, teamID, created.ID, src.WatchPaths) },
+		func() error { return s.SetApplicationBuildServerEnabled(ctx, teamID, created.ID, src.IsBuildServerEnabled) },
+		func() error { return s.SetApplicationForceHTTPS(ctx, teamID, created.ID, src.IsForceHTTPS) },
+	}
+	for _, set := range setters {
+		if err := set(); err != nil {
+			_ = s.DeleteApplication(ctx, teamID, created.ID)
+			return nil, err
+		}
+	}
 	if err := s.copyResourceExtras(ctx, teamID, "application", src.ID, created.ID); err != nil {
 		_ = s.DeleteApplication(ctx, teamID, created.ID)
 		return nil, err
@@ -1274,15 +1361,31 @@ func scanDeployment(scan func(dest ...any) error) (*Deployment, error) {
 }
 
 func (s *Store) CreateDeployment(ctx context.Context, teamID, appID uuid.UUID, serverID *uuid.UUID, commitSHA, commitMsg string, forceRebuild, isWebhook, isAPI bool, pullRequestID int) (*Deployment, error) {
+	if err := verifyOwned(ctx, s.Pool, "applications", teamID, appID); err != nil {
+		return nil, err
+	}
+	if serverID != nil {
+		if err := verifyOwned(ctx, s.Pool, "servers", teamID, *serverID); err != nil {
+			return nil, err
+		}
+	}
 	row := s.Pool.QueryRow(ctx, `
 		INSERT INTO deployments (team_id, application_id, server_id, status, commit_sha, commit_message, force_rebuild, is_webhook, is_api, pull_request_id)
 		VALUES ($1,$2,$3,'queued',$4,$5,$6,$7,$8,$9)
 		RETURNING `+deploymentColumns+`
-	`, teamID, appID, serverID, commitSHA, commitMsg, forceRebuild, isWebhook, isAPI, pullRequestID)
+	`, teamID, appID, serverID, truncate(commitSHA, 64), truncate(commitMsg, 500), forceRebuild, isWebhook, isAPI, pullRequestID)
 	return scanDeployment(row.Scan)
 }
 
 func (s *Store) CreateServiceDeployment(ctx context.Context, teamID, serviceID uuid.UUID, serverID *uuid.UUID, forceRebuild, isWebhook, isAPI bool) (*Deployment, error) {
+	if err := verifyOwned(ctx, s.Pool, "services", teamID, serviceID); err != nil {
+		return nil, err
+	}
+	if serverID != nil {
+		if err := verifyOwned(ctx, s.Pool, "servers", teamID, *serverID); err != nil {
+			return nil, err
+		}
+	}
 	row := s.Pool.QueryRow(ctx, `
 		INSERT INTO deployments (team_id, service_id, server_id, status, force_rebuild, is_webhook, is_api)
 		VALUES ($1,$2,$3,'queued',$4,$5,$6)
@@ -1348,14 +1451,27 @@ func (s *Store) ListServiceDeployments(ctx context.Context, teamID, serviceID uu
 }
 
 func (s *Store) AppendDeploymentLog(ctx context.Context, id uuid.UUID, stage, line string) error {
-	entry, _ := json.Marshal(map[string]any{
+	// Redact credentials that build output may echo, cap each line, and
+	// keep only the last 2000 entries so the JSONB blob cannot grow
+	// without bound during a long/noisy build.
+	stage = truncate(stage, 64)
+	entry, err := json.Marshal(map[string]any{
 		"ts":    time.Now().UTC().Format(time.RFC3339Nano),
 		"stage": stage,
-		"line":  line,
+		"line":  redactTruncate(line, 8192),
 	})
-	_, err := s.Pool.Exec(ctx, `
+	if err != nil {
+		return err
+	}
+	_, err = s.Pool.Exec(ctx, `
 		UPDATE deployments
-		SET logs = logs || $2::jsonb,
+		SET logs = CASE
+		      WHEN jsonb_array_length(logs) >= 2000 THEN
+		        (SELECT COALESCE(jsonb_agg(e ORDER BY ord), '[]'::jsonb)
+		         FROM (SELECT e, ord FROM jsonb_array_elements(logs) WITH ORDINALITY AS t(e, ord)
+		               ORDER BY ord DESC LIMIT 1999) tail) || $2::jsonb
+		      ELSE logs || $2::jsonb
+		    END,
 		    current_stage = $3,
 		    updated_at = NOW()
 		WHERE id = $1
@@ -1378,7 +1494,12 @@ func (s *Store) ClaimDeployment(ctx context.Context, teamID, id uuid.UUID) (bool
 }
 
 func (s *Store) SetDeploymentStatus(ctx context.Context, id uuid.UUID, status, errMsg string) error {
-	errMsg = redact.Secrets(errMsg)
+	switch status {
+	case "queued", "in_progress", "finished", "failed", "cancelled":
+	default:
+		return errors.New("invalid deployment status")
+	}
+	errMsg = redactTruncate(errMsg, 4000)
 	// Never overwrite a cancelled deployment with finished/failed/in_progress.
 	tag, err := s.Pool.Exec(ctx, `
 		UPDATE deployments SET
@@ -1395,10 +1516,17 @@ func (s *Store) SetDeploymentStatus(ctx context.Context, id uuid.UUID, status, e
 	}
 	if tag.RowsAffected() == 0 {
 		var cur string
-		_ = s.Pool.QueryRow(ctx, `SELECT status FROM deployments WHERE id=$1`, id).Scan(&cur)
+		err := s.Pool.QueryRow(ctx, `SELECT status FROM deployments WHERE id=$1`, id).Scan(&cur)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
 		if cur == "cancelled" {
 			return nil
 		}
+		return ErrNotFound
 	}
 	return nil
 }
@@ -1455,6 +1583,20 @@ func DefaultDBImage(engine string) string {
 }
 
 func (s *Store) CreateDatabase(ctx context.Context, db *Database, credentialsEnc string) (*Database, error) {
+	if err := verifyOwned(ctx, s.Pool, "environments", db.TeamID, db.EnvironmentID); err != nil {
+		return nil, err
+	}
+	if db.DestinationID != nil {
+		if err := verifyOwned(ctx, s.Pool, "destinations", db.TeamID, *db.DestinationID); err != nil {
+			return nil, err
+		}
+	}
+	if DefaultDBImage(db.Engine) == "" {
+		return nil, errors.New("unsupported database engine")
+	}
+	if db.PublicPort != nil && (*db.PublicPort < 1 || *db.PublicPort > 65535) {
+		return nil, errors.New("public_port out of range")
+	}
 	if db.Image == "" {
 		db.Image = DefaultDBImage(db.Engine)
 	}
@@ -1524,7 +1666,7 @@ func (s *Store) DeleteDatabase(ctx context.Context, teamID, id uuid.UUID) error 
 	defer tx.Rollback(ctx)
 
 	var exists uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT id FROM databases WHERE id=$1 AND team_id=$2`, id, teamID).Scan(&exists)
+	err = tx.QueryRow(ctx, `SELECT id FROM databases WHERE id=$1 AND team_id=$2 FOR UPDATE`, id, teamID).Scan(&exists)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -1596,6 +1738,14 @@ func (s *Store) UpdateDatabase(ctx context.Context, teamID, id uuid.UUID, in Upd
 	if in.DestinationID != nil {
 		db.DestinationID = *in.DestinationID
 	}
+	if db.DestinationID != nil {
+		if err := verifyOwned(ctx, s.Pool, "destinations", teamID, *db.DestinationID); err != nil {
+			return nil, err
+		}
+	}
+	if db.PublicPort != nil && (*db.PublicPort < 1 || *db.PublicPort > 65535) {
+		return nil, errors.New("public_port out of range")
+	}
 	if in.SqliteDatabases != nil {
 		cfg := map[string]any{}
 		if len(db.EngineConfig) > 0 && string(db.EngineConfig) != "null" {
@@ -1629,6 +1779,19 @@ func (s *Store) UpdateDatabase(ctx context.Context, teamID, id uuid.UUID, in Upd
 }
 
 func (s *Store) CreateService(ctx context.Context, svc *Service) (*Service, error) {
+	if err := verifyOwned(ctx, s.Pool, "environments", svc.TeamID, svc.EnvironmentID); err != nil {
+		return nil, err
+	}
+	if svc.ServerID != nil {
+		if err := verifyOwned(ctx, s.Pool, "servers", svc.TeamID, *svc.ServerID); err != nil {
+			return nil, err
+		}
+	}
+	if svc.DestinationID != nil {
+		if err := verifyOwned(ctx, s.Pool, "destinations", svc.TeamID, *svc.DestinationID); err != nil {
+			return nil, err
+		}
+	}
 	prepared := svc.DockerCompose
 	if prepared == "" {
 		prepared = svc.DockerComposeRaw
@@ -1691,7 +1854,11 @@ func (s *Store) GetService(ctx context.Context, teamID, id uuid.UUID) (*Service,
 	if err != nil {
 		return nil, err
 	}
-	if c, cerr := s.GetResourceControl(ctx, teamID, "service", id); cerr == nil && c != nil {
+	c, cerr := s.GetResourceControl(ctx, teamID, "service", id)
+	if cerr != nil {
+		return nil, cerr
+	}
+	if c != nil {
 		svc.MaintenanceEnabled = c.MaintenanceEnabled
 		svc.MaintenanceMessage = c.MaintenanceMessage
 	}
@@ -1753,11 +1920,9 @@ func (s *Store) SetServiceForceHTTPS(ctx context.Context, teamID, id uuid.UUID, 
 }
 
 func (s *Store) ListQueuedDeployments(ctx context.Context, limit int) ([]Deployment, error) {
-	if limit <= 0 {
-		limit = 100
-	}
+	limit = clampListLimit(limit, 100, 500)
 	rows, err := s.Pool.Query(ctx, `
-		SELECT `+deploymentColumns+`
+		SELECT `+deploymentListColumns+`
 		FROM deployments
 		WHERE status IN ('queued', 'in_progress')
 		ORDER BY created_at ASC
@@ -1791,7 +1956,7 @@ func (s *Store) DeleteService(ctx context.Context, teamID, id uuid.UUID) error {
 	defer tx.Rollback(ctx)
 
 	var exists uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT id FROM services WHERE id=$1 AND team_id=$2`, id, teamID).Scan(&exists)
+	err = tx.QueryRow(ctx, `SELECT id FROM services WHERE id=$1 AND team_id=$2 FOR UPDATE`, id, teamID).Scan(&exists)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -1810,7 +1975,7 @@ func (s *Store) DeleteService(ctx context.Context, teamID, id uuid.UUID) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM volumes WHERE team_id=$1 AND resource_type='service' AND resource_id=$2`, teamID, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM service_components WHERE service_id=$1`, id); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM service_components WHERE service_id=$1 AND team_id=$2`, id, teamID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM services WHERE id=$1 AND team_id=$2`, id, teamID); err != nil {
@@ -1879,6 +2044,9 @@ func (s *Store) GetDatabaseCredentials(ctx context.Context, teamID, id uuid.UUID
 }
 
 func (s *Store) CreatePreview(ctx context.Context, teamID, appID uuid.UUID, prID int, title, branch, fqdn string) (*ApplicationPreview, error) {
+	if err := verifyOwned(ctx, s.Pool, "applications", teamID, appID); err != nil {
+		return nil, err
+	}
 	var p ApplicationPreview
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO application_previews (team_id, application_id, pull_request_id, pull_request_title, git_branch, fqdn, status)
@@ -1887,10 +2055,14 @@ func (s *Store) CreatePreview(ctx context.Context, teamID, appID uuid.UUID, prID
 		SET pull_request_title=EXCLUDED.pull_request_title, git_branch=EXCLUDED.git_branch,
 		    fqdn=EXCLUDED.fqdn, status='queued', updated_at=NOW()
 		WHERE application_previews.deleted_at IS NULL
+		  AND application_previews.team_id = EXCLUDED.team_id
 		RETURNING id, team_id, application_id, pull_request_id, pull_request_title, git_branch, fqdn, status, created_at
-	`, teamID, appID, prID, title, branch, fqdn).Scan(
+	`, teamID, appID, prID, truncate(title, 500), truncate(branch, 255), truncate(fqdn, 255)).Scan(
 		&p.ID, &p.TeamID, &p.ApplicationID, &p.PullRequestID, &p.PullRequestTitle, &p.GitBranch, &p.FQDN, &p.Status, &p.CreatedAt,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrConflict
+	}
 	return &p, err
 }
 
@@ -1928,11 +2100,17 @@ func (s *Store) DeletePreview(ctx context.Context, teamID, appID uuid.UUID, prID
 }
 
 func (s *Store) UpdatePreviewStatus(ctx context.Context, teamID, appID uuid.UUID, prID int, status string) error {
-	_, err := s.Pool.Exec(ctx, `
+	tag, err := s.Pool.Exec(ctx, `
 		UPDATE application_previews SET status=$4, updated_at=NOW()
 		WHERE team_id=$1 AND application_id=$2 AND pull_request_id=$3
-	`, teamID, appID, prID, status)
-	return err
+	`, teamID, appID, prID, truncate(status, 32))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 type S3Storage struct {
@@ -2037,18 +2215,41 @@ func (s *Store) DeleteS3Storage(ctx context.Context, teamID, id uuid.UUID) error
 }
 
 func (s *Store) CreateScheduledBackup(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, storageIDs []uuid.UUID, volumeID *uuid.UUID, frequency string, retention int) (*ScheduledBackup, error) {
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, resourceID); err != nil {
+		return nil, err
+	}
+	if volumeID != nil {
+		var n int
+		err := s.Pool.QueryRow(ctx, `
+			SELECT 1 FROM volumes WHERE id=$1 AND team_id=$2 AND resource_type=$3 AND resource_id=$4
+		`, *volumeID, teamID, resourceType, resourceID).Scan(&n)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	if frequency == "" {
 		frequency = "0 0 * * *"
 	}
 	if retention <= 0 {
 		retention = 7
 	}
+	if retention > 3650 {
+		retention = 3650
+	}
 	storageIDs, err := DedupeDestinationIDs(storageIDs)
 	if err != nil {
 		return nil, err
 	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
 	var b ScheduledBackup
-	err = s.Pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO scheduled_backups (team_id, resource_type, resource_id, s3_storage_id, volume_id, frequency, retention)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING id, team_id, resource_type, resource_id, s3_storage_id, volume_id, frequency, enabled, retention, created_at
@@ -2058,8 +2259,10 @@ func (s *Store) CreateScheduledBackup(ctx context.Context, teamID uuid.UUID, res
 	if err != nil {
 		return nil, err
 	}
-	if err := s.replaceBackupDestinations(ctx, teamID, b.ID, storageIDs); err != nil {
-		_, _ = s.Pool.Exec(ctx, `DELETE FROM scheduled_backups WHERE id=$1 AND team_id=$2`, b.ID, teamID)
+	if err := s.replaceBackupDestinationsTx(ctx, tx, teamID, b.ID, storageIDs); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return s.GetScheduledBackup(ctx, teamID, b.ID)
@@ -2075,12 +2278,27 @@ type UpdateScheduledBackupInput struct {
 }
 
 func (s *Store) UpdateScheduledBackup(ctx context.Context, teamID, id uuid.UUID, in UpdateScheduledBackupInput) (*ScheduledBackup, error) {
-	cur, err := s.GetScheduledBackup(ctx, teamID, id)
+	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	freq, ret, en := cur.Frequency, cur.Retention, cur.Enabled
-	s3 := cur.S3StorageID
+	defer tx.Rollback(ctx)
+	// Lock the schedule row so the read-modify-write and the destination
+	// replace are one atomic unit (no partial update, no lost update).
+	var freq string
+	var ret int
+	var en bool
+	var s3 *uuid.UUID
+	err = tx.QueryRow(ctx, `
+		SELECT frequency, retention, enabled, s3_storage_id
+		FROM scheduled_backups WHERE id=$1 AND team_id=$2 FOR UPDATE
+	`, id, teamID).Scan(&freq, &ret, &en, &s3)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
 	if in.Frequency != nil {
 		freq = strings.TrimSpace(*in.Frequency)
 		if freq == "" {
@@ -2092,22 +2310,23 @@ func (s *Store) UpdateScheduledBackup(ctx context.Context, teamID, id uuid.UUID,
 		if ret <= 0 {
 			ret = 7
 		}
+		if ret > 3650 {
+			ret = 3650
+		}
 	}
 	if in.Enabled != nil {
 		en = *in.Enabled
 	}
-	// The destination replace is the only writer of s3_storage_id. Writing it here first
-	// would leave the column and the destination list pointing at different storages if the replace failed.
-	_, err = s.Pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE scheduled_backups
-		SET frequency=$3, retention=$4, enabled=$5, s3_storage_id=$6, updated_at=NOW()
+		SET frequency=$3, retention=$4, enabled=$5, updated_at=NOW()
 		WHERE id=$1 AND team_id=$2
-	`, id, teamID, freq, ret, en, s3)
-	if err != nil {
+	`, id, teamID, freq, ret, en); err != nil {
 		return nil, err
 	}
+	// replaceBackupDestinationsTx is the only writer of s3_storage_id.
 	if in.Destinations != nil {
-		if err := s.replaceBackupDestinations(ctx, teamID, id, *in.Destinations); err != nil {
+		if err := s.replaceBackupDestinationsTx(ctx, tx, teamID, id, *in.Destinations); err != nil {
 			return nil, err
 		}
 	} else if in.S3StorageID != nil {
@@ -2115,9 +2334,12 @@ func (s *Store) UpdateScheduledBackup(ctx context.Context, teamID, id uuid.UUID,
 		if *in.S3StorageID != nil {
 			ids = []uuid.UUID{**in.S3StorageID}
 		}
-		if err := s.replaceBackupDestinations(ctx, teamID, id, ids); err != nil {
+		if err := s.replaceBackupDestinationsTx(ctx, tx, teamID, id, ids); err != nil {
 			return nil, err
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return s.GetScheduledBackup(ctx, teamID, id)
 }
@@ -2196,6 +2418,13 @@ type BackupExecution struct {
 }
 
 func (s *Store) CreateBackupExecution(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, filename string) (*BackupExecution, error) {
+	if resourceType == InstanceBackupResourceType {
+		if resourceID != InstanceBackupResourceID {
+			return nil, ErrNotFound
+		}
+	} else if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, resourceID); err != nil {
+		return nil, err
+	}
 	var b BackupExecution
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO backup_executions (team_id, resource_type, resource_id, status, filename)
@@ -2215,11 +2444,17 @@ func (s *Store) MarkBackupS3Uploaded(ctx context.Context, execID uuid.UUID, key 
 }
 
 func (s *Store) FinishBackupExecution(ctx context.Context, id uuid.UUID, status string, sizeBytes int64, errMsg string) error {
+	if status != "finished" && status != "failed" {
+		status = "failed"
+	}
+	if sizeBytes < 0 {
+		sizeBytes = 0
+	}
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE backup_executions
 		SET status=$2, size_bytes=$3, error_message=$4, finished_at=NOW()
-		WHERE id=$1
-	`, id, status, sizeBytes, errMsg)
+		WHERE id=$1 AND status='running'
+	`, id, status, sizeBytes, redactTruncate(errMsg, 4000))
 	return err
 }
 
@@ -2305,6 +2540,9 @@ func (s *Store) ListServerMetrics(ctx context.Context, teamID, serverID uuid.UUI
 }
 
 func (s *Store) InsertServerMetric(ctx context.Context, teamID, serverID uuid.UUID, m ServerMetric) error {
+	if err := verifyOwned(ctx, s.Pool, "servers", teamID, serverID); err != nil {
+		return err
+	}
 	_, err := s.Pool.Exec(ctx, `
 		INSERT INTO server_metrics (team_id, server_id, cpu_percent, memory_used_bytes, memory_total_bytes, disk_used_bytes, disk_total_bytes)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
@@ -2355,19 +2593,28 @@ func (s *Store) TaskRanThisMinute(ctx context.Context, taskID uuid.UUID, minute 
 
 func (s *Store) CreateTaskExecution(ctx context.Context, teamID, taskID uuid.UUID) (uuid.UUID, error) {
 	var id uuid.UUID
+	// Task must belong to the team the execution is recorded under.
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO scheduled_task_executions (team_id, scheduled_task_id, status)
-		VALUES ($1,$2,'running') RETURNING id
+		SELECT $1, id, 'running' FROM scheduled_tasks WHERE id=$2 AND team_id=$1
+		RETURNING id
 	`, teamID, taskID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, ErrNotFound
+	}
 	return id, err
 }
 
 func (s *Store) FinishTaskExecution(ctx context.Context, id uuid.UUID, status, output string) error {
+	if status != "finished" && status != "failed" {
+		status = "failed"
+	}
+	// Command output can echo secrets and is unbounded; redact and cap it.
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE scheduled_task_executions
 		SET status=$2, output=$3, finished_at=NOW()
-		WHERE id=$1
-	`, id, status, output)
+		WHERE id=$1 AND status='running'
+	`, id, status, redactTruncate(output, 65536))
 	return err
 }
 
@@ -2420,6 +2667,19 @@ func (s *Store) BackupRanThisMinute(ctx context.Context, backupID uuid.UUID, min
 }
 
 func (s *Store) CreateBackupExecutionScheduled(ctx context.Context, teamID uuid.UUID, scheduledID *uuid.UUID, resourceType string, resourceID uuid.UUID, filename string) (*BackupExecution, error) {
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, resourceID); err != nil {
+		return nil, err
+	}
+	if scheduledID != nil {
+		var n int
+		err := s.Pool.QueryRow(ctx, `SELECT 1 FROM scheduled_backups WHERE id=$1 AND team_id=$2`, *scheduledID, teamID).Scan(&n)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	var b BackupExecution
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO backup_executions (team_id, scheduled_backup_id, resource_type, resource_id, status, filename)

@@ -67,13 +67,22 @@ func parseVersion(tag string) []int {
 	if tag == "" || tag == "latest" {
 		return nil
 	}
+	// Tolerate suffixes like 3.6.1-alpine / 3.6-rc1 by reading the leading
+	// numeric run of each component; reject negatives and empty parts.
 	parts := strings.Split(tag, ".")
 	if len(parts) < 2 {
 		return nil
 	}
 	out := []int{0, 0, 0}
 	for i := 0; i < len(parts) && i < 3; i++ {
-		n, err := strconv.Atoi(parts[i])
+		digits := 0
+		for digits < len(parts[i]) && parts[i][digits] >= '0' && parts[i][digits] <= '9' {
+			digits++
+		}
+		if digits == 0 {
+			return nil
+		}
+		n, err := strconv.Atoi(parts[i][:digits])
 		if err != nil {
 			return nil
 		}

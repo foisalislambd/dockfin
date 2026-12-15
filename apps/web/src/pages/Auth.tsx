@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, Navigate, useNavigate } from '@tanstack/react-router'
 import { Eye, EyeOff, Lock, Mail, User } from 'lucide-react'
-import { api } from '../lib/api'
+import { api, ApiError } from '../lib/api'
+import { safeInternalRedirect } from '../lib/url'
 import { getPasskey } from '../lib/webauthn'
 import { useAuth } from '../lib/auth'
 import { appConfig } from '../config/app.config'
@@ -64,31 +65,42 @@ function AuthShell({ children }: { children: ReactNode }) {
 }
 
 function useRegistrationEnabled() {
-  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [state, setState] = useState<{ enabled: boolean | null; setupRequired: boolean }>({
+    enabled: null,
+    setupRequired: false,
+  })
 
   useEffect(() => {
     let cancelled = false
     void api
       .registrationStatus()
       .then((res) => {
-        if (!cancelled) setEnabled(res.registration_enabled)
+        if (!cancelled)
+          setState({ enabled: res.registration_enabled, setupRequired: !!res.setup_token_required })
       })
       .catch(() => {
         // Fail open so a status blip never hides first-time signup; POST /register is the real gate.
-        if (!cancelled) setEnabled(true)
+        if (!cancelled) setState({ enabled: true, setupRequired: false })
       })
     return () => {
       cancelled = true
     }
   }, [])
 
-  return enabled
+  return state
+}
+
+function AlreadySignedInRedirect({ to }: { to: string }) {
+  useEffect(() => {
+    window.location.assign(to)
+  }, [to])
+  return null
 }
 
 export function LoginPage() {
   const nav = useNavigate()
   const { refresh, user, loading } = useAuth()
-  const registrationEnabled = useRegistrationEnabled()
+  const { enabled: registrationEnabled } = useRegistrationEnabled()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
@@ -133,8 +145,7 @@ export function LoginPage() {
     await refresh()
     let next = '/dashboard'
     try {
-      const redir = new URLSearchParams(window.location.search).get('redirect') || ''
-      if (redir.startsWith('/') && !redir.startsWith('//')) next = redir
+      next = safeInternalRedirect(new URLSearchParams(window.location.search).get('redirect')) || '/dashboard'
     } catch {
       /* ignore */
     }
@@ -147,6 +158,7 @@ export function LoginPage() {
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault()
+    if (busy) return
     setBusy(true)
     setError('')
     try {
@@ -159,7 +171,7 @@ export function LoginPage() {
         await completeLogin()
         return
       }
-      const res = await api.login(email, password)
+      const res = await api.login(email.trim(), password)
       if (res.status === '2fa_required' && res.challenge_id) {
         setChallengeId(res.challenge_id)
         return
@@ -182,14 +194,12 @@ export function LoginPage() {
   if (user) {
     let next = '/dashboard'
     try {
-      const redir = new URLSearchParams(window.location.search).get('redirect') || ''
-      if (redir.startsWith('/') && !redir.startsWith('//')) next = redir
+      next = safeInternalRedirect(new URLSearchParams(window.location.search).get('redirect')) || '/dashboard'
     } catch {
       /* ignore */
     }
     if (next !== '/dashboard') {
-      window.location.assign(next)
-      return null
+      return <AlreadySignedInRedirect to={next} />
     }
     return <Navigate to="/dashboard" />
   }
@@ -277,6 +287,7 @@ export function LoginPage() {
               </label>
               <input
                 id="login-recovery"
+                autoComplete="one-time-code"
                 value={recovery}
                 onChange={(e) => setRecovery(e.target.value)}
                 className={inputClass.replace('pl-9', 'pl-3')}
@@ -342,7 +353,7 @@ export function LoginPage() {
                 {providers.map((p) => (
                   <a
                     key={p.provider}
-                    href={`/api/v1/auth/oauth/${p.provider}/start`}
+                    href={`/api/v1/auth/oauth/${encodeURIComponent(p.provider)}/start`}
                     className="flex h-9 items-center justify-center rounded-md border border-gray-200 text-sm font-medium text-gray-800 hover:bg-gray-50 dark:border-gray-700 dark:text-gray-100 dark:hover:bg-gray-800"
                   >
                     {p.name || p.provider}
@@ -375,23 +386,50 @@ export function LoginPage() {
 export function RegisterPage() {
   const nav = useNavigate()
   const { refresh, user, loading } = useAuth()
-  const registrationEnabled = useRegistrationEnabled()
+  const { enabled: registrationEnabled, setupRequired } = useRegistrationEnabled()
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [setupToken, setSetupToken] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('setup') || ''
+    } catch {
+      return ''
+    }
+  })
+  const [setupNeeded, setSetupNeeded] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
+  useEffect(() => {
+    // Keep the setup token out of browser history / referrers after reading it.
+    try {
+      const url = new URL(window.location.href)
+      if (url.searchParams.has('setup')) {
+        url.searchParams.delete('setup')
+        window.history.replaceState(null, '', url)
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault()
+    if (busy) return
     setBusy(true)
     setError('')
     try {
-      await api.register(name, email, password)
+      await api.register(name.trim(), email.trim(), password, setupToken.trim() || undefined)
       await refresh()
       void nav({ to: '/dashboard' })
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Registration failed')
+      if (err instanceof ApiError && err.code === 'setup_token_required') {
+        setSetupNeeded(true)
+        setError('A setup token is required to create the first account. Check the installer output or the server .env file.')
+      } else {
+        setError(err instanceof Error ? err.message : 'Registration failed')
+      }
     } finally {
       setBusy(false)
     }
@@ -422,6 +460,7 @@ export function RegisterPage() {
             <input
               id="register-name"
               required
+              autoComplete="name"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Your name"
@@ -437,6 +476,7 @@ export function RegisterPage() {
               id="register-email"
               type="email"
               required
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
@@ -452,6 +492,7 @@ export function RegisterPage() {
               id="register-password"
               type="password"
               required
+              autoComplete="new-password"
               minLength={8}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -460,6 +501,27 @@ export function RegisterPage() {
             />
           </div>
         </div>
+        {(setupRequired || setupNeeded || setupToken) && (
+          <div>
+            <label htmlFor="register-setup-token" className="mb-1.5 block text-sm font-medium text-gray-700 dark:text-gray-300">Setup token</label>
+            <div className="relative">
+              <Lock className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-gray-400" aria-hidden />
+              <input
+                id="register-setup-token"
+                required
+                autoComplete="off"
+                spellCheck={false}
+                value={setupToken}
+                onChange={(e) => setSetupToken(e.target.value)}
+                placeholder="From the installer output"
+                className={inputClass}
+              />
+            </div>
+            <p className="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+              Required for the first account so nobody else can claim this instance.
+            </p>
+          </div>
+        )}
         {error && (
           <p className="text-sm text-error-500" role="alert">
             {error}
@@ -491,10 +553,11 @@ export function ForgotPasswordPage() {
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault()
+    if (busy) return
     setBusy(true)
     setError('')
     try {
-      await api.forgotPassword(email)
+      await api.forgotPassword(email.trim())
       setDone(true)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Request failed')
@@ -528,6 +591,7 @@ export function ForgotPasswordPage() {
                 id="forgot-email"
                 type="email"
                 required
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className={inputClass}
@@ -567,6 +631,7 @@ export function ResetPasswordPage() {
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault()
+    if (busy) return
     if (!token) {
       setError('Missing reset token')
       return
@@ -597,6 +662,7 @@ export function ResetPasswordPage() {
               id="reset-password"
               type="password"
               required
+              autoComplete="new-password"
               minLength={8}
               value={password}
               onChange={(e) => setPassword(e.target.value)}

@@ -60,6 +60,7 @@ export function DangerConfirmModal({
   requirePassword = true,
   showResourceCheckboxes = false,
   confirmButtonLabel = 'Delete',
+  forceTypedConfirm = false,
   busy,
   error,
   onConfirm,
@@ -74,6 +75,8 @@ export function DangerConfirmModal({
   requirePassword?: boolean
   showResourceCheckboxes?: boolean
   confirmButtonLabel?: string
+  /** Always require typing expectedName, even if two-step confirmation is disabled instance-wide. */
+  forceTypedConfirm?: boolean
   busy?: boolean
   error?: string
   onConfirm: (payload: DeletePayload) => void
@@ -84,7 +87,9 @@ export function DangerConfirmModal({
     enabled: open,
   })
   const settingsReady = !settings.isLoading
-  const skipTwoStep = !!settings.data?.settings.disable_two_step_confirmation
+  // Fail closed: if settings could not be loaded, never skip confirmation
+  // based on a stale cache entry.
+  const skipTwoStep = !settings.isError && !!settings.data?.settings.disable_two_step_confirmation
 
   const [step, setStep] = useState<'options' | 'confirm'>('confirm')
   const [confirmName, setConfirmName] = useState('')
@@ -112,15 +117,15 @@ export function DangerConfirmModal({
   if (!open) return null
 
   const needsPassword = requirePassword && !skipTwoStep
-  const needsName = !skipTwoStep
-  const nameMatches = confirmName.trim() === expectedName
+  const needsName = !skipTwoStep || forceTypedConfirm
+  const nameMatches = confirmName.trim() === expectedName.trim()
 
   const submit = () => {
     if (!settingsReady || busy) return
     if (needsName && !nameMatches) return
     if (needsPassword && password.length < 1) return
     onConfirm({
-      confirmation_name: skipTwoStep ? expectedName : confirmName.trim(),
+      confirmation_name: needsName ? confirmName.trim() : expectedName,
       password: needsPassword ? password : undefined,
       delete_volumes: checks.delete_volumes,
       delete_configurations: checks.delete_configurations,

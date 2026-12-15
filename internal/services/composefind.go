@@ -46,6 +46,11 @@ func FindComposeFiles(root string) ([]string, error) {
 			}
 			return nil
 		}
+		// A symlinked compose file can point outside the cloned repo;
+		// its contents would be read and deployed as this app's compose.
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		name := d.Name()
 		if !isComposeFilename(name) {
 			return nil
@@ -86,7 +91,10 @@ func SortComposeFiles(paths []string) []string {
 func NormalizeComposeLocation(loc string) string {
 	loc = strings.TrimSpace(loc)
 	loc = strings.TrimPrefix(loc, "./")
-	if loc == "" || loc == "auto" || loc == "auto-detect" {
+	if loc == "" || loc == "/" || loc == "." || loc == "auto" || loc == "auto-detect" {
+		return ""
+	}
+	if strings.Contains(loc, "\\") || strings.ContainsAny(loc, "\x00\r\n") {
 		return ""
 	}
 	loc = filepath.ToSlash(loc)

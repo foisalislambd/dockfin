@@ -91,7 +91,7 @@ func CollectLinks(fqdn, compose string) []ResourceLink {
 func normalizeLinkURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	raw = strings.Trim(raw, `"'`)
-	if raw == "" {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n<>") || strings.HasPrefix(raw, "*.") {
 		return ""
 	}
 	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {

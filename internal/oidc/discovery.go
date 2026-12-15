@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/dockfin/dockfin/internal/netsafe"
 )
 
 // Document is a subset of OpenID Provider Metadata used for the panel login flow.
@@ -53,6 +55,9 @@ func ValidateIssuerURL(raw string) error {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return fmt.Errorf("issuer URL must be an absolute URL")
 	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("issuer URL must not include credentials, query, or fragment")
+	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 		if isCloudMetadataHost(u.Hostname()) {
@@ -75,11 +80,20 @@ func ValidateIssuerURL(raw string) error {
 
 func isCloudMetadataHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata.goog" {
+	h = strings.Trim(h, "[]")
+	h = strings.TrimSuffix(h, ".")
+	switch h {
+	case "169.254.169.254", "100.100.100.200", "metadata", "metadata.google.internal",
+		"metadata.google.com", "metadata.goog", "metadata.internal":
 		return true
 	}
-	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+	// ParseIPLoose also catches leading-zero spellings (0169.254.169.254)
+	// that net.ParseIP rejects but resolvers may still interpret.
+	if ip := netsafe.ParseIPLoose(h); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
 	}
 	return false
 }
@@ -92,6 +106,9 @@ func validateOIDCEndpoint(raw, name string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return fmt.Errorf("oidc %s is not an absolute URL", name)
+	}
+	if u.User != nil {
+		return fmt.Errorf("oidc %s must not include credentials", name)
 	}
 	if err := ValidateIssuerURL(u.Scheme + "://" + u.Host); err != nil {
 		return fmt.Errorf("oidc %s: %w", name, err)
@@ -119,13 +136,19 @@ func Fetch(ctx context.Context, issuer string) (*Document, error) {
 		return nil, err
 	}
 	if res.StatusCode >= 300 {
-		return nil, fmt.Errorf("oidc discovery HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(body)))
+		// Do not embed the response body: this error reaches
+		// unauthenticated callers of the OAuth start/callback routes,
+		// and a misconfigured issuer could point at an internal service.
+		return nil, fmt.Errorf("oidc discovery HTTP %d", res.StatusCode)
 	}
 	var doc Document
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, fmt.Errorf("oidc discovery: invalid json")
 	}
 	if err := doc.Validate(); err != nil {
+		return nil, err
+	}
+	if err := doc.validateIssuer(issuer); err != nil {
 		return nil, err
 	}
 	return &doc, nil
@@ -144,6 +167,24 @@ func (d *Document) Validate() error {
 	}
 	if err := validateOIDCEndpoint(d.UserinfoEndpoint, "userinfo_endpoint"); err != nil {
 		return err
+	}
+	return nil
+}
+
+// validateIssuer checks the document's issuer claim against the configured
+// issuer (OIDC Discovery §4.3: the issuer value must match the URL used to
+// retrieve the document). A mismatch means the endpoints in the document
+// belong to a different provider than the operator configured.
+func (d *Document) validateIssuer(configured string) error {
+	if strings.TrimSpace(d.Issuer) == "" {
+		return fmt.Errorf("oidc discovery missing issuer")
+	}
+	want := strings.TrimRight(strings.TrimSpace(configured), "/")
+	want = strings.TrimSuffix(want, "/.well-known/openid-configuration")
+	want = strings.TrimRight(want, "/")
+	got := strings.TrimRight(strings.TrimSpace(d.Issuer), "/")
+	if !strings.EqualFold(got, want) {
+		return fmt.Errorf("oidc discovery issuer does not match configured issuer")
 	}
 	return nil
 }

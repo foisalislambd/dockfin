@@ -13,7 +13,7 @@
 # (same fields as a manually added remote server — not 127.0.0.1).
 #
 # Usage (as root on the VPS):
-#   curl -fsSL https://raw.githubusercontent.com/YOUR_ORG/dockfin/main/scripts/vps-oneclick-test.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/main/scripts/vps-oneclick-test.sh | bash
 #
 # Or from a cloned repo:
 #   sudo bash scripts/vps-oneclick-test.sh
@@ -25,6 +25,7 @@
 #   KEEP_RUNNING=1                 # don't stop API after tests (default: keep)
 # =============================================================================
 set -euo pipefail
+umask 077
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -46,6 +47,10 @@ API_PORT="${API_PORT:-8000}"
 API_URL="http://127.0.0.1:${API_PORT}"
 PUBLIC_IP="$(curl -4 -fsS --max-time 3 ifconfig.me 2>/dev/null || curl -4 -fsS --max-time 3 icanhazip.com 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || true)"
 PUBLIC_IP="$(echo "${PUBLIC_IP}" | tr -d '[:space:]')"
+if ! [[ "${PUBLIC_IP}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then PUBLIC_IP=""; fi
+if ! [[ "${API_PORT}" =~ ^[0-9]+$ ]] || (( API_PORT < 1 || API_PORT > 65535 )); then
+  echo "API_PORT must be 1-65535" >&2; exit 1
+fi
 if [[ -n "${PUBLIC_IP}" ]]; then
   PUBLIC_API_URL="http://${PUBLIC_IP}:${API_PORT}"
 else
@@ -95,8 +100,13 @@ else
   fi
 fi
 if [[ "${need_go}" -eq 1 ]]; then
-  log "Installing Go 1.26.5..."
-  curl -fsSL https://go.dev/dl/go1.26.5.linux-amd64.tar.gz -o /tmp/go.tgz
+  case "$(uname -m)" in
+    x86_64) GO_ARCH=amd64 ;;
+    aarch64|arm64) GO_ARCH=arm64 ;;
+    *) fail "unsupported architecture: $(uname -m)" ;;
+  esac
+  log "Installing Go 1.26.12..."
+  curl -fsSL "https://go.dev/dl/go1.26.12.linux-${GO_ARCH}.tar.gz" -o /tmp/go.tgz
   rm -rf /usr/local/go
   tar -C /usr/local -xzf /tmp/go.tgz
   export PATH="/usr/local/go/bin:${PATH}"
@@ -178,7 +188,7 @@ done
 log "Preparing .env..."
 if [[ ! -f .env ]]; then
   MASTER_KEY=$(openssl rand -base64 48 | tr -d '\n' | head -c 48)
-  cat > .env <<EOF
+  (umask 077; cat > .env <<EOF
 DOCKFIN_ENV=production
 DOCKFIN_HTTP_ADDR=:${API_PORT}
 DOCKFIN_DATABASE_URL=postgres://dockfin:dockfin@127.0.0.1:5432/dockfin?sslmode=disable
@@ -192,7 +202,9 @@ DOCKFIN_DATA_DIR=${WORKDIR}/data
 DOCKFIN_TEMPLATES_DIR=${SRC}/templates/compose
 DOCKFIN_WEB_DIR=${SRC}/apps/web/dist
 EOF
+  )
 fi
+chmod 600 .env
 
 # Refresh public URL / cookie secure / bootstrap if .env already existed from an older run
 if [[ -f .env ]]; then
@@ -434,8 +446,7 @@ echo "VPS IP:       ${PUBLIC_IP:-unknown}"
 echo "Browser:      ${PUBLIC_API_URL}/  (API + UI when dist is present)"
 echo "Health:       ${PUBLIC_API_URL}/health"
 echo "Version:      ${PUBLIC_API_URL}/api/v1/version"
-echo "Login:        ${TEST_EMAIL} / ${TEST_PASS}"
-echo "Token:        ${TOKEN:-n/a}"
+echo "Login:        ${TEST_EMAIL} (password not printed; see TEST_PASS in this script)"
 echo "Logs:         ${WORKDIR}/api.log"
 echo "Report:       ${REPORT}"
 echo "Source:       ${SRC}"

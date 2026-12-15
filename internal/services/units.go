@@ -118,13 +118,19 @@ func ParseComposeVolumes(compose string) []ComposeVolume {
 					continue
 				}
 				src, dest := parts[0], parts[1]
+				if len(parts) == 3 && len(src) == 1 && (strings.HasPrefix(parts[1], "\\") || strings.HasPrefix(parts[1], "/")) {
+					// Windows drive path C:\data:/win
+					src, dest = src+":"+parts[1], parts[2]
+				}
 				typ := "named"
 				host := ""
-				if strings.HasPrefix(src, "/") || strings.HasPrefix(src, "./") || strings.HasPrefix(src, "../") || src == "." {
+				// Anything path-like is a bind mount: /abs, ./rel, ../rel,
+				// ~/home, a Windows drive, or a relative path with a
+				// separator (named volumes cannot contain one).
+				if strings.HasPrefix(src, "/") || strings.HasPrefix(src, ".") ||
+					strings.HasPrefix(src, "~") || strings.ContainsAny(src, "/\\") {
 					typ = "bind"
 					host = src
-				} else {
-					host = ""
 				}
 				out = append(out, ComposeVolume{
 					Service: svcName, Name: src, MountPath: dest, HostPath: host, Type: typ,

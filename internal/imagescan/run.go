@@ -1,6 +1,8 @@
 package imagescan
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -35,10 +37,17 @@ func Run(client *ssh.Client, imageRef string) ([]byte, error) {
 			return r
 		}
 	}, sbom)
-	if len(sbom) > 80 {
-		sbom = sbom[:80]
+	if len(sbom) > 64 {
+		sbom = sbom[:64]
 	}
-	sbom += ".json"
+	// Unpredictable suffix: a fixed /tmp path lets another local user on the
+	// target server pre-plant a symlink the scan would write through or
+	// mount into Grype.
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, fmt.Errorf("sbom path: %w", err)
+	}
+	sbom += "-" + hex.EncodeToString(nonce[:]) + ".json"
 	defer func() { _, _, _ = sshx.RunArgs(client, "rm", "-f", sbom) }()
 
 	_, errOut, err := sshx.RunArgs(client,

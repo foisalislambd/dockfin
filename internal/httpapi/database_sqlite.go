@@ -58,6 +58,12 @@ func (a *API) handleConnectSqliteApplication(w http.ResponseWriter, r *http.Requ
 		mapStoreErr(w, err)
 		return
 	}
+	// Mounting into an application requires write access to that
+	// application too, not just to the database in the URL.
+	if err := a.requireResourceAccess(r, "application", appID, true, false); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	if app.DestinationID == nil {
 		writeError(w, http.StatusBadRequest, "choose a destination for the application first")
 		return

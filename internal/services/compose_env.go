@@ -180,6 +180,12 @@ func extractComposeVarRefs(s string) []ComposeEnvRef {
 			i++
 			continue
 		}
+		// $$ is Compose's escaped literal dollar, not a reference:
+		// $$FOO and $${FOO} must not create UI env vars.
+		if i+1 < len(s) && s[i+1] == '$' {
+			i += 2
+			continue
+		}
 		if i+1 < len(s) && s[i+1] == '{' {
 			content, end, ok := extractBalancedBraceContent(s, i+1)
 			if !ok {
@@ -245,16 +251,20 @@ func parseComposeVarContent(content string) ComposeEnvRef {
 		return ref
 	}
 	switch op {
-	case ":-", "-":
+	case ":-", "-", ":=", "=":
 		ref.Value = def
 	case ":?", "?":
 		ref.Comment = strings.TrimSpace(def)
 		// Required vars get empty value — user must fill (error text is not a secret).
+	case ":+", "+":
+		// Alternate value used only when the var is set; it is not a
+		// default to seed the UI with, but the key still exists.
 	}
 	return ref
 }
 
-// splitComposeVarOperator finds :- / :? / - / ? at brace depth 0 (Coolify order).
+// splitComposeVarOperator finds :- / :? / :+ / := / - / ? / + / = at
+// brace depth 0 (the operators Docker Compose interpolation supports).
 func splitComposeVarOperator(content string) (name, op, def string, ok bool) {
 	depth := 0
 	for i := 0; i < len(content); i++ {
@@ -272,17 +282,11 @@ func splitComposeVarOperator(content string) (name, op, def string, ok bool) {
 		if depth != 0 {
 			continue
 		}
-		if i+1 < len(content) && c == ':' && content[i+1] == '-' {
-			return content[:i], ":-", content[i+2:], true
+		if i+1 < len(content) && c == ':' && strings.ContainsRune("-?+=", rune(content[i+1])) {
+			return content[:i], content[i : i+2], content[i+2:], true
 		}
-		if i+1 < len(content) && c == ':' && content[i+1] == '?' {
-			return content[:i], ":?", content[i+2:], true
-		}
-		if c == '-' {
-			return content[:i], "-", content[i+1:], true
-		}
-		if c == '?' {
-			return content[:i], "?", content[i+1:], true
+		if strings.ContainsRune("-?+=", rune(c)) {
+			return content[:i], content[i : i+1], content[i+1:], true
 		}
 	}
 	return content, "", "", false
@@ -310,6 +314,11 @@ func ParseEnvFile(raw string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimRight(line, "\r")
+		if strings.ContainsRune(line, '\r') {
+			// A raw CR inside a line is a smuggled second assignment
+			// for parsers that split on \r; escaped \r is fine.
+			return nil, fmt.Errorf("invalid env line")
+		}
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -317,16 +326,46 @@ func ParseEnvFile(raw string) (map[string]string, error) {
 		if !ok || !envFileKey(key) {
 			return nil, fmt.Errorf("invalid env line")
 		}
-		if strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`) && len(value) >= 2 {
-			value = unescapeQuotedEnv(value[1 : len(value)-1])
-		}
-		value = strings.ReplaceAll(value, "$$", "$")
-		if strings.ContainsAny(value, "\r\n") && !strings.Contains(line, `\n`) && !strings.Contains(line, `\r`) {
-			return nil, fmt.Errorf("invalid env line")
-		}
+		value = parseEnvValue(value)
 		out[key] = value
 	}
 	return out, nil
+}
+
+// parseEnvValue applies dotenv value rules: single-quoted values are
+// literal (no $$ collapse, no escapes), double-quoted values unescape and
+// collapse $$, unquoted values are trimmed, drop a trailing " #comment",
+// and collapse $$. A quoted value may be followed by a comment.
+func parseEnvValue(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if len(trimmed) >= 2 && trimmed[0] == '\'' {
+		if end := strings.IndexByte(trimmed[1:], '\''); end >= 0 {
+			rest := strings.TrimSpace(trimmed[end+2:])
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				return trimmed[1 : end+1]
+			}
+		}
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '"' {
+		// Find the closing quote, honoring backslash escapes.
+		for i := 1; i < len(trimmed); i++ {
+			if trimmed[i] == '\\' {
+				i++
+				continue
+			}
+			if trimmed[i] == '"' {
+				rest := strings.TrimSpace(trimmed[i+1:])
+				if rest == "" || strings.HasPrefix(rest, "#") {
+					return strings.ReplaceAll(unescapeQuotedEnv(trimmed[1:i]), "$$", "$")
+				}
+				break
+			}
+		}
+	}
+	if i := strings.Index(trimmed, " #"); i >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:i])
+	}
+	return strings.ReplaceAll(trimmed, "$$", "$")
 }
 
 // unescapeQuotedEnv walks left to right so "\\n" stays a backslash plus n
@@ -344,6 +383,8 @@ func unescapeQuotedEnv(s string) string {
 			b.WriteByte('\n')
 		case 'r':
 			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
 		case '"':
 			b.WriteByte('"')
 		case '\\':

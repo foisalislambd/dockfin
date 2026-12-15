@@ -92,7 +92,7 @@ func (s *Store) IntegrationTokenSecret(ctx context.Context, teamID, id uuid.UUID
 	if err != nil {
 		return "", "", nil, err
 	}
-	token, err = s.Box.DecryptString(enc)
+	token, err = s.decryptString(enc)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -184,12 +184,10 @@ func (s *Store) UpsertSecretManagerLink(ctx context.Context, teamID uuid.UUID, r
 	if len(settings) == 0 {
 		settings = []byte(`{}`)
 	}
-	var tokTeam uuid.UUID
-	err := s.Pool.QueryRow(ctx, `SELECT team_id FROM integration_tokens WHERE id=$1`, tokenID).Scan(&tokTeam)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && tokTeam != teamID) {
-		return nil, ErrNotFound
+	if err := verifyOwned(ctx, s.Pool, "integration_tokens", teamID, tokenID); err != nil {
+		return nil, err
 	}
-	if err != nil {
+	if err := verifyResourceOwned(ctx, s.Pool, teamID, resourceType, resourceID); err != nil {
 		return nil, err
 	}
 	row := s.Pool.QueryRow(ctx, `
@@ -202,6 +200,9 @@ func (s *Store) UpsertSecretManagerLink(ctx context.Context, teamID uuid.UUID, r
 	`, teamID, resourceType, resourceID, tokenID, settings)
 	var id uuid.UUID
 	if err := row.Scan(&id); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
 		return nil, err
 	}
 	return s.GetSecretManagerLink(ctx, teamID, resourceType, resourceID)
@@ -236,7 +237,7 @@ func (s *Store) SecretManagerMaterial(ctx context.Context, teamID uuid.UUID, res
 	if err != nil {
 		return nil, err
 	}
-	mat.Token, err = s.Box.DecryptString(enc)
+	mat.Token, err = s.decryptString(enc)
 	if err != nil {
 		return nil, err
 	}

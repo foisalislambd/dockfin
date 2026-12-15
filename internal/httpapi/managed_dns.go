@@ -174,6 +174,9 @@ func attachDNSWarnings(v any, warnings []string) any {
 }
 
 func (a *API) handleSyncDNSZones(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "tokenID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")

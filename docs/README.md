@@ -8,7 +8,7 @@ Pulls **`ghcr.io/foisalislambd/dockfin:latest`** from GitHub Packages, then star
 curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/main/scripts/install.sh | sudo bash
 ```
 
-Then open `http://YOUR_SERVER_IP:8000/` and register.
+Then open `http://YOUR_SERVER_IP:8000/` and register **immediately** — the first account becomes the admin, and the panel is reachable by anyone who finds the IP until you do. Put it behind a domain with HTTPS (Settings → Domain) as soon as you are in.
 
 Pin a version: `sudo DOCKFIN_VERSION=1.0.9 bash -c 'curl -fsSL …/install.sh | bash'`
 
@@ -21,7 +21,6 @@ Full user guide: [README](../README.md)
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Control plane design |
 | [FEATURES.md](FEATURES.md) | Feature parity checklist |
 | [VPS-SMOKE-TEST.md](VPS-SMOKE-TEST.md) | One-click VPS smoke test |
-| [REMOVE-GOOLIFY-DOCKER.md](REMOVE-GOOLIFY-DOCKER.md) | Delete old Goolify Docker images / GHCR package |
 
 ## First steps after install
 
@@ -43,7 +42,7 @@ Or hot-reload:
 
 ```bash
 cp .env.example .env
-docker compose -f deploy/compose/docker-compose.yml up -d postgres
+docker compose -f deploy/compose/docker-compose.dev.yml up -d postgres
 go run ./cmd/dockfin migrate
 go run ./cmd/dockfin serve
 cd apps/web && npm install && npm run dev
@@ -69,7 +68,7 @@ Set a webhook secret via `POST /api/v1/applications/{id}/webhook-secret`.
 ## CLI
 
 ```bash
-export DOCKFIN_URL=http://YOUR_SERVER_IP
+export DOCKFIN_URL=http://YOUR_SERVER_IP:8000
 export DOCKFIN_TOKEN=<token-from-login>
 dfin apps
 dfin deploy <app-uuid>

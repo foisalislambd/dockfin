@@ -21,6 +21,10 @@ const (
 	argonThreads  = 4
 	argonKeyLen   = 32
 	saltLen       = 16
+	// Bundles hold one server's secrets; anything larger is not a real bundle
+	// and must not drive unbounded allocation / argon2 work.
+	maxEnvelopeBytes  = 8 << 20
+	maxPlaintextBytes = 6 << 20
 )
 
 // Envelope is the file an operator moves between Dockfin instances.
@@ -36,6 +40,9 @@ type Envelope struct {
 func Seal(passphrase string, plaintext []byte) (string, error) {
 	if err := checkPassphrase(passphrase); err != nil {
 		return "", err
+	}
+	if len(plaintext) > maxPlaintextBytes {
+		return "", fmt.Errorf("bundle payload is too large")
 	}
 	salt := make([]byte, saltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
@@ -54,7 +61,7 @@ func Seal(passphrase string, plaintext []byte) (string, error) {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", err
 	}
-	sealed := gcm.Seal(nonce, nonce, plaintext, nil)
+	sealed := gcm.Seal(nonce, nonce, plaintext, bundleAAD(salt))
 	raw, err := json.Marshal(Envelope{
 		V:    formatVersion,
 		KDF:  "argon2id",
@@ -71,6 +78,9 @@ func Seal(passphrase string, plaintext []byte) (string, error) {
 func Open(passphrase, envelope string) ([]byte, error) {
 	if err := checkPassphrase(passphrase); err != nil {
 		return nil, err
+	}
+	if len(envelope) > maxEnvelopeBytes {
+		return nil, fmt.Errorf("bundle is too large")
 	}
 	var env Envelope
 	if err := json.Unmarshal([]byte(strings.TrimSpace(envelope)), &env); err != nil {
@@ -100,15 +110,25 @@ func Open(passphrase, envelope string) ([]byte, error) {
 	if len(sealed) < ns {
 		return nil, fmt.Errorf("bundle data is invalid")
 	}
-	plain, err := gcm.Open(nil, sealed[:ns], sealed[ns:], nil)
+	plain, err := gcm.Open(nil, sealed[:ns], sealed[ns:], bundleAAD(salt))
+	if err != nil {
+		// Bundles sealed before AAD binding used no additional data.
+		plain, err = gcm.Open(nil, sealed[:ns], sealed[ns:], nil)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("wrong passphrase or damaged bundle")
 	}
 	return plain, nil
 }
 
+// bundleAAD binds the ciphertext to the format version, KDF and salt so an
+// envelope cannot be re-labelled or have its salt swapped undetected.
+func bundleAAD(salt []byte) []byte {
+	return append([]byte("dockfin-bundle-v1:argon2id:"), salt...)
+}
+
 func checkPassphrase(passphrase string) error {
-	if len(strings.TrimSpace(passphrase)) < minPassphrase {
+	if len([]rune(strings.TrimSpace(passphrase))) < minPassphrase {
 		return fmt.Errorf("passphrase must be at least %d characters", minPassphrase)
 	}
 	return nil

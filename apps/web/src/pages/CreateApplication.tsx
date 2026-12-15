@@ -15,6 +15,7 @@ import {
 import { DomainsPanel, normalizeDomains } from '../components/DomainsPanel'
 import { FormPageSkeleton } from '../components/ui/Skeleton'
 import { api, fetchAllEnvironments, LAST_ENV_KEY } from '../lib/api'
+import { storageGet, storageSet } from '../lib/storage'
 
 const BUILD_PACKS = [
   { id: 'dockerimage', title: 'Docker Image', description: 'Pull and run a public or private image.' },
@@ -179,7 +180,7 @@ export function CreateApplicationPage() {
   })
 
   useEffect(() => {
-    const saved = prefillEnv || localStorage.getItem(LAST_ENV_KEY) || ''
+    const saved = prefillEnv || storageGet(LAST_ENV_KEY) || ''
     const list = envs.data || []
     const pick = (saved && list.find((e) => e.id === saved)?.id) || list[0]?.id || ''
     setForm((f) => ({
@@ -290,7 +291,7 @@ export function CreateApplicationPage() {
       return api.createApplication(body)
     },
     onSuccess: (app) => {
-      if (form.environment_id) localStorage.setItem(LAST_ENV_KEY, form.environment_id)
+      if (form.environment_id) storageSet(LAST_ENV_KEY, form.environment_id)
       void qc.invalidateQueries({ queryKey: ['applications'] })
       const envMeta = (envs.data || []).find((e) => e.id === form.environment_id)
       const projectId = envMeta?.project_id || params.projectId

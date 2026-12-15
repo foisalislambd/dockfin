@@ -20,7 +20,17 @@ import { InvitePage } from './pages/Invite'
 import { api, ApiError } from './lib/api'
 import './index.css'
 
-const queryClient = new QueryClient()
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      // Retrying a 401/403/404 only delays the error state and hammers the API.
+      retry: (failureCount, error) => {
+        if (error instanceof ApiError && error.status >= 400 && error.status < 500) return false
+        return failureCount < 2
+      },
+    },
+  },
+})
 
 /** Keep only defined string query keys so optional search stays optional for <Link>. */
 function pickStringSearch<K extends string>(s: Record<string, unknown>, keys: readonly K[]): Partial<Record<K, string>> {
@@ -107,7 +117,9 @@ function RequireAuth() {
     return <AppShellSkeleton />
   }
   if (!user) {
-    return <Navigate to="/login" />
+    // Preserve the deep link so login returns here instead of the dashboard.
+    const here = `${window.location.pathname}${window.location.search}`
+    return <Navigate to="/login" search={{ redirect: here } as never} replace />
   }
   // AppShell stays mounted; page Suspense lives inside main (Outlet)
   return <AppShell />
@@ -159,7 +171,7 @@ const indexRoute = createRoute({
       await api.me()
       throw redirect({ to: '/dashboard' })
     } catch (e) {
-      if (e instanceof ApiError) {
+      if (e instanceof ApiError && e.status === 401) {
         throw redirect({ to: '/login' })
       }
       throw e
@@ -547,7 +559,42 @@ const routeTree = rootRoute.addChildren([
   ]),
 ])
 
-const router = createRouter({ routeTree })
+function NotFoundPage() {
+  return (
+    <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-white px-5 text-center dark:bg-gray-900">
+      <h1 className="text-xl font-semibold text-gray-900 dark:text-white">Page not found</h1>
+      <p className="text-sm text-gray-500 dark:text-gray-400">That page does not exist in Dockfin.</p>
+      <a href="/dashboard" className="text-sm font-medium text-brand-600 hover:underline dark:text-brand-400">
+        Go to dashboard
+      </a>
+    </div>
+  )
+}
+
+function RouteErrorPage() {
+  return (
+    <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-white px-5 text-center dark:bg-gray-900">
+      <h1 className="text-xl font-semibold text-gray-900 dark:text-white">Something went wrong</h1>
+      <p className="max-w-md text-sm text-gray-500 dark:text-gray-400">
+        Dockfin could not load this page. This can happen right after an update, when your browser
+        still holds an older version of the dashboard.
+      </p>
+      <button
+        type="button"
+        onClick={() => window.location.reload()}
+        className="rounded-lg bg-brand-500 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-600"
+      >
+        Reload
+      </button>
+    </div>
+  )
+}
+
+const router = createRouter({
+  routeTree,
+  defaultNotFoundComponent: NotFoundPage,
+  defaultErrorComponent: RouteErrorPage,
+})
 
 declare module '@tanstack/react-router' {
   interface Register {

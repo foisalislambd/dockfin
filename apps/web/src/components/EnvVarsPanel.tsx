@@ -73,7 +73,7 @@ export function EnvVarsPanel({
   const vars = useQuery({
     queryKey,
     queryFn: () =>
-      api.envVars(resourceType, resourceId, true, previewTabs ? isPreview : undefined),
+      api.envVars(resourceType, resourceId, false, previewTabs ? isPreview : undefined),
   })
 
   const sortedVars = useMemo(() => {
@@ -96,7 +96,7 @@ export function EnvVarsPanel({
 
   return (
     <div className="space-y-4">
-      <SecretManagerLink resourceType={resourceType} resourceId={resourceId} />
+      <SecretManagerLink key={resourceId} resourceType={resourceType} resourceId={resourceId} />
       <div>
         {title ? (
           <h2 className="text-lg font-semibold tracking-tight text-gray-900 dark:text-white">{title}</h2>
@@ -154,7 +154,16 @@ export function EnvVarsPanel({
       ) : null}
 
       <div className="space-y-3">
-        {vars.isLoading ? (
+        {vars.isError ? (
+          <div className="panel-card space-y-3 px-5 py-8 text-center">
+            <p className="text-sm text-error-500" role="alert">
+              Could not load environment variables. {vars.error.message}
+            </p>
+            <Btn type="button" onClick={() => void vars.refetch()}>
+              Retry
+            </Btn>
+          </div>
+        ) : vars.isLoading ? (
           <div className="panel-card overflow-hidden">
             <TableSkeleton rows={4} cols={2} />
           </div>
@@ -168,7 +177,7 @@ export function EnvVarsPanel({
               </div>
             ) : null}
             {sortedVars.length > 0 ? (
-              <div className="panel-card overflow-x-auto">
+              <div className="panel-card overflow-x-auto" tabIndex={0} aria-label="Environment variables">
                 <table className="w-full min-w-[40rem] text-left text-[13px]">
                   <thead className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
                     <tr className="border-b border-gray-200 dark:border-gray-800">
@@ -282,12 +291,42 @@ function EnvVarCard({
   const confirm = useConfirm()
   const [draft, setDraft] = useState(() => draftFrom(variable))
   const [show, setShow] = useState(false)
+  // Masked list: plaintext is not loaded until the eye button fetches it.
+  // Saving without loading/touching the value sends keep_value so the
+  // stored secret is not overwritten with an empty string.
+  const [valueLoaded, setValueLoaded] = useState(() => variable.value !== undefined)
+  const [valueTouched, setValueTouched] = useState(false)
+  const [revealError, setRevealError] = useState('')
   const locked = !!variable.is_locked
 
   useEffect(() => {
     setDraft(draftFrom(variable))
     setShow(false)
+    setValueLoaded(variable.value !== undefined)
+    setValueTouched(false)
+    setRevealError('')
   }, [variable])
+
+  const toggleShow = () => {
+    if (!show && !valueLoaded && !valueTouched) {
+      void api
+        .envVarValue(variable.id)
+        .then((res) => {
+          setDraft((d) => ({ ...d, value: res.value }))
+          setValueLoaded(true)
+          setShow(true)
+        })
+        .catch((e: unknown) =>
+          setRevealError(e instanceof Error ? e.message : 'Could not reveal value'),
+        )
+      return
+    }
+    setShow((v) => !v)
+  }
+  const setValue = (value: string) => {
+    setValueTouched(true)
+    setDraft({ ...draft, value })
+  }
 
   const save = useMutation({
     mutationFn: () =>
@@ -303,6 +342,7 @@ function EnvVarCard({
         is_build_secret: draft.is_build_secret,
         is_preview: isPreview,
         comment: draft.comment,
+        keep_value: !valueLoaded && !valueTouched && !!variable.has_value,
       }),
     onSuccess: onChanged,
   })
@@ -342,7 +382,7 @@ function EnvVarCard({
                   rows={4}
                   value={draft.value}
                   disabled={disabled}
-                  onChange={(e) => setDraft({ ...draft, value: e.target.value })}
+                  onChange={(e) => setValue(e.target.value)}
                   className="panel-field w-full rounded-lg px-3 py-2 pr-10 font-mono text-sm outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-500/20 disabled:opacity-60"
                 />
               ) : (
@@ -361,7 +401,8 @@ function EnvVarCard({
                 disabled={disabled}
                 autoComplete="off"
                 spellCheck={false}
-                onChange={(e) => setDraft({ ...draft, value: e.target.value })}
+                placeholder={!valueLoaded && variable.has_value ? '•••••••• (unchanged)' : undefined}
+                onChange={(e) => setValue(e.target.value)}
                 className="panel-field w-full rounded-lg py-2 pr-10 pl-3 font-mono text-sm outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-500/20 disabled:opacity-60"
               />
             )}
@@ -369,7 +410,7 @@ function EnvVarCard({
               type="button"
               className="absolute top-2 right-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-white/10 dark:hover:text-gray-200"
               aria-label={show ? 'Hide value' : 'Show value'}
-              onClick={() => setShow((v) => !v)}
+              onClick={toggleShow}
             >
               {show ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             </button>
@@ -436,6 +477,7 @@ function EnvVarCard({
         )}
       </div>
 
+      {revealError ? <p className="text-sm text-error-500">{revealError}</p> : null}
       {save.error || lock.error || del.error ? (
         <p className="text-sm text-error-500">
           {(save.error || lock.error || del.error)?.message === 'conflict' ||
@@ -533,6 +575,10 @@ function AddEnvVarModal({
             onChange={(e) => setDraft({ ...draft, key: e.target.value })}
             className="panel-field w-full rounded-lg px-3 py-2 font-mono text-sm outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-500/20"
             placeholder="MY_VARIABLE"
+            pattern="[A-Za-z_][A-Za-z0-9_.]*"
+            title="Letters, digits, underscore and dot; must not start with a digit"
+            autoComplete="off"
+            spellCheck={false}
           />
         </label>
         <label className="block text-sm">
@@ -540,7 +586,6 @@ function AddEnvVarModal({
           <span className="relative block">
             {draft.is_multiline ? (
               <textarea
-                required
                 rows={4}
                 value={draft.value}
                 onChange={(e) => setDraft({ ...draft, value: e.target.value })}
@@ -548,7 +593,6 @@ function AddEnvVarModal({
               />
             ) : (
               <input
-                required
                 type={show ? 'text' : 'password'}
                 value={draft.value}
                 autoComplete="off"
@@ -560,6 +604,7 @@ function AddEnvVarModal({
               <button
                 type="button"
                 className="absolute top-1/2 right-1.5 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-gray-400 hover:bg-gray-100 dark:hover:bg-white/10"
+                aria-label={show ? 'Hide value' : 'Show value'}
                 onClick={() => setShow((v) => !v)}
               >
                 {show ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -116,10 +117,36 @@ func applicationContainerAlias(app *store.Application) string {
 	if !strings.HasPrefix(out, "dockfin-") {
 		out = "dockfin-" + out
 	}
-	if reservedContainer(out) || !terminal.ValidContainerName(out) {
+	if reservedContainer(out) || !terminal.ValidContainerName(out) || aliasCollidesWithManagedName(out) {
 		return ""
 	}
 	return out
+}
+
+// aliasCollidesWithManagedName rejects custom names that would alias another
+// resource's managed container: dockfin-<uuid> (application), dockfin-db-<uuid>,
+// dockfin-svc-<id8>-… and dockfin-<id8>-… (compose projects).
+func aliasCollidesWithManagedName(name string) bool {
+	rest := strings.TrimPrefix(name, "dockfin-")
+	if _, err := uuid.Parse(rest); err == nil {
+		return true
+	}
+	if strings.HasPrefix(rest, "db-") || strings.HasPrefix(rest, "svc-") {
+		return true
+	}
+	if len(rest) >= 9 && rest[8] == '-' {
+		hex := true
+		for _, c := range rest[:8] {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				hex = false
+				break
+			}
+		}
+		if hex {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *API) workloadContainers(r *http.Request, serverID uuid.UUID) ([]containerResource, error) {
@@ -214,4 +241,47 @@ func composeContainerNames(out string) []string {
 		}
 	}
 	return names
+}
+
+// customInternalNameTaken reports whether another application on the same
+// server already uses the consistent container name this name sanitizes to.
+// Two apps sharing one container name on a host collide at deploy time
+// (docker rm/recreate of the other tenant's container), so the name must be
+// unique per server across all teams. Read-then-write: a narrow race
+// remains, matching the domain handler check; there is no DB constraint to
+// backstop a sanitized-name comparison.
+func (a *API) customInternalNameTaken(ctx context.Context, appID uuid.UUID, destinationID *uuid.UUID, name string) (bool, error) {
+	mine := applicationContainerAlias(&store.Application{
+		IsConsistentContainerNameEnabled: true, CustomInternalName: name,
+	})
+	if mine == "" || destinationID == nil {
+		return false, nil
+	}
+	rows, err := a.Store.Pool.Query(ctx, `
+		SELECT COALESCE(s.custom_internal_name, '')
+		FROM applications a
+		JOIN application_settings s ON s.application_id = a.id
+		JOIN destinations d ON d.id = a.destination_id
+		WHERE a.deleted_at IS NULL AND a.id <> $1
+		  AND s.is_consistent_container_name_enabled
+		  AND COALESCE(s.custom_internal_name, '') <> ''
+		  AND d.server_id = (SELECT server_id FROM destinations WHERE id = $2)`,
+		appID, *destinationID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var other string
+		if err := rows.Scan(&other); err != nil {
+			return false, err
+		}
+		alias := applicationContainerAlias(&store.Application{
+			IsConsistentContainerNameEnabled: true, CustomInternalName: other,
+		})
+		if alias != "" && alias == mine {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }

@@ -243,6 +243,10 @@ func (a *API) handleDeleteGitSource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleGitSourceApps(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "sourceID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -257,6 +261,9 @@ func (a *API) handleGitSourceApps(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleGitSourceManifest(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "sourceID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -272,10 +279,9 @@ func (a *API) handleGitSourceManifest(w http.ResponseWriter, r *http.Request) {
 	if v := r.URL.Query().Get("preview"); v == "0" || v == "false" {
 		preview = false
 	}
-	endpoint := strings.TrimSpace(r.URL.Query().Get("endpoint"))
-	if endpoint == "" {
-		endpoint = a.publicBaseURL(r)
-	}
+	// Never accept a caller-supplied endpoint: it becomes the manifest
+	// redirect/webhook target for the GitHub App credentials.
+	endpoint := a.publicBaseURL(r)
 	endpoint = strings.TrimRight(endpoint, "/")
 
 	state, err := crypto.RandomToken(32)
@@ -370,6 +376,9 @@ func (a *API) handleGitHubAppManifestCallback(w http.ResponseWriter, r *http.Req
 }
 
 func (a *API) handleGitSourceInstallURL(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "sourceID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -432,30 +441,25 @@ func (a *API) handleGitHubAppCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "installation_id required")
 		return
 	}
+	// A valid single-use setup state is mandatory. The previous
+	// source_id fallback let anyone who knew a git source UUID (visible
+	// to every team member) point another team's source at their own
+	// GitHub App installation, unauthenticated.
 	state := r.URL.Query().Get("state")
-	sourceParam := r.URL.Query().Get("source_id")
-
-	var teamID, sourceID uuid.UUID
-	if state != "" {
-		var err error
-		teamID, sourceID, err = a.Store.ConsumeGitSetupState(r.Context(), state)
-		if err != nil && sourceParam == "" {
-			writeError(w, http.StatusBadRequest, "invalid or expired state")
+	if state == "" {
+		writeError(w, http.StatusBadRequest, "state required")
+		return
+	}
+	for _, c := range installationID {
+		if c < '0' || c > '9' {
+			writeError(w, http.StatusBadRequest, "invalid installation_id")
 			return
 		}
 	}
-	if sourceID == uuid.Nil {
-		id, err := uuid.Parse(sourceParam)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "state or source_id required")
-			return
-		}
-		gs, err := a.Store.GetGitSourceByID(r.Context(), id)
-		if err != nil {
-			mapStoreErr(w, err)
-			return
-		}
-		teamID, sourceID = gs.TeamID, gs.ID
+	teamID, sourceID, err := a.Store.ConsumeGitSetupState(r.Context(), state)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid or expired state")
+		return
 	}
 	if err := a.Store.UpdateGitSourceInstallation(r.Context(), teamID, sourceID, installationID); err != nil {
 		mapStoreErr(w, err)
@@ -474,6 +478,10 @@ func (a *API) handleGitHubAppCallback(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleGitSourceRepositories(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "sourceID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
@@ -528,6 +536,10 @@ func (a *API) handleGitSourceRepositories(w http.ResponseWriter, r *http.Request
 }
 
 func (a *API) handleGitSourceBranches(w http.ResponseWriter, r *http.Request) {
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "sourceID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")

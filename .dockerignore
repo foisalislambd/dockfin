@@ -11,3 +11,16 @@ docs
 opt/
 data/
 bin/
+website/node_modules
+website/dist
+apps/web/test-results
+apps/web/playwright-report
+coverage.out
+coverage.raw
+*.test
+tmp/
+.envrc
+*.pem
+*.key
+id_ed25519*
+id_rsa*

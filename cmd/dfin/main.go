@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -26,7 +27,7 @@ func liveCall(base, token, team, method, path string, body any) (int, string, er
 		}
 		rdr = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, strings.TrimRight(base, "/")+path, rdr)
+	req, err := http.NewRequest(method, strings.TrimRight(base, "/")+escapePath(path), rdr)
 	if err != nil {
 		return 0, "", err
 	}
@@ -39,13 +40,23 @@ func liveCall(base, token, team, method, path string, body any) (int, string, er
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{
+		Timeout: 60 * time.Second,
+		// A redirect must not carry the bearer token to another host or
+		// silently turn a POST into a GET; surface the 3xx instead.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return resp.StatusCode, "", err
+	}
 	return resp.StatusCode, string(b), nil
 }
 
@@ -243,6 +254,12 @@ func exitFor(code int) int {
 
 // splitFlags separates a leading positional (possibly several words before a flag)
 // from --name and --name value flags. Boolean flags are "true".
+// boolFlags never take a value; without this, `dfin deploy --force <id>`
+// would swallow the id as the flag value.
+var boolFlags = map[string]bool{
+	"force": true, "override-freeze": true, "follow": true, "check": true, "json": true,
+}
+
 func splitFlags(args []string) (positional string, flags map[string]string) {
 	flags = map[string]string{}
 	var pos []string
@@ -259,6 +276,10 @@ func splitFlags(args []string) (positional string, flags map[string]string) {
 		name := strings.TrimPrefix(a, "--")
 		if eq := strings.IndexByte(name, '='); eq >= 0 {
 			flags[name[:eq]] = name[eq+1:]
+			continue
+		}
+		if boolFlags[name] {
+			flags[name] = "true"
 			continue
 		}
 		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
@@ -356,8 +377,8 @@ Usage:
   dfin [--json] vulns upgrade <application-uuid> --tag TAG --confirm UPGRADE
   dfin [--json] vulns rebuild <application-uuid> --confirm REBUILD
   dfin [--json] vulns policy [--enabled true] [--gate off|warn|block]
-  dfin [--json] bundle export <server-uuid> --passphrase TEXT
-  dfin [--json] bundle import --passphrase TEXT --file path
+  dfin [--json] bundle export <server-uuid> [--passphrase TEXT]
+  dfin [--json] bundle import [--passphrase TEXT] --file path
 
 Deletes that the API confirms by name take --confirm <name> and, when required, --password.
 Commands exit 0 on HTTP 2xx/3xx and 1 otherwise. --json prints the response body.
@@ -366,4 +387,28 @@ Env:
   DOCKFIN_URL    default http://localhost:8000
   DOCKFIN_TOKEN  session or API bearer token
   DOCKFIN_TEAM   optional team UUID (X-Team-ID)
+  DOCKFIN_BUNDLE_PASSPHRASE  bundle passphrase; prefer this over --passphrase,
+                 which is visible in ps output and shell history
 `
+
+// escapePath percent-escapes each path segment so an id containing "../",
+// "?" or "#" cannot rewrite the request to a different endpoint. The query
+// string (already encoded by callers that build one) is left untouched.
+func escapePath(p string) string {
+	pathPart, query, hasQuery := strings.Cut(p, "?")
+	segs := strings.Split(pathPart, "/")
+	for i, s := range segs {
+		if s == "." || s == ".." {
+			// PathEscape leaves dots alone; a dot segment would still be
+			// resolved as traversal by the server/router.
+			segs[i] = strings.ReplaceAll(s, ".", "%2E")
+			continue
+		}
+		segs[i] = url.PathEscape(s)
+	}
+	out := strings.Join(segs, "/")
+	if hasQuery {
+		out += "?" + query
+	}
+	return out
+}

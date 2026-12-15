@@ -25,7 +25,13 @@ func NormalizeSqliteDatabases(raw string) (string, error) {
 	out := make([]string, 0, len(parts))
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
-		if part == "" || !sqliteFile.MatchString(part) || strings.HasPrefix(part, ".") || strings.Contains(part, "..") {
+		lower := strings.ToLower(part)
+		if part == "" || !sqliteFile.MatchString(part) || strings.HasPrefix(part, ".") ||
+			strings.Contains(part, "..") || strings.HasSuffix(part, ".") ||
+			strings.HasSuffix(lower, "-wal") || strings.HasSuffix(lower, "-shm") ||
+			strings.HasSuffix(lower, "-journal") {
+			// -wal/-shm/-journal are SQLite sidecar files for another
+			// database; naming a database that way corrupts/confuses both.
 			return "", fmt.Errorf("sqlite file name %q is not allowed", part)
 		}
 		if _, ok := seen[part]; ok {
@@ -67,7 +73,7 @@ func SqliteDataDirID(host string) (string, bool) {
 		return "", false
 	}
 	id := strings.TrimPrefix(host, prefix)
-	if id == "" || strings.Contains(id, "/") {
+	if id == "" || id != safeIDSegment(id) {
 		return "", false
 	}
 	return id, true

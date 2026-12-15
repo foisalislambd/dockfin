@@ -5,7 +5,7 @@ import { EnvSecretCell, SecretInput } from '../components/SecretValue'
 import { CreatePageShell, FormActions, FormInput } from '../components/ui/forms'
 import { PageSkeleton } from '../components/ui/Skeleton'
 import { api } from '../lib/api'
-import { isSecretEnvKey } from '../lib/secrets'
+import { isSecretEnv } from '../lib/secrets'
 import { Btn } from '../components/ui/Button'
 import { Header } from '../components/ui/Header'
 import { Input } from '../components/ui/Input'
@@ -157,7 +157,7 @@ export function SharedVariablesPage({
 
   const vars = useQuery({
     queryKey: ['shared-env', effectiveScopeType, effectiveScopeId || ''],
-    queryFn: () => api.sharedEnvVars(effectiveScopeType, effectiveScopeId, true),
+    queryFn: () => api.sharedEnvVars(effectiveScopeType, effectiveScopeId, false),
     enabled: effectiveScopeType !== 'server' || Boolean(effectiveScopeId),
   })
   const [key, setKey] = useState('')
@@ -167,7 +167,7 @@ export function SharedVariablesPage({
       api.upsertSharedEnvVar({
         scope_type: effectiveScopeType,
         scope_id: effectiveScopeId,
-        key,
+        key: key.trim(),
         value,
       }),
     onSuccess: () => {
@@ -266,7 +266,7 @@ export function SharedVariablesPage({
                   <tr key={v.id}>
                     <td className="font-mono text-xs text-gray-900 dark:text-gray-100">{v.key}</td>
                     <td>
-                      <EnvSecretCell envKey={v.key} value={v.value} />
+                      <EnvSecretCell envKey={v.key} value={v.value} hasValue={v.has_value} onReveal={() => api.sharedEnvVarValue(v.id).then((r) => r.value)} />
                     </td>
                   </tr>
                 ))}
@@ -292,14 +292,14 @@ export function SharedVariablesPage({
               <Input label="Key" value={key} onChange={setKey} />
             </div>
             <div className="min-w-[180px] flex-1">
-              {isSecretEnvKey(key) ? (
+              {isSecretEnv(key, value) ? (
                 <SecretInput label="Value" value={value} onChange={setValue} required />
               ) : (
                 <Input label="Value" value={value} onChange={setValue} />
               )}
             </div>
-            <Btn primary type="submit">
-              Save
+            <Btn primary type="submit" disabled={upsert.isPending || !key.trim()}>
+              {upsert.isPending ? 'Saving…' : 'Save'}
             </Btn>
             {upsert.error && <p className="w-full text-sm text-error-500">{upsert.error.message}</p>}
           </form>

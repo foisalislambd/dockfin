@@ -84,6 +84,7 @@ export function VulnerabilitiesPage() {
       ) : null}
       <div className="panel-card space-y-3 p-4">
         <h2 className="text-sm font-semibold text-gray-900 dark:text-white">Instance policy</h2>
+        {policy.isError ? <p className="text-sm text-error-500" role="alert">Could not load the current policy. Saving is disabled.</p> : null}
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={on} onChange={(e) => setEnabled(e.target.checked)} />
           Scan images after deploy and on demand
@@ -96,7 +97,7 @@ export function VulnerabilitiesPage() {
             <option value="block">Block — fail the deploy on a critical finding or a scanner error</option>
           </select>
         </label>
-        <Btn primary disabled={save.isPending} onClick={() => save.mutate()}>
+        <Btn primary disabled={save.isPending || !policy.data} onClick={() => save.mutate()}>
           {save.isPending ? 'Saving…' : 'Save policy'}
         </Btn>
       </div>
@@ -113,7 +114,7 @@ export function VulnerabilitiesPage() {
           ) : null}
         </div>
       </div>
-      <div className="panel-card overflow-hidden">
+      <div className="panel-card overflow-x-auto" tabIndex={0} aria-label="Image vulnerability scans">
         <table className="w-full text-left text-sm">
           <thead className="border-b border-gray-200 text-xs text-gray-500 dark:border-gray-800">
             <tr>
@@ -129,7 +130,15 @@ export function VulnerabilitiesPage() {
           <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
             {(scans.data?.scans || []).map((s) => (
               <Fragment key={s.id}>
-                <tr className="cursor-pointer" onClick={() => setOpen(open === s.id ? null : s.id)}>
+                <tr
+                  className="cursor-pointer"
+                  onClick={() => {
+                    // Tag/confirm belong to one scan only.
+                    setTag('')
+                    setConfirm('')
+                    setOpen(open === s.id ? null : s.id)
+                  }}
+                >
                   <td className="px-4 py-3">
                     <div className="font-medium text-gray-900 dark:text-white">{s.image_ref}</div>
                     <div className="text-xs text-gray-500">{s.resource_type}</div>
@@ -217,7 +226,11 @@ export function VulnerabilitiesPage() {
                 ) : null}
               </Fragment>
             ))}
-            {!scans.isLoading && !(scans.data?.scans || []).length ? (
+            {scans.isError ? (
+              <tr>
+                <td colSpan={7} className="px-4 py-8 text-center text-error-500">Could not load scans.</td>
+              </tr>
+            ) : !scans.isLoading && !(scans.data?.scans || []).length ? (
               <tr>
                 <td colSpan={7} className="px-4 py-8 text-center text-gray-500">
                   No scans yet. Deploy an application or scan one above. The server needs Docker so it can run Syft and Grype.

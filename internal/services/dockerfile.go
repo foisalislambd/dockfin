@@ -6,21 +6,29 @@ import (
 	"strings"
 )
 
-var (
-	dockerfileEnvLine = regexp.MustCompile(`(?i)^\s*ENV\s+(.+)$`)
-	dockerfileExpose  = regexp.MustCompile(`(?i)^\s*EXPOSE\s+(\d+)`)
-)
+var dockerfileEnvLine = regexp.MustCompile(`(?i)^\s*ENV\s+(.+)$`)
 
 // PortFromDockerfile returns the first EXPOSE port, or 0 if none.
 func PortFromDockerfile(dockerfile string) int {
 	for _, line := range strings.Split(dockerfile, "\n") {
-		m := dockerfileExpose.FindStringSubmatch(line)
-		if len(m) < 2 {
+		trim := strings.TrimSpace(line)
+		if len(trim) < 7 || !strings.EqualFold(trim[:7], "EXPOSE ") {
 			continue
 		}
-		n, err := strconv.Atoi(m[1])
-		if err == nil && n > 0 && n <= 65535 {
-			return n
+		for _, tok := range strings.Fields(trim[7:]) {
+			if strings.HasPrefix(tok, "#") {
+				break
+			}
+			// 8080, 8080/tcp, 8000-8010/udp; ${PORT} is not a number.
+			if i := strings.IndexByte(tok, '/'); i >= 0 {
+				tok = tok[:i]
+			}
+			if i := strings.IndexByte(tok, '-'); i > 0 {
+				tok = tok[:i]
+			}
+			if n, err := strconv.Atoi(tok); err == nil && n > 0 && n <= 65535 {
+				return n
+			}
 		}
 	}
 	return 0
@@ -45,7 +53,7 @@ func EnvFromDockerfile(dockerfile string) map[string]string {
 			for _, part := range splitDockerfileEnvParts(rest) {
 				k, v, ok := strings.Cut(part, "=")
 				k = strings.TrimSpace(k)
-				if !ok || k == "" {
+				if !ok || !isEnvIdent(k) {
 					continue
 				}
 				out[k] = unquoteDockerfileValue(strings.TrimSpace(v))
@@ -54,7 +62,7 @@ func EnvFromDockerfile(dockerfile string) map[string]string {
 		}
 		// ENV KEY value
 		fields := strings.Fields(rest)
-		if len(fields) >= 2 {
+		if len(fields) >= 2 && isEnvIdent(fields[0]) {
 			out[fields[0]] = unquoteDockerfileValue(strings.Join(fields[1:], " "))
 		}
 	}
@@ -69,8 +77,15 @@ func splitDockerfileEnvParts(s string) []string {
 		c := s[i]
 		if inQuote != 0 {
 			b.WriteByte(c)
-			if c == inQuote && (i == 0 || s[i-1] != '\\') {
-				inQuote = 0
+			if c == inQuote {
+				// An even run of backslashes does not escape the quote.
+				slashes := 0
+				for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
+					slashes++
+				}
+				if slashes%2 == 0 {
+					inQuote = 0
+				}
 			}
 			continue
 		}
@@ -127,7 +142,9 @@ func InjectDockerfileBuildArgs(dockerfile string, keys []string) string {
 	seen := map[string]struct{}{}
 	for _, k := range keys {
 		k = strings.TrimSpace(k)
-		if k == "" {
+		// A key is spliced into a Dockerfile line; anything but a plain
+		// identifier (newline, dot, dash) could inject instructions.
+		if !isEnvIdent(k) {
 			continue
 		}
 		if _, ok := existing[k]; ok {

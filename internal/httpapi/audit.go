@@ -58,7 +58,9 @@ func (a *API) auditMutations(next http.Handler) http.Handler {
 		if u, ok := r.Context().Value(ctxUser).(*store.User); ok && u != nil {
 			email = u.Email
 		}
-		_ = a.Store.InsertAuditLog(context.Background(), store.AuditLog{
+		auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer auditCancel()
+		_ = a.Store.InsertAuditLog(auditCtx, store.AuditLog{
 			TeamID:       teamID,
 			UserID:       uid,
 			ActorEmail:   email,
@@ -98,16 +100,13 @@ func (a *API) recordAuth(r *http.Request, user *store.User, email, action, summa
 		if row.ActorEmail == "" {
 			row.ActorEmail = user.Email
 		}
-		teams, err := a.Store.ListTeamsForUser(r.Context(), user.ID)
-		if err == nil && len(teams) > 0 {
-			for _, team := range teams {
-				row.TeamID = team.ID
-				_ = a.Store.InsertAuditLog(context.Background(), row)
-			}
-			return
-		}
 	}
-	_ = a.Store.InsertAuditLog(context.Background(), row)
+	// Auth events are instance-scoped (no team): fanning them out to every
+	// team the user belongs to leaked login emails/IPs to unrelated team
+	// admins. Only instance admins see unscoped auth rows.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = a.Store.InsertAuditLog(ctx, row)
 }
 
 func (a *API) startMaintenance() {
@@ -165,7 +164,7 @@ func (a *API) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		Query:               q.Get("q"),
 		Limit:               limit,
 		Offset:              offset,
-		IncludeUnscopedAuth: true,
+		IncludeUnscopedAuth: a.isInstanceAdmin(r),
 	})
 	if err != nil {
 		mapStoreErr(w, err)

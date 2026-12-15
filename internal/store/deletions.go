@@ -139,13 +139,13 @@ func deletionState(ctx context.Context, tx pgx.Tx, teamID uuid.UUID, kind string
 	var deleteError string
 	switch kind {
 	case "application":
-		err = tx.QueryRow(ctx, `SELECT deleted_at, delete_error FROM applications WHERE id=$1 AND team_id=$2`, id, teamID).Scan(&deletedAt, &deleteError)
+		err = tx.QueryRow(ctx, `SELECT deleted_at, delete_error FROM applications WHERE id=$1 AND team_id=$2 FOR UPDATE`, id, teamID).Scan(&deletedAt, &deleteError)
 	case "service":
-		err = tx.QueryRow(ctx, `SELECT deleted_at, delete_error FROM services WHERE id=$1 AND team_id=$2`, id, teamID).Scan(&deletedAt, &deleteError)
+		err = tx.QueryRow(ctx, `SELECT deleted_at, delete_error FROM services WHERE id=$1 AND team_id=$2 FOR UPDATE`, id, teamID).Scan(&deletedAt, &deleteError)
 	case "database":
-		err = tx.QueryRow(ctx, `SELECT deleted_at, delete_error FROM databases WHERE id=$1 AND team_id=$2`, id, teamID).Scan(&deletedAt, &deleteError)
+		err = tx.QueryRow(ctx, `SELECT deleted_at, delete_error FROM databases WHERE id=$1 AND team_id=$2 FOR UPDATE`, id, teamID).Scan(&deletedAt, &deleteError)
 	case "preview":
-		err = tx.QueryRow(ctx, `SELECT deleted_at, delete_error FROM application_previews WHERE id=$1 AND team_id=$2`, id, teamID).Scan(&deletedAt, &deleteError)
+		err = tx.QueryRow(ctx, `SELECT deleted_at, delete_error FROM application_previews WHERE id=$1 AND team_id=$2 FOR UPDATE`, id, teamID).Scan(&deletedAt, &deleteError)
 	default:
 		return false, false, fmt.Errorf("unknown resource type")
 	}
@@ -173,33 +173,40 @@ func (s *Store) SetDeleteError(ctx context.Context, teamID uuid.UUID, kind strin
 	default:
 		return fmt.Errorf("unknown resource type")
 	}
-	_, err := s.Pool.Exec(ctx, q, id, teamID, message)
-	return err
+	tag, err := s.Pool.Exec(ctx, q, id, teamID, redactTruncate(message, 4000))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) ListPendingDeletions(ctx context.Context, teamID uuid.UUID) ([]PendingDeletion, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT 'application', a.id, a.name, a.status, a.delete_error, a.deleted_at, a.environment_id, e.project_id
 		FROM applications a
-		JOIN environments e ON e.id = a.environment_id
+		JOIN environments e ON e.id = a.environment_id AND e.team_id = a.team_id
 		WHERE a.team_id=$1 AND a.deleted_at IS NOT NULL
 		UNION ALL
 		SELECT 'service', sv.id, sv.name, sv.status, sv.delete_error, sv.deleted_at, sv.environment_id, e.project_id
 		FROM services sv
-		JOIN environments e ON e.id = sv.environment_id
+		JOIN environments e ON e.id = sv.environment_id AND e.team_id = sv.team_id
 		WHERE sv.team_id=$1 AND sv.deleted_at IS NOT NULL
 		UNION ALL
 		SELECT 'database', d.id, d.name, d.status, d.delete_error, d.deleted_at, d.environment_id, e.project_id
 		FROM databases d
-		JOIN environments e ON e.id = d.environment_id
+		JOIN environments e ON e.id = d.environment_id AND e.team_id = d.team_id
 		WHERE d.team_id=$1 AND d.deleted_at IS NOT NULL
 		UNION ALL
 		SELECT 'preview', p.id, a.name || ' PR #' || p.pull_request_id::text, p.status, p.delete_error, p.deleted_at, a.environment_id, e.project_id
 		FROM application_previews p
-		JOIN applications a ON a.id = p.application_id
-		JOIN environments e ON e.id = a.environment_id
+		JOIN applications a ON a.id = p.application_id AND a.team_id = p.team_id
+		JOIN environments e ON e.id = a.environment_id AND e.team_id = p.team_id
 		WHERE p.team_id=$1 AND p.deleted_at IS NOT NULL AND a.deleted_at IS NULL
 		ORDER BY 6 DESC
+		LIMIT 500
 	`, teamID)
 	if err != nil {
 		return nil, err

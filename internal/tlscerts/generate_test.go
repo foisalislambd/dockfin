@@ -67,3 +67,40 @@ func parseCert(t *testing.T, pemText string) *x509.Certificate {
 	}
 	return cert
 }
+
+func TestGenerateRejectsBadLifetimeAndClampsLeafToCA(t *testing.T) {
+	if _, err := GenerateCA("CA", 0); err == nil {
+		t.Fatal("zero-lifetime CA accepted")
+	}
+	ca, err := GenerateCA("CA", 48*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := GenerateLeaf(ca, "db-1", []string{"DB-1."}, []net.IP{nil, net.ParseIP("1.2.3.4"), net.ParseIP("1.2.3.4")}, 365*24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert := parseCert(t, ca.CertPEM)
+	leafCert := parseCert(t, leaf.CertPEM)
+	if leafCert.NotAfter.After(caCert.NotAfter) {
+		t.Fatalf("leaf outlives CA: %v > %v", leafCert.NotAfter, caCert.NotAfter)
+	}
+	if len(leafCert.IPAddresses) != 1 {
+		t.Fatalf("nil/duplicate IPs not cleaned: %v", leafCert.IPAddresses)
+	}
+	if err := LeafCovers(leaf.CertPEM, ca.CertPEM, []string{"db-1"}, nil); err != nil {
+		t.Fatalf("case-insensitive SAN check failed: %v", err)
+	}
+	// A leaf used as its own CA must be refused.
+	if _, err := GenerateLeaf(leaf, "db-2", nil, nil, time.Hour); err == nil {
+		t.Fatal("non-CA certificate accepted as CA")
+	}
+	// Mismatched CA key must be refused.
+	other, err := GenerateCA("Other", 48*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GenerateLeaf(Material{CertPEM: ca.CertPEM, KeyPEM: other.KeyPEM}, "db-2", nil, nil, time.Hour); err == nil {
+		t.Fatal("mismatched CA key accepted")
+	}
+}

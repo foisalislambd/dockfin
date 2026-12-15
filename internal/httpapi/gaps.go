@@ -26,8 +26,7 @@ func (a *API) handleImageScanPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handlePutImageScanPolicy(w http.ResponseWriter, r *http.Request) {
-	if !isTeamAdmin(r) {
-		writeError(w, http.StatusForbidden, "admin or owner role required")
+	if !a.requireInstanceAdmin(w, r) {
 		return
 	}
 	var body struct {
@@ -45,13 +44,23 @@ func (a *API) handlePutImageScanPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, store.ImageScanPolicy{Enabled: body.Enabled, Gate: body.Gate})
 }
 
+func (a *API) scanAllowed(r *http.Request, sc *store.ImageScan) bool {
+	return a.requireResourceAccess(r, sc.ResourceType, sc.ResourceID, false, false) == nil
+}
+
 func (a *API) handleListImageScans(w http.ResponseWriter, r *http.Request) {
 	list, err := a.Store.ListImageScans(r.Context(), currentTeamID(r), 50)
 	if err != nil {
 		mapStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"scans": list})
+	filtered := make([]store.ImageScan, 0, len(list))
+	for i := range list {
+		if a.scanAllowed(r, &list[i]) {
+			filtered = append(filtered, list[i])
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"scans": filtered})
 }
 
 func (a *API) handleGetImageScan(w http.ResponseWriter, r *http.Request) {
@@ -63,6 +72,10 @@ func (a *API) handleGetImageScan(w http.ResponseWriter, r *http.Request) {
 	sc, err := a.Store.GetImageScan(r.Context(), currentTeamID(r), id)
 	if err != nil {
 		mapStoreErr(w, err)
+		return
+	}
+	if !a.scanAllowed(r, sc) {
+		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
 	writeJSON(w, http.StatusOK, sc)
@@ -117,6 +130,11 @@ func (a *API) handleScanApplication(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = decodeJSON(r, &body)
 	ref := strings.TrimSpace(body.Image)
+	if ref != "" && !isTeamAdmin(r) {
+		// Scanning an arbitrary image pulls it onto the server; members scan
+		// the application's own image only.
+		ref = ""
+	}
 	if ref == "" {
 		ref = imagescan.ApplicationImage(app)
 	}
@@ -309,6 +327,10 @@ func (a *API) handleImageCandidates(w http.ResponseWriter, r *http.Request) {
 	sc, err := a.Store.GetImageScan(r.Context(), currentTeamID(r), id)
 	if err != nil {
 		mapStoreErr(w, err)
+		return
+	}
+	if !a.scanAllowed(r, sc) {
+		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
 	report, err := lookupCandidates(r.Context(), sc.ImageRef)

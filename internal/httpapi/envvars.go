@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/dockfin/dockfin/internal/crypto"
 	"github.com/dockfin/dockfin/internal/envvars"
@@ -29,10 +31,24 @@ func (a *API) handleListEnvVars(w http.ResponseWriter, r *http.Request) {
 		a.ensureApplicationComposeEnv(r.Context(), teamID, rid)
 	}
 	reveal := r.URL.Query().Get("reveal") == "1"
+	if reveal {
+		// Plaintext secrets require a manage grant (or admin/unrestricted);
+		// a view/deploy grant must not be able to read them back.
+		if err := a.requireManageAccess(r, resourceType, rid); err != nil {
+			mapStoreErr(w, err)
+			return
+		}
+	}
 	vars, err := a.Store.ListEnvVars(r.Context(), teamID, resourceType, rid, reveal)
 	if err != nil {
 		mapStoreErr(w, err)
 		return
+	}
+	for i := range vars {
+		if vars[i].IsLocked {
+			// Locked values are write-only, even for manage reveal.
+			vars[i].Value = ""
+		}
 	}
 	if previewQ := r.URL.Query().Get("is_preview"); previewQ == "true" || previewQ == "1" || previewQ == "false" || previewQ == "0" {
 		want := previewQ == "true" || previewQ == "1"
@@ -45,6 +61,88 @@ func (a *API) handleListEnvVars(w http.ResponseWriter, r *http.Request) {
 		vars = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"environment_variables": vars})
+}
+
+// recordEnvReveal audits a single-variable plaintext reveal. The value
+// itself is never logged; only the key name.
+func (a *API) recordEnvReveal(r *http.Request, resourceType, varID, key string) {
+	if a == nil || a.Store == nil {
+		return
+	}
+	row := store.AuditLog{
+		TeamID:       currentTeamID(r),
+		Method:       r.Method,
+		Path:         r.URL.Path,
+		Action:       "reveal",
+		Category:     "resource",
+		Summary:      "Revealed environment variable " + key,
+		ResourceType: resourceType,
+		ResourceID:   varID,
+		StatusCode:   http.StatusOK,
+		IP:           a.rateLimitIP(r),
+		UserAgent:    r.UserAgent(),
+	}
+	if u := currentUser(r); u != nil {
+		id := u.ID
+		row.UserID = &id
+		row.ActorEmail = u.Email
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = a.Store.InsertAuditLog(ctx, row)
+}
+
+// handleRevealEnvVar returns one variable's plaintext so list views can
+// stay masked (has_value only) until the user explicitly reveals a row.
+func (a *API) handleRevealEnvVar(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "varID"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	teamID := currentTeamID(r)
+	typ, rid, err := a.Store.EnvVarTarget(r.Context(), teamID, id)
+	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if err := a.requireManageAccess(r, typ, rid); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	v, err := a.Store.GetEnvVar(r.Context(), teamID, id)
+	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if v.IsLocked {
+		writeError(w, http.StatusForbidden, "environment variable is locked")
+		return
+	}
+	a.recordEnvReveal(r, "env-vars", id.String(), v.Key)
+	writeJSON(w, http.StatusOK, map[string]any{"id": v.ID, "key": v.Key, "value": v.Value, "has_value": v.HasValue})
+}
+
+// handleRevealSharedEnvVar is the shared-variable counterpart; reveal
+// requires the same authorization as list reveal=1 for the scope.
+func (a *API) handleRevealSharedEnvVar(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "varID"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	teamID := currentTeamID(r)
+	v, err := a.Store.GetSharedEnvVar(r.Context(), teamID, id)
+	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if err := a.authorizeSharedEnv(r, teamID, v.ScopeType, v.ScopeID, false, true); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	a.recordEnvReveal(r, "shared-env-vars", id.String(), v.Key)
+	writeJSON(w, http.StatusOK, map[string]any{"id": v.ID, "key": v.Key, "value": v.Value, "has_value": v.HasValue})
 }
 
 func (a *API) handleUpsertEnvVar(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +179,10 @@ func (a *API) handleUpsertEnvVar(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	if err := a.requireManageAccess(r, body.ResourceType, rid); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	runtime := true
 	if body.IsRuntime != nil {
 		runtime = *body.IsRuntime
@@ -112,6 +214,11 @@ func (a *API) handleUpsertEnvVar(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	if v.IsLocked {
+		// Locked values are write-only; never echo them back (keep_value
+		// upserts would otherwise return the stored secret).
+		v.Value = ""
+	}
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -134,7 +241,7 @@ func (a *API) handleLockEnvVar(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	if err := a.requireResourceAccess(r, typ, rid, true, false); err != nil {
+	if err := a.requireManageAccess(r, typ, rid); err != nil {
 		mapStoreErr(w, err)
 		return
 	}
@@ -142,6 +249,9 @@ func (a *API) handleLockEnvVar(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		mapStoreErr(w, err)
 		return
+	}
+	if v.IsLocked {
+		v.Value = ""
 	}
 	writeJSON(w, http.StatusOK, v)
 }
@@ -158,7 +268,7 @@ func (a *API) handleDeleteEnvVar(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	if err := a.requireResourceAccess(r, typ, rid, true, true); err != nil {
+	if err := a.requireManageAccess(r, typ, rid); err != nil {
 		mapStoreErr(w, err)
 		return
 	}
@@ -199,6 +309,10 @@ func (a *API) handleSetWebhookSecret(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if body.Secret != "" && len(body.Secret) < 16 {
+		writeError(w, http.StatusBadRequest, "webhook secret must be at least 16 characters")
+		return
+	}
 	if body.Secret == "" {
 		body.Secret, _ = crypto.RandomToken(24)
 	}
@@ -224,6 +338,10 @@ func (a *API) handleListSharedEnv(w http.ResponseWriter, r *http.Request) {
 		scopeID = &id
 	}
 	reveal := r.URL.Query().Get("reveal") == "1"
+	if err := a.authorizeSharedEnv(r, currentTeamID(r), scope, scopeID, false, reveal); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	vars, err := a.Store.ListSharedEnv(r.Context(), currentTeamID(r), scope, scopeID, reveal)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -244,6 +362,10 @@ func (a *API) handleUpsertSharedEnv(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "key required")
 		return
 	}
+	if !envvars.ValidEnvKey(body.Key) {
+		writeError(w, http.StatusBadRequest, "invalid environment variable key")
+		return
+	}
 	if body.ScopeType == "" {
 		body.ScopeType = "team"
 	}
@@ -257,7 +379,7 @@ func (a *API) handleUpsertSharedEnv(w http.ResponseWriter, r *http.Request) {
 		scopeID = &id
 	}
 	teamID := currentTeamID(r)
-	if err := a.assertSharedEnvScope(r, teamID, body.ScopeType, scopeID); err != nil {
+	if err := a.authorizeSharedEnv(r, teamID, body.ScopeType, scopeID, true, true); err != nil {
 		mapStoreErr(w, err)
 		return
 	}
@@ -294,6 +416,36 @@ func (a *API) assertSharedEnvScope(r *http.Request, teamID uuid.UUID, scopeType 
 		}
 		_, err := a.Store.GetServer(r.Context(), teamID, *scopeID)
 		return err
+	default:
+		return store.ErrNotFound
+	}
+}
+
+// authorizeSharedEnv enforces project ACL on shared env vars. Team- and
+// server-scoped values are injected into every deploy on that scope, so
+// they require an unrestricted member (admin or non-limited); project and
+// environment scopes require a grant on that project, manage to write or
+// reveal plaintext.
+func (a *API) authorizeSharedEnv(r *http.Request, teamID uuid.UUID, scopeType string, scopeID *uuid.UUID, write, reveal bool) error {
+	if err := a.assertSharedEnvScope(r, teamID, scopeType, scopeID); err != nil {
+		return err
+	}
+	switch scopeType {
+	case "team", "server":
+		if !a.unrestrictedMember(r) {
+			return store.ErrNotFound
+		}
+		return nil
+	case "project":
+		if write || reveal {
+			return a.requireManageAccess(r, "project", *scopeID)
+		}
+		return a.requireResourceAccess(r, "project", *scopeID, false, false)
+	case "environment":
+		if write || reveal {
+			return a.requireManageAccess(r, "environment", *scopeID)
+		}
+		return a.requireResourceAccess(r, "environment", *scopeID, false, false)
 	default:
 		return store.ErrNotFound
 	}

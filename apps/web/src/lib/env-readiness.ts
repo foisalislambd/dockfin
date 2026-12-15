@@ -21,6 +21,8 @@ export function emptyUserEnvVars(vars: EnvVar[] | undefined): EnvVar[] {
   return (vars || []).filter((v) => {
     if (v.is_preview) return false
     if (isAutoManagedEnvKey(v.key)) return false
+    // Masked lists carry has_value instead of plaintext.
+    if (typeof v.has_value === 'boolean') return !v.has_value
     return !String(v.value ?? '').trim()
   })
 }

@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/dockfin/dockfin/internal/bootstrap"
 	"github.com/dockfin/dockfin/internal/proxy"
 	"github.com/dockfin/dockfin/internal/sshdial"
 	"github.com/dockfin/dockfin/internal/sshx"
 	"github.com/dockfin/dockfin/internal/store"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -52,9 +52,9 @@ func (a *API) bootstrapSelfServer(ctx context.Context, teamID uuid.UUID, startPr
 			s.PublicIP = publicIP
 		}
 		result := &BootstrapSelfResult{
-			Server:       s,
-			PublicIP:     s.PublicIP,
-			Message:      "already registered",
+			Server:   s,
+			PublicIP: s.PublicIP,
+			Message:  "already registered",
 		}
 		if s.PrivateKeyID != nil {
 			result.PrivateKeyID = s.PrivateKeyID.String()
@@ -251,6 +251,12 @@ func (a *API) validateAndMaybeProxy(ctx context.Context, teamID, serverID uuid.U
 }
 
 func (a *API) handleBootstrapSelf(w http.ResponseWriter, r *http.Request) {
+	// Registering the control-plane host hands out host terminal/exec on
+	// the Dockfin host itself (master key, database, every tenant). Only
+	// the instance admin may do this, regardless of team role.
+	if !a.requireInstanceAdmin(w, r) {
+		return
+	}
 	if !a.Cfg.BootstrapSelf {
 		writeError(w, http.StatusForbidden, "bootstrap disabled (DOCKFIN_BOOTSTRAP_SELF=0)")
 		return

@@ -91,6 +91,9 @@ type ServiceDomainInput struct {
 }
 
 func (s *Store) CreateServiceDomain(ctx context.Context, teamID, serviceID uuid.UUID, in ServiceDomainInput) (*ServiceDomain, error) {
+	if err := verifyOwned(ctx, s.Pool, "services", teamID, serviceID); err != nil {
+		return nil, err
+	}
 	var port *int32
 	if in.InternalPort != nil {
 		n := int32(*in.InternalPort)

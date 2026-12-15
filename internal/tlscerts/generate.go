@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -26,6 +27,9 @@ type Material struct {
 func GenerateCA(commonName string, validFor time.Duration) (Material, error) {
 	if commonName == "" {
 		return Material{}, fmt.Errorf("common name required")
+	}
+	if validFor <= 0 {
+		return Material{}, fmt.Errorf("certificate lifetime must be positive")
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -60,6 +64,9 @@ func GenerateLeaf(ca Material, commonName string, dnsNames []string, ips []net.I
 	if commonName == "" {
 		return Material{}, fmt.Errorf("common name required")
 	}
+	if validFor <= 0 {
+		return Material{}, fmt.Errorf("certificate lifetime must be positive")
+	}
 	caCert, caKey, err := parseCA(ca)
 	if err != nil {
 		return Material{}, err
@@ -82,15 +89,31 @@ func GenerateLeaf(ca Material, commonName string, dnsNames []string, ips []net.I
 		names = append(names, name)
 	}
 	now := time.Now().UTC()
+	notAfter := now.Add(validFor)
+	if notAfter.After(caCert.NotAfter) {
+		notAfter = caCert.NotAfter
+	}
+	if !notAfter.After(now) {
+		return Material{}, fmt.Errorf("ca certificate has expired")
+	}
+	var cleanIPs []net.IP
+	seenIP := map[string]bool{}
+	for _, ip := range ips {
+		if ip == nil || seenIP[ip.String()] {
+			continue
+		}
+		seenIP[ip.String()] = true
+		cleanIPs = append(cleanIPs, ip)
+	}
 	tpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: commonName, Organization: []string{"Dockfin"}},
 		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(validFor),
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyAgreement,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		DNSNames:     names,
-		IPAddresses:  ips,
+		IPAddresses:  cleanIPs,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, caCert, &key.PublicKey, caKey)
 	if err != nil {
@@ -120,15 +143,19 @@ func LeafCovers(leafPEM, caPEM string, dnsNames []string, ips []net.IP) error {
 	if err := leaf.CheckSignatureFrom(ca); err != nil {
 		return fmt.Errorf("certificate was not signed by the current CA")
 	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return fmt.Errorf("certificate is expired or not yet valid")
+	}
 	have := map[string]bool{}
 	for _, name := range leaf.DNSNames {
-		have[name] = true
+		have[strings.ToLower(strings.TrimSuffix(name, "."))] = true
 	}
 	for _, name := range dnsNames {
 		if name == "" {
 			continue
 		}
-		if !have[name] {
+		if !have[strings.ToLower(strings.TrimSuffix(name, "."))] {
 			return fmt.Errorf("certificate is missing DNS SAN %s", name)
 		}
 	}
@@ -170,6 +197,15 @@ func parseCA(ca Material) (*x509.Certificate, *ecdsa.PrivateKey, error) {
 	key, ok := parsed.(*ecdsa.PrivateKey)
 	if !ok {
 		return nil, nil, fmt.Errorf("ca key is not ECDSA")
+	}
+	if !cert.IsCA {
+		return nil, nil, fmt.Errorf("ca certificate is not a CA")
+	}
+	if time.Now().After(cert.NotAfter) {
+		return nil, nil, fmt.Errorf("ca certificate has expired")
+	}
+	if pub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok || !pub.Equal(&key.PublicKey) {
+		return nil, nil, fmt.Errorf("ca key does not match ca certificate")
 	}
 	return cert, key, nil
 }

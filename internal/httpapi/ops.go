@@ -129,6 +129,9 @@ func (a *API) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	svc.FQDN = proxy.NormalizeDomains(svc.FQDN)
+	if !a.checkDomainClaim(w, r, svc.FQDN, "service", uuid.Nil) {
+		return
+	}
 
 	opts := services.PrepareOpts{BaseURL: "http://127.0.0.1"}
 	if svc.DestinationID != nil {
@@ -166,6 +169,12 @@ func (a *API) handleCreateService(w http.ResponseWriter, r *http.Request) {
 	created, err := a.Store.CreateService(r.Context(), svc)
 	if err != nil {
 		mapStoreErr(w, err)
+		return
+	}
+	// Atomic domain claim; roll back the new service on conflict (see
+	// handleCreateApplication).
+	if !a.claimDomains(w, r, teamID, "service", created.ID, created.FQDN) {
+		_ = a.Store.DeleteService(r.Context(), teamID, created.ID)
 		return
 	}
 	a.syncServiceCoolifyEnv(r.Context(), teamID, created.ID, compose, prepared, fullEnv)
@@ -486,7 +495,15 @@ func (a *API) handlePatchService(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid fqdn — use hostnames like example.com or https://example.com (comma-separated OK)")
 			return
 		}
+		if !a.checkDomainClaim(w, r, fqdn, "service", id) {
+			return
+		}
+		// Claim before writing so a lost race leaves the old FQDN intact.
+		if !a.claimDomains(w, r, teamID, "service", id, fqdn) {
+			return
+		}
 		if err := a.Store.UpdateServiceFQDN(r.Context(), id, fqdn); err != nil {
+			_ = a.claimDomainsErr(r.Context(), teamID, "service", id, svc.FQDN)
 			mapStoreErr(w, err)
 			return
 		}
@@ -634,7 +651,10 @@ func (a *API) handleSentinelMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid server or token")
 		return
 	}
-	if expectedToken == "" || body.Token == "" || !secureTokenEqual(expectedToken, body.Token) {
+	// sentinel_token is encrypted at rest; legacy plaintext rows are
+	// tolerated by DecryptStoredServerToken. Fail closed on any error.
+	expectedToken, err = a.Store.DecryptStoredServerToken(expectedToken)
+	if err != nil || expectedToken == "" || body.Token == "" || !secureTokenEqual(expectedToken, body.Token) {
 		writeError(w, http.StatusUnauthorized, "invalid server or token")
 		return
 	}
@@ -734,8 +754,12 @@ func (a *API) handleCreateScheduledTask(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "unsupported resource_type")
 		return
 	}
-	if err := a.requireResourceAccess(r, body.ResourceType, rid, true, false); err != nil {
+	if err := a.requireManageAccess(r, body.ResourceType, rid); err != nil {
 		mapStoreErr(w, err)
+		return
+	}
+	if len(strings.Fields(body.Frequency)) != 5 {
+		writeError(w, http.StatusBadRequest, "frequency must be a 5-field cron expression")
 		return
 	}
 	task, err := a.Store.CreateScheduledTask(r.Context(), teamID, body.ResourceType, rid, body.Name, body.Command, body.Frequency, body.ContainerName)
@@ -772,7 +796,7 @@ func (a *API) handlePatchScheduledTask(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	if err := a.requireResourceAccess(r, existing.ResourceType, existing.ResourceID, true, false); err != nil {
+	if err := a.requireManageAccess(r, existing.ResourceType, existing.ResourceID); err != nil {
 		mapStoreErr(w, err)
 		return
 	}
@@ -801,7 +825,7 @@ func (a *API) handleDeleteScheduledTask(w http.ResponseWriter, r *http.Request) 
 		mapStoreErr(w, err)
 		return
 	}
-	if err := a.requireResourceAccess(r, existing.ResourceType, existing.ResourceID, true, true); err != nil {
+	if err := a.requireManageAccess(r, existing.ResourceType, existing.ResourceID); err != nil {
 		mapStoreErr(w, err)
 		return
 	}
@@ -852,7 +876,13 @@ func (a *API) handleListScheduledTaskExecutionsForTeam(w http.ResponseWriter, r 
 		mapStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"executions": list})
+	filtered := make([]store.ScheduledTaskExecutionWithTask, 0, len(list))
+	for _, ex := range list {
+		if a.requireResourceAccess(r, ex.ResourceType, ex.ResourceID, false, false) == nil {
+			filtered = append(filtered, ex)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"executions": filtered})
 }
 
 func (a *API) handleRunScheduledTask(w http.ResponseWriter, r *http.Request) {
@@ -867,7 +897,7 @@ func (a *API) handleRunScheduledTask(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	if err := a.requireResourceAccess(r, task.ResourceType, task.ResourceID, true, false); err != nil {
+	if err := a.requireManageAccess(r, task.ResourceType, task.ResourceID); err != nil {
 		mapStoreErr(w, err)
 		return
 	}

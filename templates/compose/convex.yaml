@@ -22,9 +22,9 @@ services:
       # URL of Convex HTTP actions as accessed by the client/frontend.
       - CONVEX_SITE_ORIGIN=${SERVICE_URL_SITE}
       - DATABASE_URL=${DATABASE_URL:-}
-      - DISABLE_BEACON=${DISABLE_BEACON:?false}
-      - REDACT_LOGS_TO_CLIENT=${REDACT_LOGS_TO_CLIENT:?false}
-      - DO_NOT_REQUIRE_SSL=${DO_NOT_REQUIRE_SSL:?true}
+      - DISABLE_BEACON=${DISABLE_BEACON:-false}
+      - REDACT_LOGS_TO_CLIENT=${REDACT_LOGS_TO_CLIENT:-false}
+      - DO_NOT_REQUIRE_SSL=${DO_NOT_REQUIRE_SSL:-true}
       - POSTGRES_URL=${POSTGRES_URL:-}
       - MYSQL_URL=${MYSQL_URL:-}
       - RUST_LOG=${RUST_LOG:-info}

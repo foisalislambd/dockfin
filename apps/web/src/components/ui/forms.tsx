@@ -231,8 +231,21 @@ export function FormSearchSelect(props: {
           </span>
           <span className="shrink-0 text-gray-400">▾</span>
         </button>
-        {/* Keep a hidden required input for native form validation */}
-        <input tabIndex={-1} className="sr-only" required={required} value={value} onChange={() => {}} />
+        {/* Hidden required input for native validation; onInvalid opens the
+            list instead of the browser silently refusing to submit because
+            the invalid control is not focusable. */}
+        <input
+          tabIndex={-1}
+          aria-hidden
+          className="sr-only"
+          required={required}
+          value={value}
+          onChange={() => {}}
+          onInvalid={(e) => {
+            e.preventDefault()
+            setOpen(true)
+          }}
+        />
         {open && (
           <div className="absolute z-30 mt-1 w-full overflow-hidden rounded-md border border-gray-200 bg-white shadow-lg dark:border-gray-700 dark:bg-gray-950">
             <div className="border-b border-gray-100 p-2 dark:border-gray-800">

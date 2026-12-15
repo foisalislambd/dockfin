@@ -27,6 +27,13 @@ func IsDatabaseImage(image string) bool {
 	if i := strings.Index(img, "@"); i >= 0 {
 		img = img[:i]
 	}
+	// Exporters / UIs / admin tools around a database are web services
+	// that do need a domain, even though the name starts with the hint.
+	for _, suffix := range []string{"-exporter", "-metrics", "-ui", "-admin", "-backup", "-client", "-tools", "_exporter"} {
+		if strings.HasSuffix(img, suffix) {
+			return false
+		}
+	}
 	for _, h := range databaseImageHints {
 		if img == h || strings.HasPrefix(img, h+"-") || strings.HasPrefix(img, h+"_") {
 			return true
@@ -45,6 +52,14 @@ func JoinBaseAndComposePath(baseDir, composeLoc string) string {
 	loc := strings.TrimSpace(composeLoc)
 	if loc == "" || loc == "auto" || loc == "auto-detect" {
 		loc = ""
+	}
+	// A base directory with .. must not clamp into a different repo
+	// directory (../../etc used to become /etc); fall back to the root.
+	for _, seg := range strings.Split(strings.ReplaceAll(base, "\\", "/"), "/") {
+		if seg == ".." {
+			base = "/"
+			break
+		}
 	}
 	base = filepathSlashClean("/" + strings.Trim(base, "/"))
 	if loc == "" {

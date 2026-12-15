@@ -13,7 +13,7 @@ import {
   SlidersHorizontal,
   User,
 } from 'lucide-react'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { DnsGuideTooltip, DomainDNSAlert, normalizeDomainEntry } from '../components/DomainsPanel'
 import { InfoHint } from '../components/ui/forms'
 import { PanelSkeleton, TableSkeleton } from '../components/ui/Skeleton'
@@ -26,9 +26,9 @@ import {
   type OauthSetting,
 } from '../lib/api'
 import { useAuth } from '../lib/auth'
-import { useConfirm } from '../components/ConfirmDialog'
 import { Btn } from '../components/ui/Button'
 import { Header } from '../components/ui/Header'
+import { DangerConfirmModal } from '../components/DangerConfirmModal'
 
 type TopTab = 'configuration' | 'backup' | 'email' | 'oauth' | 'scheduled' | 'profile'
 type ConfigSub = 'general' | 'advanced' | 'updates' | 'registries'
@@ -214,10 +214,16 @@ function emptyForm(): InstanceSettings {
 }
 
 export function SettingsPage() {
-  const { user, team } = useAuth()
+  const { user, team, isInstanceAdmin } = useAuth()
   const qc = useQueryClient()
-  const confirm = useConfirm()
-  const canEdit = team?.role === 'owner' || team?.role === 'admin'
+  // Instance-wide sections (general, advanced, updates, email, OAuth,
+  // instance backup/restore) are gated on the instance admin only — being
+  // owner/admin of the current team is not enough, and switching teams
+  // must not grant them. Docker registries are team-scoped, so that one
+  // panel keeps the team owner/admin gate. Scheduled jobs and profile are
+  // not gated by either flag here (server enforces per-resource access).
+  const canEdit = isInstanceAdmin === true
+  const canEditTeam = team?.role === 'owner' || team?.role === 'admin'
   const [topTab, setTopTab] = useState<TopTab>('configuration')
   const [sub, setSub] = useState<ConfigSub>('general')
   const [form, setForm] = useState<InstanceSettings>(emptyForm)
@@ -274,17 +280,23 @@ export function SettingsPage() {
   const [backupFreq, setBackupFreq] = useState('0 0 * * *')
   const [backupRetention, setBackupRetention] = useState('7')
   const [backupDesc, setBackupDesc] = useState('Dockfin database')
+  const [restoreTarget, setRestoreTarget] = useState<string | null>(null)
 
+  const syncedBackupRef = useRef(false)
   useEffect(() => {
-    if (backups.data?.backup) {
+    // Backup tab polls every 5s; only seed the form once or edits revert.
+    if (backups.data?.backup && !syncedBackupRef.current) {
+      syncedBackupRef.current = true
       setBackupFreq(backups.data.backup.frequency || '0 0 * * *')
       setBackupRetention(String(backups.data.backup.retention ?? 7))
       setBackupDesc(backups.data.backup.description || 'Dockfin database')
     }
   }, [backups.data])
 
+  const syncedSettingsRef = useRef(false)
   useEffect(() => {
-    if (settings.data?.settings) {
+    if (settings.data?.settings && !syncedSettingsRef.current) {
+      syncedSettingsRef.current = true
       setForm(settings.data.settings)
       setTzSearch(settings.data.settings.instance_timezone || 'UTC')
     }
@@ -297,10 +309,13 @@ export function SettingsPage() {
 
   const save = useMutation({
     mutationFn: (body: InstanceSettingsPatch) => api.patchInstanceSettings(body),
-    onSuccess: (data) => {
-      setForm(data.settings)
-      setSmtpPassword('')
-      setResendKey('')
+    onSuccess: (data, body) => {
+      // Merge only what was saved; replacing the whole form discards unsaved
+      // edits in other sections, and clearing typed email secrets on a
+      // General save loses them.
+      setForm((f) => ({ ...f, ...Object.fromEntries(Object.keys(body).map((k) => [k, (data.settings as unknown as Record<string, unknown>)[k]])) }) as typeof f)
+      if (body.smtp_password) setSmtpPassword('')
+      if (body.resend_api_key) setResendKey('')
       setError('')
       if (data.panel_route_warning) {
         setMessage(`Settings saved — panel domain route: ${data.panel_route_warning}`)
@@ -391,6 +406,13 @@ export function SettingsPage() {
 
   const saveGeneral = () => {
     if (!canEdit) return
+    const tz = TIMEZONES.find((t) => t.toLowerCase() === tzSearch.trim().toLowerCase())
+    if (!tz) {
+      setError('Choose a timezone from the list.')
+      return
+    }
+    set('instance_timezone', tz)
+    setTzSearch(tz)
     const public_url = form.public_url.trim()
       ? normalizeDomainEntry(form.public_url.trim())
       : ''
@@ -398,7 +420,7 @@ export function SettingsPage() {
     save.mutate({
       public_url,
       instance_name: form.instance_name,
-      instance_timezone: form.instance_timezone,
+      instance_timezone: tz,
       public_ipv4: form.public_ipv4,
       public_ipv6: form.public_ipv6,
     })
@@ -436,6 +458,10 @@ export function SettingsPage() {
 
   const saveEmail = () => {
     if (!canEdit) return
+    if (!Number.isInteger(form.smtp_port) || form.smtp_port < 1 || form.smtp_port > 65535) {
+      setError('SMTP port must be between 1 and 65535.')
+      return
+    }
     const body: InstanceSettingsPatch = {
       smtp_enabled: form.smtp_enabled,
       smtp_from_name: form.smtp_from_name,
@@ -508,11 +534,16 @@ export function SettingsPage() {
         </p>
       )}
       {message && <p className="text-sm text-brand-600 dark:text-brand-400">{message}</p>}
-      {!canEdit && (
-        <p className="text-sm text-amber-600 dark:text-amber-400">
-          View only — switch to a team where you are owner or admin to edit instance settings.
-        </p>
-      )}
+      {!canEdit &&
+        (topTab === 'backup' ||
+          topTab === 'email' ||
+          topTab === 'oauth' ||
+          (topTab === 'configuration' && sub !== 'registries')) && (
+          <p className="text-sm text-amber-600 dark:text-amber-400">
+            View only — only the instance admin can edit instance settings. Docker registries stay
+            editable by team owners and admins.
+          </p>
+        )}
 
       {topTab === 'configuration' && (
         <div className="flex flex-col gap-8 sm:flex-row">
@@ -878,7 +909,7 @@ export function SettingsPage() {
               </form>
             )}
 
-            {!settings.isLoading && sub === 'registries' && <DockerRegistriesPanel canEdit={canEdit} />}
+            {!settings.isLoading && sub === 'registries' && <DockerRegistriesPanel canEdit={canEditTeam} />}
           </div>
         </div>
       )}
@@ -945,7 +976,7 @@ export function SettingsPage() {
               <TextField
                 label="Port"
                 value={String(form.smtp_port)}
-                onChange={(v) => set('smtp_port', Number(v) || 587)}
+                onChange={(v) => set('smtp_port', v.trim() === '' ? 0 : Number(v))}
                 required={false}
               />
               <label className="block text-sm">
@@ -1035,14 +1066,19 @@ export function SettingsPage() {
                   <Btn
                     primary
                     disabled={!canEdit || saveBackup.isPending}
-                    onClick={() =>
+                    onClick={() => {
+                      const retention = Number(backupRetention)
+                      if (!Number.isInteger(retention) || retention < 0 || retention > 3650) {
+                        setError('Retention must be a whole number (0 = unlimited).')
+                        return
+                      }
                       saveBackup.mutate({
                         frequency: backupFreq,
-                        retention: Number(backupRetention) || 0,
+                        retention,
                         description: backupDesc,
                         enabled: backups.data?.backup.enabled,
                       })
-                    }
+                    }}
                   >
                     Save
                   </Btn>
@@ -1195,21 +1231,7 @@ export function SettingsPage() {
                               type="button"
                               className="text-xs font-medium text-error-500 hover:underline"
                               disabled={restoreBackup.isPending}
-                              onClick={() => {
-                                void (async () => {
-                                  if (
-                                    await confirm({
-                                      title: 'Restore instance database',
-                                      message:
-                                        'This overwrites the live Dockfin database from the dump. Type is confirmed in the next step. Continue?',
-                                      confirmLabel: 'Restore',
-                                      danger: true,
-                                    })
-                                  ) {
-                                    restoreBackup.mutate(ex.id)
-                                  }
-                                })()
-                              }}
+                              onClick={() => setRestoreTarget(ex.id)}
                             >
                               Restore
                             </button>
@@ -1231,6 +1253,29 @@ export function SettingsPage() {
           )}
         </div>
       )}
+
+      <DangerConfirmModal
+        open={restoreTarget !== null}
+        onClose={() => setRestoreTarget(null)}
+        title="Restore instance database"
+        resourceLabel="RESTORE"
+        expectedName="RESTORE"
+        actions={[
+          'Overwrite the live Dockfin database with this dump',
+          'All changes made since the backup are lost',
+          'Users may be signed out',
+        ]}
+        requirePassword={false}
+        forceTypedConfirm
+        confirmButtonLabel="Restore database"
+        busy={restoreBackup.isPending}
+        error={restoreBackup.error?.message}
+        onConfirm={() => {
+          if (restoreTarget) {
+            restoreBackup.mutate(restoreTarget, { onSuccess: () => setRestoreTarget(null) })
+          }
+        }}
+      />
 
       {topTab === 'scheduled' && (
         <div className="space-y-4">
@@ -1519,14 +1564,9 @@ function OauthCard({
   const [baseUrl, setBaseUrl] = useState(row.base_url)
   const [enabled, setEnabled] = useState(row.enabled)
 
-  useEffect(() => {
-    setClientId(row.client_id)
-    setRedirect(row.redirect_uri)
-    setTenant(row.tenant)
-    setBaseUrl(row.base_url)
-    setEnabled(row.enabled)
-    setSecret('')
-  }, [row])
+  // No re-sync on row identity change: saving any OAuth card refetches the
+  // list and used to clear a typed client secret in every other card.
+  // Initial state above already seeds from the row; key by provider upstream.
 
   const needsTenant = row.provider === 'azure'
   const needsBase =

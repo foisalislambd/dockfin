@@ -27,7 +27,7 @@ import {
   Webhook,
   Wrench,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useConfirm } from '../components/ConfirmDialog'
 import { AppOverview, DeploymentRows, primaryVisitUrl } from '../components/AppOverview'
 import { ConfigSideNav } from '../components/ConfigSideNav'
@@ -62,6 +62,7 @@ import { gentleRefetchInterval } from '../lib/poll'
 import { useLogStream } from '../lib/useLogStream'
 import { Btn } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
+import { downloadText } from '../lib/download'
 
 /** URL buckets. Configuration sections live in ?side=; the rest are ?tab=. */
 const TOP_TABS = [
@@ -576,7 +577,7 @@ export function ApplicationDetailPage() {
   const keys = useQuery({ queryKey: ['keys'], queryFn: api.keys })
   const envVarsQ = useQuery({
     queryKey: ['env-vars', 'application', appId, 'prod'],
-    queryFn: () => api.envVars('application', appId, true, false),
+    queryFn: () => api.envVars('application', appId, false, false),
     enabled: Boolean(appId),
   })
   const deps = useQuery({
@@ -667,14 +668,23 @@ export function ApplicationDetailPage() {
     setLimits({ limits_memory: '', limits_cpus: '' })
   }, [appId])
 
+  const syncedExtraDestsRef = useRef('')
   useEffect(() => {
-    if (extraDests.data?.destination_ids) {
+    // Once per app: refetches must not wipe unsaved destination picks.
+    if (extraDests.data?.destination_ids && syncedExtraDestsRef.current !== appId) {
+      syncedExtraDestsRef.current = appId
       setExtraDestIds(extraDests.data.destination_ids.map(String))
     }
-  }, [extraDests.data])
+  }, [extraDests.data, appId])
 
+  const syncedAppRef = useRef('')
   useEffect(() => {
     if (!app.data || app.data.id !== appId) return
+    // Sync the edit form once per app. Status polling (2s while starting/
+    // stopping) and window-focus refetches used to revert unsaved edits.
+    // Saves call applyAppToForm with the server response explicitly.
+    if (syncedAppRef.current === appId) return
+    syncedAppRef.current = appId
     const updated = app.data
     setCfg(appCfgFromData(updated))
     setHttpBasicAuthPassword('')
@@ -1744,7 +1754,7 @@ export function ApplicationDetailPage() {
                 ) : (
                   <div className="panel-card space-y-3 p-4">
                     <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Domains</h3>
-                    <DomainsPanel
+                    <DomainsPanel key={appId}
                       value={cfg.fqdn}
                       onChange={(v) => setCfg({ ...cfg, fqdn: v })}
                       onSave={(next) => {
@@ -1780,7 +1790,7 @@ export function ApplicationDetailPage() {
                       />
                       <span>Permanent redirect (301)</span>
                     </label>
-                    <MaintenancePanel kind="applications" id={appId} />
+                    <MaintenancePanel key={appId} kind="applications" id={appId} />
                   </div>
                 )}
               </form>
@@ -1789,7 +1799,7 @@ export function ApplicationDetailPage() {
             {section === 'files' && (
               <div className="space-y-4">
                 <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Files</h2>
-                <FileBrowser kind="applications" id={appId} />
+                <FileBrowser key={appId} kind="applications" id={appId} />
               </div>
             )}
 
@@ -2639,7 +2649,7 @@ export function ApplicationDetailPage() {
             {section === 'storages' && (
               <div className="space-y-3">
                 {a.build_pack === 'dockercompose' ? (
-                  <PersistentStoragesPanel
+                  <PersistentStoragesPanel key={appId}
                     compose={a.docker_compose_raw || a.docker_compose || ''}
                     volumes={a.compose_volumes || []}
                   />
@@ -2648,7 +2658,7 @@ export function ApplicationDetailPage() {
                     <h2 className="text-sm font-semibold text-gray-900 dark:text-white">
                       Persistent Storage
                     </h2>
-                    <PersistentStoragesPanel applicationId={appId} editable />
+                    <PersistentStoragesPanel key={appId} applicationId={appId} editable />
                   </>
                 )}
               </div>
@@ -2663,7 +2673,7 @@ export function ApplicationDetailPage() {
                 <div>
                   <h2 className="text-sm font-semibold text-gray-900 dark:text-white">Tags</h2>
                 </div>
-                <ResourceTagsPanel resourceType="application" resourceId={appId} />
+                <ResourceTagsPanel key={appId} resourceType="application" resourceId={appId} />
               </div>
             )}
 
@@ -2717,7 +2727,7 @@ export function ApplicationDetailPage() {
                     Environment Variables
                   </h2>
                 </div>
-                <EnvVarsPanel
+                <EnvVarsPanel key={appId}
                   resourceType="application"
                   resourceId={appId}
                   title=""
@@ -2905,7 +2915,24 @@ export function ApplicationDetailPage() {
                     <code className="text-xs">[skip cd]</code> in every message skip auto-deploy;
                     PR/MR close events clean up preview deployments.
                   </p>
-                  <Btn primary onClick={() => webhook.mutate()}>
+                  <Btn
+                    primary
+                    disabled={webhook.isPending}
+                    onClick={() => {
+                      void (async () => {
+                        if (
+                          await confirm({
+                            title: 'Generate webhook secret',
+                            message: 'If a secret already exists it stops working immediately — update your Git provider webhook with the new secret or auto-deploys will fail.',
+                            confirmLabel: 'Generate',
+                            danger: true,
+                          })
+                        ) {
+                          webhook.mutate()
+                        }
+                      })()
+                    }}
+                  >
                     {webhook.isPending ? 'Generating…' : 'Generate webhook secret'}
                   </Btn>
                   {webhookSecret && (
@@ -2914,6 +2941,9 @@ export function ApplicationDetailPage() {
                         Copy now — shown once
                       </p>
                       <code className="mt-1 block break-all font-mono text-sm">{webhookSecret}</code>
+                      <Btn type="button" onClick={() => setWebhookSecret(null)}>
+                        Hide secret
+                      </Btn>
                     </div>
                   )}
                   {webhook.error && <p className="text-sm text-error-500">{webhook.error.message}</p>}
@@ -2923,7 +2953,7 @@ export function ApplicationDetailPage() {
 
             {section === 'tasks' && (
               <div>
-                <ScheduledTasksPanel resourceType="application" resourceId={appId} />
+                <ScheduledTasksPanel key={appId} resourceType="application" resourceId={appId} />
               </div>
             )}
 
@@ -2995,7 +3025,7 @@ export function ApplicationDetailPage() {
                     <p className="text-sm text-error-500">{stopCleanup.error.message}</p>
                   ) : null}
                 </div>
-                <MoveResourcePanel
+                <MoveResourcePanel key={appId}
                   resourceType="application"
                   resourceId={appId}
                   currentEnvironmentId={a.environment_id}
@@ -3075,7 +3105,20 @@ export function ApplicationDetailPage() {
                               ) : (
                                 <Btn
                                   type="button"
-                                  onClick={() => rollback.mutate(d.commit_sha)}
+                                  onClick={() => {
+                                    void (async () => {
+                                      if (
+                                        await confirm({
+                                          title: 'Roll back application',
+                                          message: `Redeploy commit ${(d.commit_sha || '').slice(0, 8)}? The current version will be replaced.`,
+                                          confirmLabel: 'Roll back',
+                                          danger: true,
+                                        })
+                                      ) {
+                                        rollback.mutate(d.commit_sha)
+                                      }
+                                    })()
+                                  }}
                                   disabled={rollback.isPending || !d.commit_sha}
                                 >
                                   Rollback
@@ -3526,7 +3569,7 @@ function AppMetricsSection({ appId, serverId }: { appId: string; serverId: strin
       <div>
         <h2 className="text-sm font-semibold text-gray-900 dark:text-white">Metrics</h2>
       </div>
-      <TrafficSummary kind="application" id={appId} />
+      <TrafficSummary key={appId} kind="application" id={appId} />
 
       <div className="panel-card overflow-hidden">
         <div className="border-b border-gray-200 px-3 py-2 text-sm font-medium dark:border-gray-800">
@@ -3695,13 +3738,7 @@ function LiveContainerLogs({
   const { lines, status, error, reconnect } = useLogStream(streamUrl)
 
   const downloadLogs = () => {
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${container || appId}-logs.txt`
-    a.click()
-    URL.revokeObjectURL(url)
+    downloadText(`${container || appId}-logs.txt`, lines.join('\n'))
   }
 
   const composeNames = containers.data?.containers || []

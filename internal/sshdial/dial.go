@@ -26,6 +26,12 @@ func DialClient(ctx context.Context, st *store.Store, pool *sshx.Pool, teamID, s
 }
 
 func dial(ctx context.Context, st *store.Store, pool *sshx.Pool, teamID, serverID uuid.UUID, seen map[uuid.UUID]struct{}) (*sshx.DialResult, error) {
+	if pool == nil {
+		return nil, fmt.Errorf("ssh pool unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if _, ok := seen[serverID]; ok {
 		return nil, fmt.Errorf("jump host cycle detected")
 	}
@@ -59,9 +65,6 @@ func dial(ctx context.Context, st *store.Store, pool *sshx.Pool, teamID, serverI
 		jump = jres.Client
 	}
 
-	if pool == nil {
-		return nil, fmt.Errorf("ssh pool unavailable")
-	}
 	res, err := pool.Dial(sshx.Target{
 		Host:                srv.IP,
 		Port:                srv.Port,
@@ -74,8 +77,13 @@ func dial(ctx context.Context, st *store.Store, pool *sshx.Pool, teamID, serverI
 	if err != nil {
 		return nil, err
 	}
-	if res.IsNewHost && res.Fingerprint != "" {
-		_ = st.UpdateServerHostKey(ctx, serverID, res.Fingerprint, res.KeyType)
+	if res.Fingerprint != "" && srv.HostKeyFingerprint == "" {
+		// Pin on first use — including when the connection came from the pool
+		// (a concurrent first dial won the race). Failing to persist the pin
+		// must not silently leave the server unpinned forever.
+		if err := st.UpdateServerHostKey(ctx, serverID, res.Fingerprint, res.KeyType); err != nil {
+			return nil, fmt.Errorf("pin host key: %w", err)
+		}
 	}
 	return res, nil
 }

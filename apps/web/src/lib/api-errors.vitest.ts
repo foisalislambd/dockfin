@@ -156,10 +156,58 @@ describe('API client error handling', () => {
           throw new TypeError('Failed to fetch')
         }),
       )
-      await expect(api.projects()).rejects.toThrow('Failed to fetch')
+      await expect(api.projects()).rejects.toThrow('Could not reach the Dockfin API')
       expect(tracker.events).toEqual([])
     } finally {
       tracker.stop()
     }
+  })
+
+  it('never renders [object Object] or an empty message', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ error: { code: 'x' } }, 500, '')),
+    )
+    await expect(api.projects()).rejects.toMatchObject({
+      status: 500,
+      message: 'Request failed (500)',
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ message: 'from message field' }, 422, 'Unprocessable')),
+    )
+    await expect(api.projects()).rejects.toMatchObject({ message: 'from message field' })
+  })
+
+  it('treats an empty 200 body as undefined and rejects non-JSON 200 as ApiError', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 200, statusText: 'OK' })))
+    await expect(api.projects()).resolves.toBeUndefined()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('<html>login</html>', { status: 200, statusText: 'OK' })),
+    )
+    const error = await api.projects().then(
+      () => {
+        throw new Error('expected projects() to reject')
+      },
+      (err: unknown) => err,
+    )
+    expect(error).toBeInstanceOf(ApiError)
+  })
+
+  it('encodes ids so they cannot traverse to another endpoint', async () => {
+    const seen: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        seen.push(String(input))
+        return jsonResponse({ ok: true }, 200, 'OK')
+      }),
+    )
+    await api.getProject('../../auth/me')
+    expect(seen[0]).toContain(encodeURIComponent('../../auth/me'))
+    expect(seen[0]).not.toContain('/projects/../../')
   })
 })

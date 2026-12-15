@@ -52,11 +52,16 @@ func FrozenDeployError(reason string) error {
 // SetEnvironmentDeployFreeze pauses or resumes deploys for one environment.
 // Unfreezing clears the reason, timestamp, and actor.
 func (s *Store) SetEnvironmentDeployFreeze(ctx context.Context, teamID, projectID, envID uuid.UUID, userID *uuid.UUID, frozen bool, reason string) (*Environment, error) {
-	actor := uuid.Nil
+	var actor *uuid.UUID
 	if !frozen {
 		reason = ""
-	} else if userID != nil {
-		actor = *userID
+	} else {
+		normalized, err := NormalizeFreezeReason(reason)
+		if err != nil {
+			return nil, err
+		}
+		reason = normalized
+		actor = userID
 	}
 	row := s.Pool.QueryRow(ctx, `
 		UPDATE environments SET

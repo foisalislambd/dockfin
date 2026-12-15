@@ -33,6 +33,9 @@ func (a *API) handleSentinelTraffic(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "disabled"})
 		return
 	}
+	if len(body.Lines) > 10000 {
+		body.Lines = body.Lines[:10000]
+	}
 	rows := traffic.Sample(traffic.ParseLines(body.Lines), ops.TrafficSampleThreshold)
 	if err := a.Store.AddTraffic(r.Context(), serverID, traffic.Bucket(time.Now()), rows, ops.TrafficIPMode, ops.TrafficRetentionDays); err != nil {
 		mapStoreErr(w, err)
@@ -45,6 +48,10 @@ func (a *API) handleServerTraffic(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "serverID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	if !a.unrestrictedMember(r) {
+		writeError(w, http.StatusForbidden, "admin or owner role required")
 		return
 	}
 	teamID := currentTeamID(r)
@@ -66,7 +73,8 @@ func (a *API) handleApplicationTraffic(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	if serverID == uuid.Nil {
+	if serverID == uuid.Nil || len(hosts) == 0 {
+		// No domains: an empty host filter must not widen to the whole server.
 		writeJSON(w, http.StatusOK, emptyTraffic())
 		return
 	}
@@ -84,7 +92,7 @@ func (a *API) handleServiceTraffic(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	if serverID == uuid.Nil {
+	if serverID == uuid.Nil || len(hosts) == 0 {
 		writeJSON(w, http.StatusOK, emptyTraffic())
 		return
 	}
@@ -145,6 +153,11 @@ func (a *API) sentinelAuthorized(w http.ResponseWriter, r *http.Request, serverI
 		LEFT JOIN server_settings ss ON ss.server_id = s.id
 		WHERE s.id = $1
 	`, serverID).Scan(&teamID, &expected)
+	// sentinel_token is encrypted at rest (legacy plaintext tolerated).
+	// Fail closed if it cannot be decrypted.
+	if err == nil {
+		expected, err = a.Store.DecryptStoredServerToken(expected)
+	}
 	if err != nil || expected == "" || token == "" || !secureTokenEqual(expected, token) {
 		writeError(w, http.StatusUnauthorized, "invalid server or token")
 		return uuid.Nil, nil, false

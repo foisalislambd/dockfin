@@ -26,6 +26,7 @@ export DOCKFIN_HTTP_ADDR="${DOCKFIN_HTTP_ADDR:-127.0.0.1:18000}"
 export DOCKFIN_PUBLIC_URL="http://${DOCKFIN_HTTP_ADDR}"
 export DOCKFIN_COOKIE_SECURE=0
 export DOCKFIN_BOOTSTRAP_SELF=0
+export DOCKFIN_SETUP_TOKEN="e2e-setup-token"
 export DOCKFIN_METRICS_TOKEN="${DOCKFIN_METRICS_TOKEN:-e2e-metrics-token}"
 export DOCKFIN_RATE_LIMIT_STORE=postgres
 export DOCKFIN_WEB_DIR="${DOCKFIN_WEB_DIR:-$PWD/apps/web/dist}"
@@ -33,12 +34,15 @@ export DOCKFIN_WEB_DIR="${DOCKFIN_WEB_DIR:-$PWD/apps/web/dist}"
 go run ./cmd/dockfin migrate
 
 log="$(mktemp)"
-go run ./cmd/dockfin serve >"$log" 2>&1 &
+cookies="$(mktemp)"
+bin="$(mktemp -d)/dockfin"
+go build -o "$bin" ./cmd/dockfin
+"$bin" serve >"$log" 2>&1 &
 pid=$!
 cleanup() {
   kill "$pid" >/dev/null 2>&1 || true
   wait "$pid" >/dev/null 2>&1 || true
-  rm -f "$log"
+  rm -f "$log" "$cookies" "$bin"
 }
 trap cleanup EXIT
 
@@ -65,9 +69,9 @@ curl -sf -H "Authorization: Bearer ${DOCKFIN_METRICS_TOKEN}" "$base/metrics" | g
 
 echo "-- register and audit"
 email="e2e-$(date +%s)@example.com"
-curl -sf -c /tmp/dockfin-e2e.cookies -H 'Content-Type: application/json' \
-  -d "{\"email\":\"$email\",\"name\":\"E2E\",\"password\":\"e2e-password\"}" \
+curl -sf -c "$cookies" -H 'Content-Type: application/json' \
+  -d "{\"email\":\"$email\",\"name\":\"E2E\",\"password\":\"e2e-password\",\"setup_token\":\"e2e-setup-token\"}" \
   "$base/api/v1/auth/register" >/dev/null
-curl -sf -b /tmp/dockfin-e2e.cookies "$base/api/v1/audit-logs?category=auth" | grep -q register
+curl -sf -b "$cookies" "$base/api/v1/audit-logs?category=auth" | grep -q register
 
 echo "e2e smoke passed"

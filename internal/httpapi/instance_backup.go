@@ -11,16 +11,17 @@ import (
 	"github.com/google/uuid"
 )
 
+// requireSettingsAdmin guards instance-backup operations. The backup covers
+// the whole instance database, so team-admin is not enough (see
+// isInstanceAdmin).
 func (a *API) requireSettingsAdmin(w http.ResponseWriter, r *http.Request) bool {
-	role := r.Context().Value(ctxRole).(string)
-	if role != "owner" && role != "admin" {
-		writeError(w, http.StatusForbidden, "admin or owner role required")
-		return false
-	}
-	return true
+	return a.requireInstanceAdmin(w, r)
 }
 
 func (a *API) handleGetInstanceBackup(w http.ResponseWriter, r *http.Request) {
+	if !a.requireSettingsAdmin(w, r) {
+		return
+	}
 	cfg, err := a.Store.GetInstanceBackupConfig(r.Context())
 	if err != nil {
 		mapStoreErr(w, err)
@@ -125,6 +126,9 @@ func (a *API) handleRunInstanceBackup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleListInstanceBackupExecutions(w http.ResponseWriter, r *http.Request) {
+	if !a.requireSettingsAdmin(w, r) {
+		return
+	}
 	list, err := a.Store.ListInstanceBackupExecutions(r.Context(), 50)
 	if err != nil {
 		mapStoreErr(w, err)

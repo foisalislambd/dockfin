@@ -24,8 +24,8 @@ type PushEvent struct {
 	RepoFullName   string   // normalized owner/repo
 	CommitMessages []string // push commit messages for skip-ci
 	// Coolify-parity PR trust gates (GitHub/Gitea pull_request payloads).
-	IsFork             bool
-	AuthorAssociation  string
+	IsFork            bool
+	AuthorAssociation string
 }
 
 // IsClosed reports whether this event should tear down a preview.
@@ -85,6 +85,9 @@ func IsNullCommit(sha string) bool {
 
 // ParseWebhook extracts a normalized push/PR event from GitHub/GitLab/Gitea/Bitbucket payloads.
 func ParseWebhook(provider string, r *http.Request, body []byte) (*PushEvent, error) {
+	if r == nil {
+		r = &http.Request{Header: http.Header{}}
+	}
 	switch strings.ToLower(provider) {
 	case "github":
 		return parseGitHub(r, body)
@@ -190,7 +193,7 @@ func parseGitHubPush(provider string, body []byte) (*PushEvent, error) {
 	return &PushEvent{
 		Provider:       provider,
 		Action:         "push",
-		Branch:         strings.TrimPrefix(p.Ref, "refs/heads/"),
+		Branch:         branchFromRef(p.Ref),
 		Commit:         p.After,
 		Message:        msg,
 		ChangedFiles:   changed,
@@ -234,7 +237,9 @@ func parseGitHubPullRequest(provider string, body []byte) (*PushEvent, error) {
 		// labeled, edited, assigned, … — acknowledge without error so hosts do not retry
 		action = "ignored"
 	}
-	isFork := false
+	// A missing head repo (deleted fork) is treated as a fork: the preview
+	// trust gate must fail closed when provenance is unknown.
+	isFork := p.PullRequest.Head.Repo == nil
 	if p.PullRequest.Head.Repo != nil {
 		if p.PullRequest.Head.Repo.ID != 0 && p.Repository.ID != 0 {
 			isFork = p.PullRequest.Head.Repo.ID != p.Repository.ID
@@ -321,7 +326,7 @@ func parseGitLab(r *http.Request, body []byte) (*PushEvent, error) {
 		return &PushEvent{
 			Provider:       "gitlab",
 			Action:         "push",
-			Branch:         strings.TrimPrefix(p.Ref, "refs/heads/"),
+			Branch:         branchFromRef(p.Ref),
 			Commit:         p.After,
 			Message:        msg,
 			ChangedFiles:   changed,
@@ -334,12 +339,14 @@ func parseGitLab(r *http.Request, body []byte) (*PushEvent, error) {
 				PathWithNamespace string `json:"path_with_namespace"`
 			} `json:"project"`
 			ObjectAttributes struct {
-				Action       string `json:"action"`
-				IID          int    `json:"iid"`
-				SourceBranch string `json:"source_branch"`
-				TargetBranch string `json:"target_branch"`
-				Title        string `json:"title"`
-				LastCommit   struct {
+				Action          string `json:"action"`
+				IID             int    `json:"iid"`
+				SourceProjectID int64  `json:"source_project_id"`
+				TargetProjectID int64  `json:"target_project_id"`
+				SourceBranch    string `json:"source_branch"`
+				TargetBranch    string `json:"target_branch"`
+				Title           string `json:"title"`
+				LastCommit      struct {
 					ID      string `json:"id"`
 					Message string `json:"message"`
 				} `json:"last_commit"`
@@ -378,6 +385,9 @@ func parseGitLab(r *http.Request, body []byte) (*PushEvent, error) {
 			PRNumber:       p.ObjectAttributes.IID,
 			RepoFullName:   NormalizeRepoFullName(p.Project.PathWithNamespace),
 			CommitMessages: msgs,
+			IsFork: p.ObjectAttributes.SourceProjectID == 0 ||
+				p.ObjectAttributes.TargetProjectID == 0 ||
+				p.ObjectAttributes.SourceProjectID != p.ObjectAttributes.TargetProjectID,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported gitlab event %s", objectKind)
@@ -442,9 +452,12 @@ func parseBitbucket(r *http.Request, body []byte) (*PushEvent, error) {
 				FullName string `json:"full_name"`
 			} `json:"repository"`
 			PullRequest struct {
-				ID    int    `json:"id"`
-				Title string `json:"title"`
+				ID     int    `json:"id"`
+				Title  string `json:"title"`
 				Source struct {
+					Repository struct {
+						FullName string `json:"full_name"`
+					} `json:"repository"`
 					Branch struct {
 						Name string `json:"name"`
 					} `json:"branch"`
@@ -481,6 +494,8 @@ func parseBitbucket(r *http.Request, body []byte) (*PushEvent, error) {
 			PRNumber:       p.PullRequest.ID,
 			RepoFullName:   NormalizeRepoFullName(p.Repository.FullName),
 			CommitMessages: []string{p.PullRequest.Title},
+			IsFork: p.PullRequest.Source.Repository.FullName == "" ||
+				!strings.EqualFold(p.PullRequest.Source.Repository.FullName, p.Repository.FullName),
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported bitbucket event %s", eventKey)
@@ -525,15 +540,18 @@ func NormalizeRepoFullName(s string) string {
 			s = strings.TrimPrefix(u.Path, "/")
 		}
 	}
-	// Drop accidental leading host path leftovers like github.com/owner/repo
-	parts := strings.Split(s, "/")
-	if len(parts) >= 3 && (strings.Contains(parts[0], ".") || parts[0] == "github.com" || parts[0] == "gitlab.com" || parts[0] == "bitbucket.org") {
-		s = strings.Join(parts[len(parts)-2:], "/")
-	} else if len(parts) > 2 {
-		// keep last two segments for nested groups: group/sub/repo → sub/repo is wrong;
-		// prefer full path without host — already owner/.../repo
-		s = strings.Join(parts, "/")
+	// Drop a leading known-host leftover like github.com/owner/repo. Any
+	// other dotted first segment is a group name (my.group/sub/repo):
+	// stripping it would collide two different repositories into one name.
+	parts := strings.Split(strings.Trim(s, "/"), "/")
+	if len(parts) >= 3 {
+		switch strings.ToLower(parts[0]) {
+		case "github.com", "www.github.com", "gitlab.com", "bitbucket.org":
+			parts = parts[1:]
+		}
 	}
+	s = strings.Join(parts, "/")
+	s = strings.TrimSuffix(s, ".git")
 	return strings.ToLower(strings.Trim(s, "/"))
 }
 
@@ -582,9 +600,21 @@ func ShouldSkipDeployAny(messages []string) bool {
 	return false
 }
 
+// branchFromRef returns the branch for a heads ref. A tag or other ref keeps
+// its full name, so a tag push cannot match an application tracking a branch
+// that happens to share the tag's name.
+func branchFromRef(ref string) string {
+	if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+		return branch
+	}
+	return ref
+}
+
 func VerifyGitHubSignature(secret string, body []byte, signatureHeader string) bool {
 	sig := strings.TrimSpace(signatureHeader)
-	if sig == "" {
+	if secret == "" || sig == "" {
+		// An empty secret is not a secret: anyone can compute its HMAC.
+		// Unsigned webhooks are an explicit caller decision, not this one.
 		return false
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
@@ -594,7 +624,22 @@ func VerifyGitHubSignature(secret string, body []byte, signatureHeader string) b
 	return hmac.Equal([]byte(sum), []byte(got))
 }
 
+// MaxWebhookBody is the largest webhook payload ReadBody accepts.
+const MaxWebhookBody = 2 << 20
+
 func ReadBody(r *http.Request) ([]byte, error) {
+	if r == nil || r.Body == nil {
+		return nil, fmt.Errorf("missing webhook body")
+	}
 	defer r.Body.Close()
-	return io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	// Read one byte past the limit so an oversized body is an error rather
+	// than a silently truncated payload that might still parse.
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxWebhookBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > MaxWebhookBody {
+		return nil, fmt.Errorf("webhook body too large")
+	}
+	return body, nil
 }

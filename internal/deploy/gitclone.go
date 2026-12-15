@@ -2,8 +2,8 @@ package deploy
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/dockfin/dockfin/internal/git"
@@ -84,12 +84,18 @@ func (p *Pipeline) gitClone(ctx context.Context, client *ssh.Client, req Request
 		}
 	}
 	if !hasGit {
-		_, _, _ = sshx.RunArgs(client, "rm", "-rf", destDir)
+		if _, errOut, err := sshx.RunArgs(client, "rm", "-rf", destDir); err != nil {
+			return fmt.Errorf("clear workdir: %v %s", err, strings.TrimSpace(errOut))
+		}
 	} else {
 		p.log("fetch", "Preserving existing repository — fetch + checkout")
 	}
 
-	runCheckoutExisting := func(extraEnv []string) error {
+	runCheckoutExisting := func(extraEnv []string, repo string) error {
+		if repo != "" {
+			// Refresh origin: the stored URL may carry an expired token.
+			_, _, _ = sshx.RunArgs(client, "git", "-C", destDir, "remote", "set-url", "origin", repo)
+		}
 		if err := git.ValidateRef(branch); err != nil {
 			return err
 		}
@@ -105,17 +111,19 @@ func (p *Pipeline) gitClone(ctx context.Context, client *ssh.Client, req Request
 				return err
 			}
 			target = commit
-			_, errOut, err = sshx.RunArgs(client, append(extraEnv, "git", "-C", destDir, "fetch", "origin", "--", commit)...)
+			_, errOut, err = sshx.RunArgs(client, append(extraEnv, "git", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never", "-C", destDir, "fetch", "origin", "--", commit)...)
 			if err != nil {
 				return fmt.Errorf("git fetch commit: %s", redact.Join(err.Error(), errOut))
 			}
 		}
-		_, errOut, err = sshx.RunArgs(client, append(extraEnv, "git", "-C", destDir, "checkout", "-f", "--", target)...)
+		// NB: "checkout -f -- <branch>" treats the branch as a pathspec and
+		// always fails; ValidateRef above rejects leading-dash refs.
+		_, errOut, err = sshx.RunArgs(client, append(extraEnv, "git", "-C", destDir, "checkout", "-f", target)...)
 		if err != nil {
 			return fmt.Errorf("git checkout: %s", redact.Join(err.Error(), errOut))
 		}
 		if req.App.IsGitSubmodulesEnabled {
-			_, errOut, err = sshx.RunArgs(client, append(extraEnv, "git", "-C", destDir, "submodule", "update", "--init", "--recursive")...)
+			_, errOut, err = sshx.RunArgs(client, append(extraEnv, "git", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never", "-C", destDir, "submodule", "update", "--init", "--recursive")...)
 			if err != nil {
 				return fmt.Errorf("git submodule: %s", redact.Join(err.Error(), errOut))
 			}
@@ -131,7 +139,11 @@ func (p *Pipeline) gitClone(ctx context.Context, client *ssh.Client, req Request
 			return err
 		}
 		if hasGit {
-			return runCheckoutExisting(extraEnv)
+			if err := runCheckoutExisting(extraEnv, repo); err != nil {
+				return err
+			}
+			scrubRemoteCredentials(client, destDir, repo)
+			return nil
 		}
 		args := append([]string{}, extraEnv...)
 		args = append(args, "git", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never", "clone", "--branch", branch)
@@ -157,19 +169,20 @@ func (p *Pipeline) gitClone(ctx context.Context, client *ssh.Client, req Request
 			_, errOut, err = sshx.RunArgs(client, fetchArgs...)
 			if err != nil {
 				// Fall back to unshallow fetch of the SHA (some remotes reject shallow fetch by SHA).
-				_, errOut2, err2 := sshx.RunArgs(client, "git", "-C", destDir, "fetch", "origin", "--", commit)
+				_, errOut2, err2 := sshx.RunArgs(client, "git", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never", "-C", destDir, "fetch", "origin", "--", commit)
 				if err2 != nil {
 					return fmt.Errorf("git fetch commit: %s", redact.Join(err.Error(), errOut, err2.Error(), errOut2))
 				}
 			}
-			_, errOut, err = sshx.RunArgs(client, "git", "-C", destDir, "checkout", "--", commit)
+			_, errOut, err = sshx.RunArgs(client, "git", "-C", destDir, "checkout", "-f", commit)
 			if err != nil {
 				return fmt.Errorf("git checkout: %s", redact.Join(err.Error(), errOut))
 			}
 		}
+		scrubRemoteCredentials(client, destDir, repo)
 		if req.App.IsGitSubmodulesEnabled {
 			p.log("fetch", "Updating git submodules")
-			_, errOut, err = sshx.RunArgs(client, "git", "-C", destDir, "submodule", "update", "--init", "--recursive")
+			_, errOut, err = sshx.RunArgs(client, "git", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never", "-C", destDir, "submodule", "update", "--init", "--recursive")
 			if err != nil {
 				return fmt.Errorf("git submodule: %s", redact.Join(err.Error(), errOut))
 			}
@@ -187,13 +200,22 @@ func (p *Pipeline) gitClone(ctx context.Context, client *ssh.Client, req Request
 		if err != nil {
 			return fmt.Errorf("decrypt deploy key: %w", err)
 		}
-		keyPath := "/tmp/dockfin-deploy-" + req.App.PrivateKeyID.String()
-		b64 := base64.StdEncoding.EncodeToString([]byte(plain))
-		writeCmd := fmt.Sprintf("printf '%%s' %q | base64 -d > %s && chmod 600 %s", b64, keyPath, keyPath)
-		if _, errOut, err := sshx.Run(client, writeCmd); err != nil {
-			return fmt.Errorf("write deploy key: %v %s", err, errOut)
+		// Unpredictable private dir: a fixed /tmp path can be pre-planted as
+		// a symlink (overwrite another file) and races concurrent deploys
+		// sharing the key. The key itself goes over stdin, not argv.
+		dirOut, errOut, err := sshx.RunArgs(client, "mktemp", "-d", "/tmp/dockfin-deploy.XXXXXX")
+		keyDir := strings.TrimSpace(dirOut)
+		if err != nil || !strings.HasPrefix(keyDir, "/tmp/dockfin-deploy.") {
+			return fmt.Errorf("create deploy key dir: %v %s", err, strings.TrimSpace(errOut))
 		}
-		defer func() { _, _, _ = sshx.RunArgs(client, "rm", "-f", keyPath) }()
+		defer func() { _, _, _ = sshx.RunArgs(client, "rm", "-rf", keyDir) }()
+		keyPath := keyDir + "/key"
+		if err := sshx.WriteFile(client, keyPath, []byte(plain)); err != nil {
+			return fmt.Errorf("write deploy key: %w", err)
+		}
+		if _, errOut, err := sshx.RunArgs(client, "chmod", "600", keyPath); err != nil {
+			return fmt.Errorf("chmod deploy key: %v %s", err, strings.TrimSpace(errOut))
+		}
 
 		user := "git"
 		if req.App.GitSourceID != nil {
@@ -236,4 +258,24 @@ func (p *Pipeline) gitLFSPull(client *ssh.Client, req Request, destDir string) e
 		p.log("fetch", "Warning: git lfs pull failed: "+redact.Join(err.Error(), errOut))
 	}
 	return nil
+}
+
+// scrubRemoteCredentials rewrites origin without embedded credentials so an
+// installation token is not left in .git/config on the server (readable by
+// anything that can read the app workdir) after the clone finishes.
+func scrubRemoteCredentials(client *ssh.Client, destDir, repo string) {
+	clean := stripURLCredentials(repo)
+	if clean == "" || clean == repo {
+		return
+	}
+	_, _, _ = sshx.RunArgs(client, "git", "-C", destDir, "remote", "set-url", "origin", clean)
+}
+
+func stripURLCredentials(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
 }

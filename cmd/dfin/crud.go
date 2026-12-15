@@ -145,7 +145,7 @@ func resourceCmd(asJSON bool, stdout, stderr io.Writer, call caller, base, token
 		case "list":
 			path := "/api/v1/applications"
 			if flags["environment"] != "" {
-				path += "?environment_id=" + flags["environment"]
+				path += "?environment_id=" + url.QueryEscape(flags["environment"])
 			}
 			return printCall(asJSON, stdout, stderr, call, base, token, team, http.MethodGet, path, nil)
 		case "get":
@@ -229,7 +229,7 @@ func resourceCmd(asJSON bool, stdout, stderr io.Writer, call caller, base, token
 		case "list":
 			path := "/api/v1/databases"
 			if flags["environment"] != "" {
-				path += "?environment_id=" + flags["environment"]
+				path += "?environment_id=" + url.QueryEscape(flags["environment"])
 			}
 			return printCall(asJSON, stdout, stderr, call, base, token, team, http.MethodGet, path, nil)
 		case "get":
@@ -269,7 +269,7 @@ func resourceCmd(asJSON bool, stdout, stderr io.Writer, call caller, base, token
 				fmt.Fprintln(stderr, "usage: dfin env list --resource-type application --resource-id UUID")
 				return 1
 			}
-			path := "/api/v1/env-vars?resource_type=" + flags["resource-type"] + "&resource_id=" + flags["resource-id"]
+			path := "/api/v1/env-vars?resource_type=" + url.QueryEscape(flags["resource-type"]) + "&resource_id=" + url.QueryEscape(flags["resource-id"])
 			return printCall(asJSON, stdout, stderr, call, base, token, team, http.MethodGet, path, nil)
 		case "set":
 			if flags["resource-type"] == "" || flags["resource-id"] == "" || flags["key"] == "" {
@@ -371,7 +371,11 @@ func parityCmd(asJSON bool, stdout, stderr io.Writer, call caller, base, token, 
 		if sub == "get" {
 			return printCall(asJSON, stdout, stderr, call, base, token, team, http.MethodGet, path, nil)
 		}
-		enabled := flags["enabled"] == "true" || flags["enabled"] == "1"
+		enabled, ok := parseBoolFlag(flags["enabled"])
+		if !ok {
+			fmt.Fprintln(stderr, "--enabled must be true or false")
+			return 1
+		}
 		return printCall(asJSON, stdout, stderr, call, base, token, team, http.MethodPut, path, map[string]any{
 			"enabled": enabled,
 			"message": flags["message"],
@@ -484,7 +488,15 @@ func parityCmd(asJSON bool, stdout, stderr io.Writer, call caller, base, token, 
 			return printCall(asJSON, stdout, stderr, call, base, token, team, http.MethodPost, "/api/v1/applications/"+ids[0]+"/image-upgrade", map[string]any{"confirm": "REBUILD"})
 		case "policy":
 			if flags["enabled"] != "" || flags["gate"] != "" {
-				enabled := flags["enabled"] != "false"
+				enabled := true
+				if flags["enabled"] != "" {
+					v, ok := parseBoolFlag(flags["enabled"])
+					if !ok {
+						fmt.Fprintln(stderr, "--enabled must be true or false")
+						return 1
+					}
+					enabled = v
+				}
 				gate := flags["gate"]
 				if gate == "" {
 					gate = "off"
@@ -504,14 +516,14 @@ func parityCmd(asJSON bool, stdout, stderr io.Writer, call caller, base, token, 
 		switch sub {
 		case "export":
 			if pass == "" || len(ids) < 1 {
-				fmt.Fprintln(stderr, "usage: dfin bundle export <server-uuid> --passphrase TEXT")
+				fmt.Fprintln(stderr, "usage: dfin bundle export <server-uuid> (set DOCKFIN_BUNDLE_PASSPHRASE, or --passphrase TEXT)")
 				return 1
 			}
 			return printCall(asJSON, stdout, stderr, call, base, token, team, http.MethodPost, "/api/v1/servers/"+ids[0]+"/bundle", map[string]any{"passphrase": pass})
 		case "import":
 			path := flags["file"]
 			if pass == "" || path == "" {
-				fmt.Fprintln(stderr, "usage: dfin bundle import --passphrase TEXT --file path")
+				fmt.Fprintln(stderr, "usage: dfin bundle import --file path (set DOCKFIN_BUNDLE_PASSPHRASE, or --passphrase TEXT)")
 				return 1
 			}
 			raw, err := os.ReadFile(path)
@@ -548,6 +560,19 @@ func atoiFlag(s string) int {
 			return 0
 		}
 		n = n*10 + int(r-'0')
+		if n > 65535 {
+			return 0
+		}
 	}
 	return n
+}
+
+func parseBoolFlag(s string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "1", "yes":
+		return true, true
+	case "false", "0", "no", "":
+		return false, true
+	}
+	return false, false
 }

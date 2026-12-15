@@ -61,6 +61,10 @@ func ParseDNSResolvers(custom string) []string {
 		if part == "" {
 			continue
 		}
+		if host, _, err := net.SplitHostPort(part); err == nil {
+			part = host // accept "1.1.1.1:53" as written in many configs
+		}
+		part = strings.Trim(part, "[]")
 		if net.ParseIP(part) == nil {
 			continue
 		}
@@ -77,9 +81,10 @@ func ParseDNSResolvers(custom string) []string {
 func CheckDomainDNS(ctx context.Context, host, expectedIP string, resolvers []string) DNSCheckResult {
 	host = HostFromDomainEntry(host)
 	res := DNSCheckResult{
-		Host:       host,
-		ExpectedIP: strings.TrimSpace(expectedIP),
-		Resolvers:  ParseDNSResolvers(strings.Join(resolvers, ",")),
+		Host:        host,
+		ExpectedIP:  strings.TrimSpace(expectedIP),
+		Resolvers:   ParseDNSResolvers(strings.Join(resolvers, ",")),
+		ResolvedIPs: []string{},
 	}
 	if host == "" {
 		res.Error = "empty host"
@@ -126,10 +131,18 @@ func CheckDomainsDNS(ctx context.Context, hosts []string, expectedIP string, res
 		return results
 	}
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16) // a huge domain list must not spawn unbounded goroutines/sockets
 	for i, h := range hosts {
 		wg.Add(1)
 		go func(i int, h string) {
 			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[i] = DNSCheckResult{Host: HostFromDomainEntry(h), Error: ctx.Err().Error(), ResolvedIPs: []string{}}
+				return
+			}
 			results[i] = CheckDomainDNS(ctx, h, expectedIP, resolvers)
 		}(i, h)
 	}

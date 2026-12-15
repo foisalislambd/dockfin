@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/dockfin/dockfin/internal/notify"
 	"github.com/dockfin/dockfin/internal/store"
+	"github.com/go-chi/chi/v5"
 )
 
 var notificationChannels = []string{"email", "discord", "telegram", "slack", "pushover", "webhook"}
@@ -21,6 +21,11 @@ type notificationDTO struct {
 }
 
 func (a *API) handleListNotifications(w http.ResponseWriter, r *http.Request) {
+	// Notification configs hold webhook URLs, recipients and SMTP
+	// identities; team admin only.
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	teamID := currentTeamID(r)
 	existing, err := a.Store.ListNotificationSettings(r.Context(), teamID)
 	if err != nil {
@@ -57,15 +62,18 @@ func (a *API) handleListNotifications(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleUpsertNotification(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	channel := strings.ToLower(chi.URLParam(r, "channel"))
 	if !validNotificationChannel(channel) {
 		writeError(w, http.StatusBadRequest, "invalid channel")
 		return
 	}
 	var body struct {
-		Enabled bool             `json:"enabled"`
-		Config  json.RawMessage  `json:"config"`
-		Events  *[]string        `json:"events"`
+		Enabled bool            `json:"enabled"`
+		Config  json.RawMessage `json:"config"`
+		Events  *[]string       `json:"events"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -115,6 +123,9 @@ func (a *API) handleUpsertNotification(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleTestNotification(w http.ResponseWriter, r *http.Request) {
+	if !requireTeamAdmin(w, r) {
+		return
+	}
 	channel := strings.ToLower(chi.URLParam(r, "channel"))
 	if !validNotificationChannel(channel) {
 		writeError(w, http.StatusBadRequest, "invalid channel")
@@ -191,6 +202,13 @@ func (a *API) mergeNotificationSecrets(r *http.Request, channel string, incoming
 			}
 		}
 	}
+	if channel == "webhook" {
+		if h, ok := nextMap["headers"].(map[string]any); !ok || len(h) == 0 {
+			if old, ok := prevMap["headers"]; ok {
+				nextMap["headers"] = old
+			}
+		}
+	}
 	out, err := json.Marshal(nextMap)
 	if err != nil {
 		return incoming
@@ -213,6 +231,10 @@ func notificationSecretKeys(channel string) []string {
 	if channel == "discord" || channel == "slack" {
 		keys = append(keys, "webhook_url")
 	}
+	// Generic webhook URL frequently embeds a token; treat as secret.
+	if channel == "webhook" {
+		keys = append(keys, "url")
+	}
 	return keys
 }
 
@@ -226,6 +248,12 @@ func redactNotificationConfig(channel, cfgJSON string) string {
 	for _, k := range notificationSecretKeys(channel) {
 		if v, ok := m[k].(string); ok && v != "" {
 			m[k] = ""
+		}
+	}
+	if channel == "webhook" {
+		// Headers commonly carry Authorization tokens.
+		if _, ok := m["headers"]; ok {
+			m["headers"] = map[string]any{}
 		}
 	}
 	out, err := json.Marshal(m)

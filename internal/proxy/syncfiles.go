@@ -19,13 +19,10 @@ func SyncMaintenance(client *ssh.Client, network string, cfg MaintenanceConfig) 
 		return fmt.Errorf("mkdir proxy dir: %w", err)
 	}
 	if strings.TrimSpace(cfg.TraefikYAML) == "" {
-		_, _, _ = sshx.RunArgs(client, "rm", "-f", MaintenanceFile)
-		if SwarmManager(client) {
-			_, _, _ = sshx.RunArgs(client, "docker", "service", "rm", MaintenanceContainer)
-		} else {
-			_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", MaintenanceContainer)
+		if _, errOut, err := sshx.RunArgs(client, "rm", "-f", MaintenanceFile); err != nil {
+			return fmt.Errorf("remove maintenance file: %v %s", err, strings.TrimSpace(errOut))
 		}
-		return nil
+		return removeMaintenanceContainer(client)
 	}
 	if err := sshx.WriteFile(client, MaintenanceFile, []byte(cfg.TraefikYAML)); err != nil {
 		return err
@@ -68,6 +65,13 @@ func SyncEdgeWithHosts(client *ssh.Client, proxyType, network string, hosts []Ma
 		if err != nil {
 			return err
 		}
+		// A catch-all without a redirect URL proxies to the maintenance
+		// container; with no maintenance hosts cfg is empty and the container
+		// would be removed, breaking the catch-all. Give it a default page.
+		if catchall.Enabled && strings.TrimSpace(catchall.URL) == "" &&
+			strings.TrimSpace(cfg.NginxConf) == "" {
+			cfg.NginxConf = "server { listen 80 default_server; default_type text/html; return 503 \"<h1>Maintenance</h1>\"; }\n"
+		}
 		if err := syncMaintenanceContainer(client, network, cfg); err != nil {
 			return err
 		}
@@ -81,7 +85,9 @@ func SyncEdgeWithHosts(client *ssh.Client, proxyType, network string, hosts []Ma
 			reloadSwarmCaddy(client)
 			return nil
 		}
-		_, _, _ = sshx.RunArgs(client, "docker", "exec", ProxyContainer, "caddy", "reload", "--config", "/etc/caddy/Caddyfile")
+		if _, errOut, err := sshx.RunArgs(client, "docker", "exec", ProxyContainer, "caddy", "reload", "--config", "/etc/caddy/Caddyfile"); err != nil {
+			return fmt.Errorf("reload caddy: %v %s", err, strings.TrimSpace(errOut))
+		}
 		return nil
 	}
 	if err := SyncMaintenance(client, network, cfg); err != nil {
@@ -105,8 +111,7 @@ func syncMaintenanceContainer(client *ssh.Client, network string, cfg Maintenanc
 		return syncSwarmMaintenance(client, network, cfg)
 	}
 	if strings.TrimSpace(cfg.NginxConf) == "" {
-		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", MaintenanceContainer)
-		return nil
+		return removeMaintenanceContainer(client)
 	}
 	conf := MaintenanceHTMLDir + "/default.conf"
 	if err := sshx.WriteFile(client, conf, []byte(cfg.NginxConf)); err != nil {
@@ -136,8 +141,27 @@ func SyncCatchall(client *ssh.Client, yaml string) error {
 		return fmt.Errorf("mkdir proxy dir: %w", err)
 	}
 	if strings.TrimSpace(yaml) == "" {
-		_, _, _ = sshx.RunArgs(client, "rm", "-f", CatchallFile)
+		if _, errOut, err := sshx.RunArgs(client, "rm", "-f", CatchallFile); err != nil {
+			return fmt.Errorf("remove catch-all file: %v %s", err, strings.TrimSpace(errOut))
+		}
 		return nil
 	}
 	return sshx.WriteFile(client, CatchallFile, []byte(yaml))
+}
+
+// removeMaintenanceContainer removes the maintenance container/service,
+// tolerating "not there" but surfacing real docker failures instead of
+// reporting a sync that left a stale maintenance page serving traffic.
+func removeMaintenanceContainer(client *ssh.Client) error {
+	var errOut string
+	var err error
+	if SwarmManager(client) {
+		_, errOut, err = sshx.RunArgs(client, "docker", "service", "rm", MaintenanceContainer)
+	} else {
+		_, errOut, err = sshx.RunArgs(client, "docker", "rm", "-f", MaintenanceContainer)
+	}
+	if err != nil && !strings.Contains(errOut, "No such") && !strings.Contains(errOut, "not found") {
+		return fmt.Errorf("remove maintenance container: %v %s", err, strings.TrimSpace(errOut))
+	}
+	return nil
 }

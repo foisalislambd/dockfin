@@ -34,7 +34,8 @@ func updateTagForChannel(channel string) string {
 func updateImageRef(registry, channel string) string {
 	repo := defaultUpdateImage
 	if host := strings.TrimSpace(registry); host != "" && host != "ghcr.io" {
-		repo = strings.TrimSuffix(host, "/") + "/foisalislambd/dockfin"
+		host = strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
+		repo = strings.TrimRight(host, "/") + "/foisalislambd/dockfin"
 	}
 	return repo + ":" + updateTagForChannel(channel)
 }
@@ -68,8 +69,10 @@ func rewriteComposeImage(content, image string) (string, bool) {
 		if len(parts) != 4 {
 			return m
 		}
-		// Skip postgres/redis and other non-control-plane images.
-		if !strings.Contains(parts[2], "dockfin") || strings.Contains(parts[2], "postgres") {
+		// Only the control-plane image itself: a service image that merely
+		// contains "dockfin" (dockfin-backup, mydockfin, …) must not be
+		// rewritten to the panel image.
+		if !isDockfinImage(parts[2]) {
 			return m
 		}
 		if parts[2] == image {
@@ -79,6 +82,20 @@ func rewriteComposeImage(content, image string) (string, bool) {
 		return parts[1] + image + parts[3]
 	})
 	return out, changed
+}
+
+func isDockfinImage(ref string) bool {
+	base := ref
+	if i := strings.IndexAny(base, ":@"); i >= 0 {
+		// Keep a registry port (host:5000/…) intact: only strip the tag
+		// when the colon comes after the last slash.
+		if j := strings.LastIndex(base, "/"); i > j {
+			base = base[:i]
+		} else if k := strings.LastIndex(base, ":"); k > j {
+			base = base[:k]
+		}
+	}
+	return base == "dockfin" || strings.HasSuffix(base, "/foisalislambd/dockfin")
 }
 
 func (r *Runner) runAutoUpdate(ctx context.Context, minute time.Time) {
@@ -100,8 +117,16 @@ func (r *Runner) runAutoUpdate(ctx context.Context, minute time.Time) {
 	}
 	image := updateImageRef(st.DockerRegistryURL, st.UpdateChannel)
 	// Claim the minute before the (slow) pull so a later tick cannot double-run.
-	_ = r.Store.SetAutoUpdateStatus(ctx, "running", "updating to "+image)
+	if err := r.Store.SetAutoUpdateStatus(ctx, "running", "updating to "+image); err != nil {
+		r.Logger.Error("auto-update claim", "err", err)
+		return
+	}
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				r.Logger.Error("auto-update panic", "panic", rec)
+			}
+		}()
 		bg := context.Background()
 		status, msg := r.performAutoUpdate(bg, image)
 		_ = r.Store.SetAutoUpdateStatus(bg, status, msg)
@@ -134,7 +159,7 @@ func (r *Runner) performAutoUpdate(ctx context.Context, image string) (string, s
 	if err != nil {
 		return "failed", fmt.Sprintf("docker compose up -d: %v\n%s", err, trimLog(log.String()))
 	}
-	return "finished", trimLog("updated to "+image+"\n"+log.String())
+	return "finished", trimLog("updated to " + image + "\n" + log.String())
 }
 
 func runDockerCommand(ctx context.Context, dir string, args ...string) (string, error) {
@@ -149,7 +174,7 @@ func runDockerCommand(ctx context.Context, dir string, args ...string) (string, 
 func trimLog(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) > 4000 {
-		return s[len(s)-4000:]
+		return strings.ToValidUTF8(s[len(s)-4000:], "")
 	}
 	return s
 }

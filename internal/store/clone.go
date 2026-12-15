@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"time"
 	"errors"
 	"fmt"
 	"strings"
@@ -42,7 +43,10 @@ func (s *Store) CloneEnvironment(ctx context.Context, teamID, projectID, srcEnvI
 	ok := false
 	defer func() {
 		if !ok {
-			_ = s.purgeClonedEnvironment(context.Background(), teamID, projectID, dst.ID)
+			// Cleanup must run even if the request context died, but bounded.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			_ = s.purgeClonedEnvironment(cleanupCtx, teamID, projectID, dst.ID)
 		}
 	}()
 
@@ -76,7 +80,7 @@ func (s *Store) CloneEnvironment(ctx context.Context, teamID, projectID, srcEnvI
 	for _, db := range dbs {
 		creds, err := s.GetDatabaseCredentials(ctx, teamID, db.ID)
 		if err != nil {
-			creds = ""
+			return nil, fmt.Errorf("clone database %s credentials: %w", db.Name, err)
 		}
 		clone := db
 		clone.ID = uuid.Nil
@@ -119,15 +123,20 @@ func (s *Store) CloneEnvironment(ctx context.Context, teamID, projectID, srcEnvI
 	}
 
 	shared, err := s.ListSharedEnv(ctx, teamID, "environment", &src.ID, true)
-	if err == nil {
-		for _, v := range shared {
-			_, _ = s.UpsertSharedEnv(ctx, teamID, "environment", &dst.ID, v.Key, v.Value, v.IsLiteral)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range shared {
+		if _, err := s.UpsertSharedEnv(ctx, teamID, "environment", &dst.ID, v.Key, v.Value, v.IsLiteral); err != nil {
+			return nil, err
 		}
 	}
 
-	if refreshed, err := s.GetEnvironment(ctx, teamID, dst.ID); err == nil {
-		result.Environment = refreshed
+	refreshed, err := s.GetEnvironment(ctx, teamID, dst.ID)
+	if err != nil {
+		return nil, err
 	}
+	result.Environment = refreshed
 
 	ok = true
 	return result, nil
@@ -135,23 +144,29 @@ func (s *Store) CloneEnvironment(ctx context.Context, teamID, projectID, srcEnvI
 
 // purgeClonedEnvironment removes a partially cloned environment and its resources.
 func (s *Store) purgeClonedEnvironment(ctx context.Context, teamID, projectID, envID uuid.UUID) error {
-	apps, _ := s.ListApplications(ctx, teamID, &envID)
+	var errs []error
+	apps, err := s.ListApplications(ctx, teamID, &envID)
+	errs = append(errs, err)
 	for _, app := range apps {
-		_ = s.DeleteApplication(ctx, teamID, app.ID)
+		errs = append(errs, s.DeleteApplication(ctx, teamID, app.ID))
 	}
-	dbs, _ := s.ListDatabases(ctx, teamID, &envID)
+	dbs, err := s.ListDatabases(ctx, teamID, &envID)
+	errs = append(errs, err)
 	for _, db := range dbs {
-		_ = s.DeleteDatabase(ctx, teamID, db.ID)
+		errs = append(errs, s.DeleteDatabase(ctx, teamID, db.ID))
 	}
-	svcs, _ := s.ListServices(ctx, teamID, &envID)
+	svcs, err := s.ListServices(ctx, teamID, &envID)
+	errs = append(errs, err)
 	for _, svc := range svcs {
-		_ = s.DeleteService(ctx, teamID, svc.ID)
+		errs = append(errs, s.DeleteService(ctx, teamID, svc.ID))
 	}
-	_, _ = s.Pool.Exec(ctx, `
+	_, err = s.Pool.Exec(ctx, `
 		DELETE FROM shared_environment_variables
 		WHERE team_id=$1 AND scope_type='environment' AND scope_id=$2
 	`, teamID, envID)
-	return s.DeleteEnvironment(ctx, teamID, projectID, envID)
+	errs = append(errs, err)
+	errs = append(errs, s.DeleteEnvironment(ctx, teamID, projectID, envID))
+	return errors.Join(errs...)
 }
 
 func uniqueCloneName(base, envName string) string {
@@ -197,7 +212,9 @@ func (s *Store) copyResourceExtras(ctx context.Context, teamID uuid.UUID, resour
 		}
 		if !t.Enabled {
 			enabled := false
-			_, _ = s.UpdateScheduledTask(ctx, teamID, created.ID, UpdateScheduledTaskInput{Enabled: &enabled})
+			if _, err := s.UpdateScheduledTask(ctx, teamID, created.ID, UpdateScheduledTaskInput{Enabled: &enabled}); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -206,7 +223,9 @@ func (s *Store) copyResourceExtras(ctx context.Context, teamID uuid.UUID, resour
 		return err
 	}
 	for _, tag := range tags {
-		_ = s.AttachTag(ctx, teamID, tag.ID, resourceType, toID)
+		if err := s.AttachTag(ctx, teamID, tag.ID, resourceType, toID); err != nil {
+			return err
+		}
 	}
 
 	if link, err := s.GetSecretManagerLink(ctx, teamID, resourceType, fromID); err == nil {

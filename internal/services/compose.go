@@ -2,11 +2,13 @@ package services
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/dockfin/dockfin/internal/proxy"
@@ -86,13 +88,29 @@ func PrepareCompose(raw string, opts PrepareOpts) (string, map[string]string, er
 	if doc == nil {
 		doc = map[string]any{}
 	}
+	// yaml.v3 decodes a mapping with any non-string key (labels: {true: x})
+	// as map[any]any, which every map[string]any assertion below would miss
+	// and silently drop. Normalize the whole tree to string keys first.
+	normalized, err := normalizeYAMLValue(doc)
+	if err != nil {
+		return "", nil, fmt.Errorf("parse compose: %w", err)
+	}
+	doc, _ = normalized.(map[string]any)
+	if err := validateComposeDoc(doc); err != nil {
+		return "", nil, err
+	}
+	if err := sanitizeComposeDoc(doc, opts); err != nil {
+		return "", nil, err
+	}
 
-	env := collectAndGenerateMagic(raw, opts)
+	env := collectAndGenerateMagic(doc, opts)
+	// Expand magic before volume/network bookkeeping so a mount or network
+	// named $SERVICE_USER_APP-data is declared under its final name.
+	expandMagicInDoc(doc, env)
 	ensureNamedVolumes(doc)
 	if opts.Network != "" {
-		ensureExternalNetwork(doc, opts.Network)
+		ensureExternalNetwork(doc, opts.Network, opts.ProxyService)
 	}
-	expandMagicInDoc(doc, env)
 	persistMagicSecrets(doc, env, CoolifyEnvForUI(raw, env))
 	injectCompatEnv(doc, env)
 	opts.Port = DetectProxyPort(raw, opts.Port)
@@ -111,11 +129,243 @@ func PrepareCompose(raw string, opts PrepareOpts) (string, map[string]string, er
 	return string(out), env, nil
 }
 
-func collectAndGenerateMagic(raw string, opts PrepareOpts) map[string]string {
-	keys := map[string]struct{}{}
-	for _, m := range reMagicKey.FindAllString(raw, -1) {
-		keys[m] = struct{}{}
+// normalizeYAMLValue converts map[any]any (produced by yaml.v3 when any key
+// is not a string) into map[string]any recursively. Keys that collide after
+// stringification (true: and "true":) are an error, like duplicate keys.
+func normalizeYAMLValue(v any) (any, error) {
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			nv, err := normalizeYAMLValue(val)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = nv
+		}
+		return out, nil
+	case map[any]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			ks := fmt.Sprint(k)
+			if k == nil {
+				ks = "null"
+			}
+			if _, dup := out[ks]; dup {
+				return nil, fmt.Errorf("duplicate mapping key %q", ks)
+			}
+			nv, err := normalizeYAMLValue(val)
+			if err != nil {
+				return nil, err
+			}
+			out[ks] = nv
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(t))
+		for i, item := range t {
+			nv, err := normalizeYAMLValue(item)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = nv
+		}
+		return out, nil
+	default:
+		return v, nil
 	}
+}
+
+func validateComposeDoc(doc map[string]any) error {
+	rawServices, ok := doc["services"]
+	if !ok {
+		return fmt.Errorf("compose has no services")
+	}
+	services, ok := rawServices.(map[string]any)
+	if !ok || len(services) == 0 {
+		return fmt.Errorf("compose has no services")
+	}
+	for name, svcAny := range services {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("compose service with empty name")
+		}
+		if svcAny == nil {
+			services[name] = map[string]any{}
+			continue
+		}
+		if _, ok := svcAny.(map[string]any); !ok {
+			return fmt.Errorf("compose service %q is not a mapping", name)
+		}
+	}
+	return nil
+}
+
+// resolveTargetService is the one service that gets Traefik labels, the
+// shared proxy network, GPU and swarm settings: the caller's ProxyService
+// when it names a real service, else the default web-service pick. Keeping
+// every injection on the same pick matters — labels on one service and the
+// proxy network on another leaves the labeled container unreachable.
+func resolveTargetService(services map[string]any, proxyService string) string {
+	if name := strings.TrimSpace(proxyService); name != "" {
+		if _, ok := services[name]; ok {
+			return name
+		}
+	}
+	return pickProxyService(services)
+}
+
+// sanitizeComposeDoc removes compose features that escape Dockfin's
+// per-stack isolation on a shared host, without touching the privileged /
+// cap_add / host-mount settings shipped templates legitimately need:
+//
+//   - top-level name: overrides the compose project name, so volumes and
+//     networks would be shared with (or collide with) another stack.
+//   - container_name: is a host-global name; a second tenant deploying the
+//     same template (10 shipped templates hardcode one) collides, and a
+//     crafted name can squat another stack's container name. Service DNS
+//     names keep working without it.
+//   - include: / extends with a file pull in compose that never went
+//     through this prepare step (labels, ports, networks unstripped).
+//   - external/name on volumes, configs and secrets mounts another
+//     stack's volume or secret by its host-global name.
+//   - external networks (or a network named like the managed proxy
+//     network / "default") join a network Dockfin did not attach the
+//     service to, defeating the proxy-service-only network rule.
+//   - user traefik.* labels can claim another tenant's hostname on the
+//     shared Traefik (routers/services/middlewares, enable, docker
+//     network). Only tcp/udp router entrypoints survive, on the proxy
+//     service, which is all the shipped mosquitto template uses.
+func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
+	delete(doc, "name")
+	if _, ok := doc["include"]; ok {
+		return fmt.Errorf("compose include is not supported")
+	}
+	services, _ := doc["services"].(map[string]any)
+	target := resolveTargetService(services, opts.ProxyService)
+	for name, svcAny := range services {
+		svc, ok := svcAny.(map[string]any)
+		if !ok {
+			continue
+		}
+		delete(svc, "container_name")
+		if ext, ok := svc["extends"].(map[string]any); ok {
+			if _, hasFile := ext["file"]; hasFile {
+				return fmt.Errorf("compose service %q extends a file, which is not supported", name)
+			}
+		}
+		stripTraefikLabels(svc, name == target)
+		services[name] = svc
+	}
+	for _, section := range []string{"volumes", "configs", "secrets"} {
+		entries, _ := doc[section].(map[string]any)
+		for key, entryAny := range entries {
+			entry, ok := entryAny.(map[string]any)
+			if !ok {
+				continue
+			}
+			delete(entry, "external")
+			delete(entry, "name")
+			entries[key] = entry
+		}
+	}
+	networks, _ := doc["networks"].(map[string]any)
+	for key, entryAny := range networks {
+		entry, ok := entryAny.(map[string]any)
+		if !ok {
+			continue
+		}
+		_, external := entry["external"]
+		delete(entry, "external")
+		// A fixed network name is kept when it is stack-local intent
+		// (appwrite's "runtimes", which its executor looks up by name),
+		// but never when it aliases the managed proxy network, the
+		// project default network, or an external network.
+		if name, _ := entry["name"].(string); external || key == "default" ||
+			name == "default" || (opts.Network != "" && name == opts.Network) {
+			delete(entry, "name")
+		}
+		networks[key] = entry
+	}
+	return nil
+}
+
+var reTraefikEntrypointsLabel = regexp.MustCompile(`^traefik\.(tcp|udp)\.routers\.[^.]+\.entrypoints$`)
+
+// stripTraefikLabels drops user-supplied traefik.* labels from a service
+// (and its swarm deploy.labels). On the proxy service, tcp/udp router
+// entrypoints labels are preserved for templates like mosquitto.
+func stripTraefikLabels(svc map[string]any, isTarget bool) {
+	keep := func(key string) bool {
+		if !strings.HasPrefix(key, "traefik.") {
+			return true
+		}
+		return isTarget && reTraefikEntrypointsLabel.MatchString(key)
+	}
+	filter := func(labels any) any {
+		switch cur := labels.(type) {
+		case map[string]any:
+			out := map[string]any{}
+			for k, v := range cur {
+				if keep(k) {
+					out[k] = v
+				}
+			}
+			return out
+		case []any:
+			out := make([]any, 0, len(cur))
+			for _, item := range cur {
+				s, ok := item.(string)
+				if ok {
+					key := s
+					if i := strings.IndexByte(s, '='); i > 0 {
+						key = s[:i]
+					}
+					if !keep(strings.TrimSpace(key)) {
+						continue
+					}
+				}
+				out = append(out, item)
+			}
+			return out
+		default:
+			return labels
+		}
+	}
+	if labels, ok := svc["labels"]; ok {
+		svc["labels"] = filter(labels)
+	}
+	if deploy, ok := svc["deploy"].(map[string]any); ok {
+		if labels, ok := deploy["labels"]; ok {
+			deploy["labels"] = filter(labels)
+			svc["deploy"] = deploy
+		}
+	}
+}
+
+func collectAndGenerateMagic(doc map[string]any, opts PrepareOpts) map[string]string {
+	// Scan the parsed document, not the raw text: a magic key mentioned
+	// only in a comment must not generate a secret and persist it into
+	// every service's environment.
+	keys := map[string]struct{}{}
+	var scan func(v any)
+	scan = func(v any) {
+		switch t := v.(type) {
+		case string:
+			for _, m := range reMagicKey.FindAllString(t, -1) {
+				keys[m] = struct{}{}
+			}
+		case map[string]any:
+			for k, val := range t {
+				scan(k)
+				scan(val)
+			}
+		case []any:
+			for _, item := range t {
+				scan(item)
+			}
+		}
+	}
+	scan(doc)
 
 	baseURL := strings.TrimRight(opts.BaseURL, "/")
 	if baseURL == "" {
@@ -160,19 +410,15 @@ func collectAndGenerateMagic(raw string, opts PrepareOpts) map[string]string {
 		case strings.HasPrefix(key, "SERVICE_FQDN_"):
 			env[key] = fqdn
 		case strings.HasPrefix(key, "SERVICE_BASE64_"):
-			if v := strings.TrimSpace(reuse[key]); v != "" {
-				env[key] = v
-			} else {
-				env[key] = base64.RawStdEncoding.EncodeToString([]byte(randomAlnum(18)))
-			}
+			// SERVICE_BASE64_64_X must really be 64 characters; templates
+			// use it for app keys that validate secret length.
+			n := magicLength(key, "SERVICE_BASE64_", 24)
+			raw := randomBytes((n*6 + 7) / 8)
+			env[key] = base64.RawStdEncoding.EncodeToString(raw)[:n]
 		case strings.HasPrefix(key, "SERVICE_HEX_"):
-			if v := strings.TrimSpace(reuse[key]); v != "" {
-				env[key] = v
-			} else {
-				b := make([]byte, 16)
-				_, _ = rand.Read(b)
-				env[key] = hex.EncodeToString(b)
-			}
+			// SERVICE_HEX_64_X is 64 hex chars (32 bytes), _32_ is 32.
+			n := magicLength(key, "SERVICE_HEX_", 32)
+			env[key] = hex.EncodeToString(randomBytes((n + 1) / 2))[:n]
 		}
 	}
 
@@ -255,17 +501,27 @@ func isAllDigits(s string) bool {
 // DetectProxyPort returns the container port for Traefik.
 // Order: explicit opts → Coolify `# port:` metadata → SERVICE_URL_*_PORT suffix →
 // published/expose targets in compose → "80".
+// validPort reports whether s is a usable TCP/UDP port number. A port
+// string ends up in a Traefik label, so anything else must not pass through.
+func validPort(s string) bool {
+	if !isAllDigits(s) {
+		return false
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 1 && n <= 65535
+}
+
 func DetectProxyPort(raw, explicit string) string {
-	if p := strings.TrimSpace(explicit); p != "" {
+	if p := strings.TrimSpace(explicit); validPort(p) {
 		return p
 	}
-	if m := regexp.MustCompile(`(?m)^#\s*port:\s*(\d+)\s*$`).FindStringSubmatch(raw); len(m) == 2 {
+	if m := regexp.MustCompile(`(?m)^#\s*port:\s*(\d+)\s*$`).FindStringSubmatch(raw); len(m) == 2 && validPort(m[1]) {
 		return m[1]
 	}
 	// Legacy Coolify keys with port suffix (SERVICE_URL_N8N_5678).
 	re := regexp.MustCompile(`SERVICE_(?:URL|FQDN)_[A-Z0-9_]+`)
 	for _, key := range re.FindAllString(raw, -1) {
-		if _, port, hasPort := parseServiceURLNamePort(key); hasPort {
+		if _, port, hasPort := parseServiceURLNamePort(key); hasPort && validPort(port) {
 			return port
 		}
 	}
@@ -298,13 +554,19 @@ func InferContainerPortFromCompose(raw string) string {
 	}
 	// Prefer explicit expose, then ports: container targets.
 	for _, t := range stringListFromAny(svc["expose"]) {
-		if isAllDigits(t) && t != "0" {
+		if i := strings.IndexByte(t, '/'); i >= 0 {
+			t = t[:i]
+		}
+		if validPort(t) {
 			return t
 		}
 	}
 	targets := portMappingTargets(svc["ports"])
 	for _, t := range targets {
-		if isAllDigits(t) && t != "0" {
+		if i := strings.IndexByte(t, '/'); i >= 0 {
+			t = t[:i]
+		}
+		if validPort(t) {
 			return t
 		}
 	}
@@ -319,7 +581,13 @@ func DetectProxyPortForGitCompose(raw, portsExposes string) string {
 			return r == ',' || r == ' ' || r == ';'
 		})
 		if len(parts) > 0 {
-			return strings.TrimSpace(parts[0])
+			p := strings.TrimSpace(parts[0])
+			if i := strings.IndexByte(p, '/'); i >= 0 {
+				p = p[:i]
+			}
+			if validPort(p) {
+				return p
+			}
 		}
 	}
 	return DetectProxyPort(raw, "")
@@ -390,19 +658,27 @@ func domainKeysDeclaredInEnvironment(raw string) map[string]struct{} {
 	return out
 }
 
+// composeEscape makes a literal value safe to embed in prepared compose:
+// Docker Compose interpolates $VAR in the file, and $$ is a literal dollar.
+// Without this, a reused magic secret containing $ would be re-expanded
+// from the host/.env environment at deploy time.
+func composeEscape(v string) string {
+	return strings.ReplaceAll(v, "$", "$$")
+}
+
 // ExtractMagicEnv pulls already-expanded SERVICE_* values from prepared compose YAML text.
 func ExtractMagicEnv(compose string) map[string]string {
 	out := map[string]string{}
 	re := regexp.MustCompile(`(?m)(SERVICE_(?:PASSWORD|USER|BASE64|HEX|URL|FQDN)_[A-Z0-9_]+)=([^\s"']+)`)
 	for _, m := range re.FindAllStringSubmatch(compose, -1) {
 		if len(m) == 3 {
-			out[m[1]] = m[2]
+			out[m[1]] = strings.ReplaceAll(m[2], "$$", "$")
 		}
 	}
 	reQ := regexp.MustCompile(`(?m)(SERVICE_(?:PASSWORD|USER|BASE64|HEX|URL|FQDN)_[A-Z0-9_]+)="([^"]*)"`)
 	for _, m := range reQ.FindAllStringSubmatch(compose, -1) {
 		if len(m) == 3 {
-			out[m[1]] = m[2]
+			out[m[1]] = strings.ReplaceAll(m[2], "$$", "$")
 		}
 	}
 	return out
@@ -427,16 +703,24 @@ func expandMagicInDoc(doc map[string]any, env map[string]string) {
 	doc["services"] = services
 
 	// Coolify also substitutes magic vars inside top-level compose configs.
-	if configs, ok := doc["configs"].(map[string]any); ok {
-		for cname, cfgAny := range configs {
-			cfg, ok := cfgAny.(map[string]any)
-			if !ok {
-				continue
-			}
-			walkSubstitute(cfg, env)
-			configs[cname] = cfg
+	// The same applies to volume/network/secret definitions and their keys,
+	// so a definition named $SERVICE_USER_APP-data matches its mount.
+	for _, section := range []string{"configs", "secrets", "volumes", "networks"} {
+		entries, ok := doc[section].(map[string]any)
+		if !ok {
+			continue
 		}
-		doc["configs"] = configs
+		out := make(map[string]any, len(entries))
+		for name, entryAny := range entries {
+			if entry, ok := entryAny.(map[string]any); ok {
+				walkSubstitute(entry, env)
+				entryAny = entry
+			} else if s, ok := entryAny.(string); ok {
+				entryAny = substituteMagic(s, env)
+			}
+			out[substituteMagic(name, env)] = entryAny
+		}
+		doc[section] = out
 	}
 }
 
@@ -494,7 +778,7 @@ func mergeSecretEnv(envAny any, secrets map[string]string) any {
 				}
 				if _, isSecret := secrets[name]; isSecret {
 					have[name] = true
-					out = append(out, name+"="+secrets[name])
+					out = append(out, name+"="+composeEscape(secrets[name]))
 					continue
 				}
 			}
@@ -502,7 +786,7 @@ func mergeSecretEnv(envAny any, secrets map[string]string) any {
 		}
 		for _, k := range keys {
 			if !have[k] {
-				out = append(out, k+"="+secrets[k])
+				out = append(out, k+"="+composeEscape(secrets[k]))
 			}
 		}
 		return out
@@ -512,13 +796,13 @@ func mergeSecretEnv(envAny any, secrets map[string]string) any {
 			out[k] = v
 		}
 		for _, k := range keys {
-			out[k] = secrets[k]
+			out[k] = composeEscape(secrets[k])
 		}
 		return out
 	case nil:
 		out := make([]any, 0, len(keys))
 		for _, k := range keys {
-			out = append(out, k+"="+secrets[k])
+			out = append(out, k+"="+composeEscape(secrets[k]))
 		}
 		return out
 	default:
@@ -540,7 +824,7 @@ func expandEnvironment(envAny any, magic map[string]string) any {
 			// Bare Coolify magic: "- SERVICE_URL_WORDPRESS"
 			if reMagicKey.MatchString(s) && !strings.Contains(s, "=") && !strings.Contains(s, "$") {
 				if v, ok := magic[s]; ok {
-					out = append(out, s+"="+v)
+					out = append(out, s+"="+composeEscape(v))
 					continue
 				}
 			}
@@ -553,7 +837,7 @@ func expandEnvironment(envAny any, magic map[string]string) any {
 			if vs, ok := v.(string); ok {
 				if reMagicKey.MatchString(vs) && !strings.Contains(vs, "$") && !strings.Contains(vs, "=") {
 					if mv, ok := magic[vs]; ok {
-						out[k] = mv
+						out[k] = composeEscape(mv)
 						continue
 					}
 				}
@@ -590,17 +874,77 @@ func walkSubstitute(m map[string]any, magic map[string]string) {
 	}
 }
 
+// substituteMagic expands $SERVICE_* / ${SERVICE_*} references. It must
+// understand Compose interpolation syntax, because shipped templates use
+// ${SERVICE_USER_POSTGRES:-pguser} (a plain regex left ":-pguser}" behind)
+// and $$SERVICE_USER_MYSQL (escaped dollar for the container shell, which
+// must stay literal). Non-magic references are left for Compose/.env.
 func substituteMagic(s string, magic map[string]string) string {
-	re := regexp.MustCompile(`\$\{?(SERVICE_(?:PASSWORD|USER|FQDN|URL|BASE64|HEX)_[A-Z0-9_]+)\}?`)
-	return re.ReplaceAllStringFunc(s, func(m string) string {
-		key := strings.TrimPrefix(m, "$")
-		key = strings.TrimPrefix(key, "{")
-		key = strings.TrimSuffix(key, "}")
-		if v, ok := magic[key]; ok {
-			return v
+	if !strings.Contains(s, "$") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '$' {
+			b.WriteByte(s[i])
+			i++
+			continue
 		}
-		return m
-	})
+		// $$ is a literal dollar in Compose; copy it untouched so the
+		// container still sees $SERVICE_... for its own shell.
+		if i+1 < len(s) && s[i+1] == '$' {
+			b.WriteString("$$")
+			i += 2
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == '{' {
+			content, end, ok := extractBalancedBraceContent(s, i+1)
+			if !ok {
+				b.WriteByte(s[i])
+				i++
+				continue
+			}
+			name, op, def, hasOp := splitComposeVarOperator(strings.TrimSpace(content))
+			name = strings.TrimSpace(name)
+			v, isMagic := magic[name]
+			if !isMagic || !reMagicKey.MatchString(name) || reMagicKey.FindString(name) != name {
+				b.WriteString(s[i:end])
+				i = end
+				continue
+			}
+			switch {
+			case !hasOp:
+				b.WriteString(composeEscape(v))
+			case op == ":+" || op == "+":
+				// Magic values are always set and non-empty, so the
+				// alternate is used. It may itself contain references.
+				b.WriteString(substituteMagic(def, magic))
+			default:
+				// :- - :? ? := = : the generated value wins.
+				b.WriteString(composeEscape(v))
+			}
+			i = end
+			continue
+		}
+		if i+1 < len(s) && isEnvIdentStart(s[i+1]) {
+			j := i + 1
+			for j < len(s) && isEnvIdentByte(s[j]) {
+				j++
+			}
+			name := s[i+1 : j]
+			if v, ok := magic[name]; ok && reMagicKey.FindString(name) == name {
+				b.WriteString(composeEscape(v))
+			} else {
+				b.WriteString(s[i:j])
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }
 
 // injectCompatEnv writes HTTP-compat keys into services that already reference them
@@ -803,7 +1147,7 @@ func namedVolumeFromMount(item any) string {
 		if src == "" || strings.HasPrefix(src, ".") || strings.HasPrefix(src, "/") || strings.HasPrefix(src, "~") {
 			return ""
 		}
-		if strings.Contains(src, "/") {
+		if strings.ContainsAny(src, "/\\$") {
 			return ""
 		}
 		return src
@@ -813,10 +1157,10 @@ func namedVolumeFromMount(item any) string {
 			return ""
 		}
 		src, _ := v["source"].(string)
-		if src == "" || strings.HasPrefix(src, ".") || strings.HasPrefix(src, "/") {
+		if src == "" || strings.HasPrefix(src, ".") || strings.HasPrefix(src, "/") || strings.HasPrefix(src, "~") {
 			return ""
 		}
-		if strings.Contains(src, "/") {
+		if strings.ContainsAny(src, "/\\$") {
 			return ""
 		}
 		return src
@@ -828,7 +1172,7 @@ func namedVolumeFromMount(item any) string {
 // proxy network. All services stay on the Compose project default network so
 // short names like "postgresql" resolve inside the stack only — not to another
 // project's DB on the shared dockfin network (which caused Planka 404s).
-func ensureExternalNetwork(doc map[string]any, network string) {
+func ensureExternalNetwork(doc map[string]any, network, proxyService string) {
 	if network == "" {
 		return
 	}
@@ -837,7 +1181,7 @@ func ensureExternalNetwork(doc map[string]any, network string) {
 		return
 	}
 
-	proxySvc := pickProxyService(services)
+	proxySvc := resolveTargetService(services, proxyService)
 
 	for name, svcAny := range services {
 		svc, ok := svcAny.(map[string]any)
@@ -845,6 +1189,23 @@ func ensureExternalNetwork(doc map[string]any, network string) {
 			continue
 		}
 		if _, has := svc["network_mode"]; has {
+			continue
+		}
+		// Map form carries aliases / ipv4_address / interface_name;
+		// flattening it to a list silently dropped them.
+		if nets, ok := svc["networks"].(map[string]any); ok {
+			if _, has := nets["default"]; !has {
+				nets["default"] = nil
+			}
+			if name == proxySvc {
+				if _, has := nets[network]; !has {
+					nets[network] = nil
+				}
+			} else {
+				delete(nets, network)
+			}
+			svc["networks"] = nets
+			services[name] = svc
 			continue
 		}
 		nets := normalizeNetworkList(svc["networks"])
@@ -977,19 +1338,17 @@ func portMappingTarget(item any) string {
 		if s == "" {
 			return ""
 		}
-		// Drop protocol suffix: 80/tcp, 8080:80/udp
+		// Keep a non-TCP protocol suffix for expose (53/udp is not 53/tcp);
+		// /tcp is the default and is dropped.
+		proto := ""
 		if i := strings.IndexByte(s, '/'); i >= 0 {
+			if p := strings.ToLower(strings.TrimSpace(s[i+1:])); p == "udp" || p == "sctp" {
+				proto = "/" + p
+			}
 			s = s[:i]
 		}
 		parts := strings.Split(s, ":")
-		switch len(parts) {
-		case 1:
-			return strings.TrimSpace(parts[0])
-		case 2, 3:
-			return strings.TrimSpace(parts[len(parts)-1])
-		default:
-			return strings.TrimSpace(parts[len(parts)-1])
-		}
+		return strings.TrimSpace(parts[len(parts)-1]) + proto
 	case int:
 		if v > 0 {
 			return fmt.Sprintf("%d", v)
@@ -1004,7 +1363,15 @@ func portMappingTarget(item any) string {
 		}
 	case map[string]any:
 		if t, ok := v["target"]; ok {
-			return portMappingTarget(t)
+			target := portMappingTarget(t)
+			if target != "" && !strings.Contains(target, "/") {
+				if p, _ := v["protocol"].(string); p != "" {
+					if p = strings.ToLower(strings.TrimSpace(p)); p == "udp" || p == "sctp" {
+						target += "/" + p
+					}
+				}
+			}
+			return target
 		}
 	}
 	return ""
@@ -1067,15 +1434,7 @@ func injectProxyLabels(doc map[string]any, opts PrepareOpts) {
 	}
 	router = sanitizeRouter(router)
 
-	target := ""
-	if name := strings.TrimSpace(opts.ProxyService); name != "" {
-		if _, ok := services[name]; ok {
-			target = name
-		}
-	}
-	if target == "" {
-		target = pickProxyService(services)
-	}
+	target := resolveTargetService(services, opts.ProxyService)
 	if target == "" {
 		return
 	}
@@ -1112,8 +1471,12 @@ func injectProxyLabels(doc map[string]any, opts PrepareOpts) {
 		labels[fmt.Sprintf("traefik.http.routers.%s.rule", router)] = rule
 		labels[fmt.Sprintf("traefik.http.routers.%s.entrypoints", router)] = "http"
 	}
+	// A network_mode service is not attached to the proxy network;
+	// pointing Traefik at it would make the router unroutable.
 	if opts.Network != "" {
-		labels["traefik.docker.network"] = opts.Network
+		if _, hasMode := svc["network_mode"]; !hasMode {
+			labels["traefik.docker.network"] = opts.Network
+		}
 	}
 	if users := strings.TrimSpace(opts.BasicAuthUsers); users != "" {
 		mw := router + "-basicauth"
@@ -1169,7 +1532,7 @@ func injectProxyLabels(doc map[string]any, opts PrepareOpts) {
 		i := strings.IndexByte(raw, '=')
 		k := strings.TrimSpace(raw[:i])
 		v := strings.TrimSpace(raw[i+1:])
-		if k != "" {
+		if k != "" && extraLabelAllowed(k, router) {
 			labels[k] = v
 		}
 	}
@@ -1189,7 +1552,7 @@ func injectGPU(doc map[string]any, opts PrepareOpts) {
 	if services == nil || len(services) == 0 {
 		return
 	}
-	target := pickProxyService(services)
+	target := resolveTargetService(services, opts.ProxyService)
 	if target == "" {
 		return
 	}
@@ -1273,7 +1636,7 @@ func injectSwarmDeploy(doc map[string]any, opts PrepareOpts) {
 	if services == nil || len(services) == 0 {
 		return
 	}
-	target := pickProxyService(services)
+	target := resolveTargetService(services, opts.ProxyService)
 	if target == "" {
 		return
 	}
@@ -1344,12 +1707,41 @@ func pickProxyService(services map[string]any) string {
 	return names[0]
 }
 
+// extraLabelAllowed filters caller-supplied custom labels. They may add
+// plain labels and define http middlewares, but may not define routers or
+// services (that claims hostnames on the shared Traefik), toggle
+// traefik.enable / docker.network, or redefine Dockfin's own generated
+// middlewares (redirect, basicauth, www, noindex) for this router.
+func extraLabelAllowed(key, router string) bool {
+	if !strings.HasPrefix(key, "traefik.") {
+		return true
+	}
+	if strings.HasPrefix(key, "traefik.http.middlewares.") {
+		rest := strings.TrimPrefix(key, "traefik.http.middlewares.")
+		name := rest
+		if i := strings.IndexByte(rest, '.'); i >= 0 {
+			name = rest[:i]
+		}
+		for _, suffix := range []string{"-redirect", "-basicauth", "-to-www", "-to-non-www", "-noindex"} {
+			if name == router+suffix {
+				return false
+			}
+		}
+		return true
+	}
+	return reTraefikEntrypointsLabel.MatchString(key)
+}
+
 func mergeLabels(svc map[string]any, add map[string]string) {
 	existing := map[string]string{}
 	switch cur := svc["labels"].(type) {
 	case map[string]any:
 		for k, v := range cur {
-			existing[k] = fmt.Sprint(v)
+			if v == nil {
+				existing[k] = ""
+			} else {
+				existing[k] = fmt.Sprint(v)
+			}
 		}
 	case []any:
 		for _, item := range cur {
@@ -1387,7 +1779,10 @@ func sanitizeRouter(s string) string {
 		return "svc"
 	}
 	if len(out) > 48 {
-		out = out[:48]
+		// Keep a hash of the full name so two long names sharing a
+		// 48-char prefix do not collide on one Traefik router.
+		sum := sha256.Sum256([]byte(s))
+		out = strings.Trim(out[:39], "-_") + "-" + hex.EncodeToString(sum[:4])
 	}
 	return out
 }
@@ -1437,25 +1832,46 @@ func FormatEnvFile(env map[string]string) string {
 }
 
 func passwordMagicLength(key string) int {
-	rest := strings.TrimPrefix(key, "SERVICE_PASSWORD_")
-	switch {
-	case rest == "64" || strings.HasPrefix(rest, "64_"):
-		return 64
-	case rest == "32" || strings.HasPrefix(rest, "32_"):
-		return 32
-	default:
-		return 24
+	return magicLength(key, "SERVICE_PASSWORD_", 24)
+}
+
+// magicLength reads the Coolify length segment: SERVICE_PASSWORD_64_X is
+// 64 chars, SERVICE_HEX_32_X is 32. A numeric segment outside 16..128 is
+// treated as part of the name (SERVICE_PASSWORD_1_APP is not a 1-char
+// password) and the default length is used.
+func magicLength(key, prefix string, def int) int {
+	rest := strings.TrimPrefix(key, prefix)
+	seg := rest
+	if i := strings.IndexByte(rest, '_'); i >= 0 {
+		seg = rest[:i]
 	}
+	if n, err := strconv.Atoi(seg); err == nil && n >= 16 && n <= 128 {
+		return n
+	}
+	return def
+}
+
+// randomBytes fails closed: a known fallback secret must never be deployed.
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("crypto/rand unavailable: %v", err))
+	}
+	return b
 }
 
 func randomAlnum(n int) string {
 	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return strings.Repeat("x", n)
+	// Rejection sampling: 256 % 62 != 0, so plain modulo would bias the
+	// first 8 alphabet characters.
+	const limit = 256 - 256%len(alphabet)
+	out := make([]byte, 0, n)
+	for len(out) < n {
+		for _, b := range randomBytes(n - len(out)) {
+			if int(b) < limit {
+				out = append(out, alphabet[int(b)%len(alphabet)])
+			}
+		}
 	}
-	for i := range b {
-		b[i] = alphabet[int(b[i])%len(alphabet)]
-	}
-	return string(b)
+	return string(out)
 }

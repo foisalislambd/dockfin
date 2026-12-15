@@ -12,6 +12,9 @@ import (
 
 // AppVolumeArchivePath returns the remote tar.gz path for an application volume backup.
 func AppVolumeArchivePath(appID, filename string) string {
+	if !SafeFilename(appID) || !SafeFilename(filename) {
+		return "/data/dockfin/backups/applications/invalid/invalid"
+	}
 	return "/data/dockfin/backups/applications/" + appID + "/" + filename
 }
 
@@ -21,7 +24,8 @@ func DefaultAppBackupFilename(appID string) string {
 	if len(short) > 8 {
 		short = short[:8]
 	}
-	return fmt.Sprintf("app-%s-%s.tar.gz", short, time.Now().UTC().Format("20060102-150405"))
+	now := time.Now().UTC()
+	return fmt.Sprintf("app-%s-%s-%d.tar.gz", short, now.Format("20060102-150405"), now.UnixNano()%1_000_000)
 }
 
 // TarHostPaths creates a gzipped tar of one or more host directories/files on the remote server.
@@ -30,6 +34,9 @@ func TarHostPaths(client *ssh.Client, outPath string, paths []string) error {
 		return fmt.Errorf("no paths to archive")
 	}
 	dir := filepath.ToSlash(filepath.Dir(outPath))
+	if !underBackupsDir(dir) || !safeDumpLeaf(filepathBase(outPath)) {
+		return fmt.Errorf("invalid archive path")
+	}
 	var rel []string
 	for _, p := range paths {
 		p = strings.TrimSpace(p)
@@ -40,16 +47,24 @@ func TarHostPaths(client *ssh.Client, outPath string, paths []string) error {
 		if p == "" {
 			continue
 		}
+		// A ".." segment would let a volume name escape its own directory
+		// and pack another tenant's (or the host's) files into this backup.
+		for _, seg := range strings.Split(p, "/") {
+			if seg == ".." {
+				return fmt.Errorf("invalid archive source path")
+			}
+		}
 		rel = append(rel, shellQuote(p))
 	}
 	if len(rel) == 0 {
 		return fmt.Errorf("no paths to archive")
 	}
 	cmd := fmt.Sprintf(
-		`mkdir -p %s && tar czf %s -C / %s`,
+		`umask 077 && mkdir -p %s && tar czf %s -C / %s && chmod 600 %s`,
 		shellQuote(dir),
 		shellQuote(outPath),
 		strings.Join(rel, " "),
+		shellQuote(outPath),
 	)
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
@@ -59,21 +74,60 @@ func TarHostPaths(client *ssh.Client, outPath string, paths []string) error {
 }
 
 // TarNamedDockerVolume archives a named Docker volume via a temporary alpine container.
-func TarNamedDockerVolume(client *ssh.Client, volumeName, outPath string) error {
+func tarNamedDockerVolumeCmd(volumeName, outPath string) (string, error) {
+	// A volume name containing "/" or ":" turns -v into an arbitrary host
+	// bind mount (e.g. volumeName="/etc" would archive the host /etc).
+	if !validDockerVolumeName(volumeName) {
+		return "", fmt.Errorf("invalid volume name")
+	}
 	dir := filepath.ToSlash(filepath.Dir(outPath))
 	base := filepath.Base(outPath)
-	cmd := fmt.Sprintf(
-		`mkdir -p %s && docker run --rm -v %s:/data:ro -v %s:/backup alpine:3.21 tar czf /backup/%s -C /data .`,
+	if !underBackupsDir(dir) || !safeDumpLeaf(base) {
+		return "", fmt.Errorf("invalid archive path")
+	}
+	return fmt.Sprintf(
+		`umask 077 && mkdir -p %s && docker run --rm -v %s:/data:ro -v %s:/backup alpine:3.21 tar czf /backup/%s -C /data . && chmod 600 %s`,
 		shellQuote(dir),
 		shellQuote(volumeName),
 		shellQuote(dir),
 		shellQuote(base),
-	)
+		shellQuote(outPath),
+	), nil
+}
+
+func validDockerVolumeName(name string) bool {
+	if name == "" || len(name) > 255 {
+		return false
+	}
+	for i, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '_' || r == '.' || r == '-'
+		if !ok || (i == 0 && (r == '.' || r == '-')) {
+			return false
+		}
+	}
+	return !strings.Contains(name, "..")
+}
+
+func TarNamedDockerVolume(client *ssh.Client, volumeName, outPath string) error {
+	cmd, err := tarNamedDockerVolumeCmd(volumeName, outPath)
+	if err != nil {
+		return err
+	}
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
 		return fmt.Errorf("volume tar: %v %s", err, errOut)
 	}
 	return nil
+}
+
+func untarHostPathsCmd(archivePath string) string {
+	q := shellQuote(archivePath)
+	// Refuse absolute or ".." entries before extracting onto the host root,
+	// so a crafted archive cannot write outside its own volume paths.
+	return fmt.Sprintf(
+		`test -f %s && tar tzf %s >/dev/null && ! tar tzf %s | grep -Eq '(^/|(^|/)\.\.(/|$))' && tar xzf %s -C /`,
+		q, q, q, q)
 }
 
 // UntarHostPaths extracts a gzipped tar created by TarHostPaths onto the remote host (/).
@@ -82,7 +136,10 @@ func UntarHostPaths(client *ssh.Client, archivePath string) error {
 	if archivePath == "" {
 		return fmt.Errorf("archive path required")
 	}
-	cmd := fmt.Sprintf(`test -f %s && tar xzf %s -C /`, shellQuote(archivePath), shellQuote(archivePath))
+	if !underBackupsDir(filepathDir(archivePath)) || !safeDumpLeaf(filepathBase(archivePath)) {
+		return fmt.Errorf("invalid archive path")
+	}
+	cmd := untarHostPathsCmd(archivePath)
 	_, errOut, err := sshx.Run(client, cmd)
 	if err != nil {
 		return fmt.Errorf("untar: %v %s", err, errOut)
@@ -95,6 +152,9 @@ func ListDockerImages(client *ssh.Client, prefix string) ([]string, error) {
 	prefix = strings.TrimSpace(prefix)
 	if prefix == "" {
 		return nil, fmt.Errorf("prefix required")
+	}
+	if strings.HasPrefix(prefix, "-") {
+		return nil, fmt.Errorf("invalid image prefix")
 	}
 	cmd := fmt.Sprintf(
 		`docker images --format '{{.Repository}}:{{.Tag}}' %s 2>/dev/null | head -n 50`,
@@ -120,6 +180,9 @@ func ListDockerImages(client *ssh.Client, prefix string) ([]string, error) {
 func EnforceAppBackupRetention(client *ssh.Client, appID string, keepCount int) error {
 	if keepCount <= 0 || client == nil || appID == "" {
 		return nil
+	}
+	if !SafeFilename(appID) {
+		return fmt.Errorf("invalid application id")
 	}
 	dir := "/data/dockfin/backups/applications/" + appID
 	cmd := fmt.Sprintf(
@@ -147,6 +210,9 @@ func FilterExistingPaths(client *ssh.Client, paths []string) []string {
 
 // ServiceVolumeArchivePath returns the remote tar.gz path for a one-click service backup.
 func ServiceVolumeArchivePath(serviceID, filename string) string {
+	if !SafeFilename(serviceID) || !SafeFilename(filename) {
+		return "/data/dockfin/backups/services/invalid/invalid"
+	}
 	return "/data/dockfin/backups/services/" + serviceID + "/" + filename
 }
 
@@ -156,7 +222,8 @@ func DefaultServiceBackupFilename(serviceID string) string {
 	if len(short) > 8 {
 		short = short[:8]
 	}
-	return fmt.Sprintf("svc-%s-%s.tar.gz", short, time.Now().UTC().Format("20060102-150405"))
+	now := time.Now().UTC()
+	return fmt.Sprintf("svc-%s-%s-%d.tar.gz", short, now.Format("20060102-150405"), now.UnixNano()%1_000_000)
 }
 
 // EnforceServiceBackupRetention keeps the newest keepCount archives under
@@ -164,6 +231,9 @@ func DefaultServiceBackupFilename(serviceID string) string {
 func EnforceServiceBackupRetention(client *ssh.Client, serviceID string, keepCount int) error {
 	if keepCount <= 0 || client == nil || serviceID == "" {
 		return nil
+	}
+	if !SafeFilename(serviceID) {
+		return fmt.Errorf("invalid service id")
 	}
 	dir := "/data/dockfin/backups/services/" + serviceID
 	cmd := fmt.Sprintf(

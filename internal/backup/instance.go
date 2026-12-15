@@ -18,11 +18,14 @@ func ParseDatabaseURL(raw string) (user, password, dbName string, err error) {
 		return "", "", "", err
 	}
 	user = "dockfin"
-	if u.User != nil {
+	if u.User != nil && u.User.Username() != "" {
 		user = u.User.Username()
 		password, _ = u.User.Password()
 	}
 	dbName = strings.TrimPrefix(u.Path, "/")
+	if i := strings.Index(dbName, "/"); i >= 0 {
+		dbName = dbName[:i]
+	}
 	if dbName == "" {
 		dbName = "dockfin"
 	}
@@ -86,6 +89,12 @@ func DumpInstanceLocal(dataDir, container, user, password, dbName, filename stri
 	if filename == "" {
 		filename = InstanceDumpFilename()
 	}
+	// Same rule as restore: a crafted filename must not write the dump
+	// (full database contents) outside the instance backup directory.
+	if strings.Contains(filename, "/") || strings.Contains(filename, "..") ||
+		!strings.HasPrefix(filename, "pg-dump-dockfin-") || !strings.HasSuffix(filename, ".sql") {
+		return "", 0, fmt.Errorf("invalid dump filename")
+	}
 	dir := InstanceDumpDir(dataDir)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", 0, err
@@ -94,7 +103,8 @@ func DumpInstanceLocal(dataDir, container, user, password, dbName, filename stri
 
 	cmd := exec.Command("docker", "exec", "-e", "PGPASSWORD="+password, container,
 		"pg_dump", "-U", user, "--no-owner", "--no-acl", dbName)
-	f, err := os.Create(absPath)
+	// 0600: the dump contains every tenant's data; never world-readable.
+	f, err := os.OpenFile(absPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", 0, err
 	}
@@ -107,9 +117,14 @@ func DumpInstanceLocal(dataDir, container, user, password, dbName, filename stri
 		_ = os.Remove(absPath)
 		return "", 0, fmt.Errorf("pg_dump: %v %s", runErr, strings.TrimSpace(stderr.String()))
 	}
+	_ = os.Chmod(absPath, 0o600)
 	fi, err := os.Stat(absPath)
 	if err != nil {
-		return absPath, 0, nil
+		return "", 0, fmt.Errorf("stat dump: %w", err)
+	}
+	if fi.Size() == 0 {
+		_ = os.Remove(absPath)
+		return "", 0, fmt.Errorf("pg_dump produced an empty dump")
 	}
 	return absPath, fi.Size(), nil
 }
@@ -125,7 +140,7 @@ func RestoreInstanceLocal(dataDir, container, user, password, dbName, filename s
 	if dbName == "" {
 		dbName = "dockfin"
 	}
-	if filename == "" || strings.Contains(filename, "/") || strings.Contains(filename, "..") {
+	if filename == "" || strings.ContainsAny(filename, "/\\") || strings.Contains(filename, "..") {
 		return fmt.Errorf("invalid filename")
 	}
 	if !strings.HasPrefix(filename, "pg-dump-dockfin-") || !strings.HasSuffix(filename, ".sql") {
@@ -196,7 +211,7 @@ func EnforceLocalRetention(dataDir string, keepCount int) error {
 	}
 	var files []fileInfo
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasPrefix(e.Name(), "pg-dump-dockfin-") {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "pg-dump-dockfin-") || !strings.HasSuffix(e.Name(), ".sql") {
 			continue
 		}
 		info, err := e.Info()
@@ -205,9 +220,19 @@ func EnforceLocalRetention(dataDir string, keepCount int) error {
 		}
 		files = append(files, fileInfo{name: e.Name(), mod: info.ModTime()})
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
+	// Newest first; name (which embeds the timestamp) breaks mtime ties so
+	// retention never deletes an arbitrary same-mtime dump.
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].mod.Equal(files[j].mod) {
+			return files[i].mod.After(files[j].mod)
+		}
+		return files[i].name > files[j].name
+	})
+	var firstErr error
 	for i := keepCount; i < len(files); i++ {
-		_ = os.Remove(filepath.Join(dir, files[i].name))
+		if err := os.Remove(filepath.Join(dir, files[i].name)); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return firstErr
 }

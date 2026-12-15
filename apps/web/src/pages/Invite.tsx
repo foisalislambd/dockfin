@@ -19,7 +19,19 @@ function inviteToken() {
 export function InvitePage() {
   const nav = useNavigate()
   const { user, loading, refresh } = useAuth()
-  const token = inviteToken()
+  const [token] = useState(inviteToken)
+  useEffect(() => {
+    // Keep the invite token out of browser history / referrers after reading it.
+    try {
+      const url = new URL(window.location.href)
+      if (url.searchParams.has('token')) {
+        url.searchParams.delete('token')
+        window.history.replaceState(null, '', url)
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -36,7 +48,7 @@ export function InvitePage() {
 
   const onAccept = async (e: FormEvent) => {
     e.preventDefault()
-    if (!token) return
+    if (busy || !token) return
     setBusy(true)
     setError('')
     try {
@@ -90,6 +102,11 @@ export function InvitePage() {
             </p>
           </div>
         )}
+        {user && preview.data?.invitation && user.email.toLowerCase() !== preview.data.invitation.email.toLowerCase() ? (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200" role="alert">
+            You are signed in as {user.email}, but this invitation is for {preview.data.invitation.email}.
+          </p>
+        ) : null}
         {error && <p className="text-sm text-error-500">{error}</p>}
         {loading ? (
           preview.isLoading ? null : <PanelSkeleton rows={1} showHeader={false} />

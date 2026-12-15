@@ -30,12 +30,14 @@ func readCPU() (used, total uint64) {
 	if len(fields) < 5 || fields[0] != "cpu" {
 		return 0, 0
 	}
-	user, _ := strconv.ParseUint(fields[1], 10, 64)
-	nice, _ := strconv.ParseUint(fields[2], 10, 64)
-	system, _ := strconv.ParseUint(fields[3], 10, 64)
-	idle, _ := strconv.ParseUint(fields[4], 10, 64)
-	used = user + nice + system
-	total = used + idle
+	// user nice system idle iowait irq softirq steal [guest guest_nice]
+	// guest time is already counted inside user/nice, so stop at steal.
+	var vals [8]uint64
+	for i := 0; i < 8 && i+1 < len(fields); i++ {
+		vals[i], _ = strconv.ParseUint(fields[i+1], 10, 64)
+		total += vals[i]
+	}
+	used = total - vals[3] - vals[4] // minus idle and iowait
 	return
 }
 
@@ -51,6 +53,9 @@ func readMem() (total, used int64) {
 			continue
 		}
 		n, _ := strconv.ParseInt(fields[1], 10, 64)
+		if n < 0 {
+			continue
+		}
 		n *= 1024
 		switch fields[0] {
 		case "MemTotal:":

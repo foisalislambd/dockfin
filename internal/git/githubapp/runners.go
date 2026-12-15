@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // RunnerGroup is the organization runner group Dockfin registers runners in.
@@ -192,8 +191,9 @@ func (a *App) orgJSON(method, installationID, path string, payload []byte) ([]by
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	// httpClient carries the redirect credential-stripping policy; do not
+	// rebuild a bare client from its transport.
 	client := a.httpClient()
-	client = &http.Client{Timeout: 30 * time.Second, Transport: client.Transport}
 	if a.HTTP != nil && a.HTTP.Timeout > 0 {
 		client.Timeout = a.HTTP.Timeout
 	}

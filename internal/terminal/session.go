@@ -19,6 +19,9 @@ type Session struct {
 }
 
 func Start(client *ssh.Client, command string) (*Session, error) {
+	if client == nil {
+		return nil, fmt.Errorf("ssh client is nil")
+	}
 	sess, err := client.NewSession()
 	if err != nil {
 		return nil, err
@@ -60,6 +63,9 @@ func Start(client *ssh.Client, command string) (*Session, error) {
 }
 
 func (s *Session) Close() error {
+	if s == nil || s.SSH == nil {
+		return nil
+	}
 	return s.SSH.Close()
 }
 

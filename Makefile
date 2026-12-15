@@ -1,4 +1,11 @@
-.PHONY: dev api web migrate tidy test build
+.PHONY: dev api web migrate tidy test build compose-up
+
+# .exe only on Windows; a Linux/macOS build named *.exe confuses tooling.
+ifeq ($(OS),Windows_NT)
+EXE := .exe
+else
+EXE :=
+endif
 
 dev:
 	@echo "Start postgres (compose) then: make migrate && make api (and make web in another terminal)"
@@ -16,9 +23,9 @@ web:
 	cd apps/web && npm run dev
 
 build:
-	go build -o bin/dockfin.exe ./cmd/dockfin
-	go build -o bin/dfin.exe ./cmd/dfin
-	go build -o bin/dockfin-sentinel.exe ./cmd/dockfin-sentinel
+	go build -o bin/dockfin$(EXE) ./cmd/dockfin
+	go build -o bin/dfin$(EXE) ./cmd/dfin
+	go build -o bin/dockfin-sentinel$(EXE) ./cmd/dockfin-sentinel
 
 test:
 	go test ./...

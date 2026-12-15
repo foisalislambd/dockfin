@@ -2,7 +2,6 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useMemo,
   useState,
   type ReactNode,
@@ -33,7 +32,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const push = useCallback((message: string, kind: ToastKind = 'info') => {
     const id = nextId++
-    setItems((prev) => [...prev, { id, message, kind }])
+    setItems((prev) => [...prev.slice(-4), { id, message, kind }])
     const ms = kind === 'warning' || kind === 'error' ? 6000 : 3500
     window.setTimeout(() => {
       setItems((prev) => prev.filter((t) => t.id !== id))
@@ -61,8 +60,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           {items.map((t) => (
             <div
               key={t.id}
-              role="status"
-              className={`pointer-events-auto rounded-lg border px-3 py-2 text-sm shadow-lg backdrop-blur ${
+              role={t.kind === 'error' ? 'alert' : 'status'}
+              className={`pointer-events-auto flex items-start gap-2 rounded-lg border px-3 py-2 text-sm break-words shadow-lg backdrop-blur ${
                 t.kind === 'success'
                   ? 'border-success-500/30 bg-white/95 text-success-700 dark:bg-gray-900/95 dark:text-success-400'
                   : t.kind === 'error'
@@ -72,7 +71,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                       : 'border-gray-200 bg-white/95 text-gray-800 dark:border-gray-700 dark:bg-gray-900/95 dark:text-gray-100'
               }`}
             >
-              {t.message}
+              <span className="min-w-0 flex-1">{t.message}</span>
+              <button
+                type="button"
+                aria-label="Dismiss"
+                className="shrink-0 rounded px-1 text-current opacity-60 hover:opacity-100"
+                onClick={() => setItems((prev) => prev.filter((x) => x.id !== t.id))}
+              >
+                ✕
+              </button>
             </div>
           ))}
         </div>,
@@ -94,6 +101,3 @@ export function useToast(): ToastAPI {
   }
   return ctx
 }
-
-// Silence unused import warning if tree-shaken oddly in some builds.
-void useEffect

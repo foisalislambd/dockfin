@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -258,8 +260,18 @@ func (a *API) handleCreateServiceDomain(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
+	if !a.checkDomainClaim(w, r, in.Host, "service", id) {
+		return
+	}
+	// Claim the service's aggregate hosts (existing domains + new host)
+	// atomically before writing; syncDomainsOntoService then publishes
+	// the same set as the service FQDN.
+	if !a.claimServiceDomainHosts(w, r, teamID, id, uuid.Nil, in.Host) {
+		return
+	}
 	created, err := a.Store.CreateServiceDomain(r.Context(), teamID, id, in)
 	if err != nil {
+		_ = a.claimServiceDomainHostsErr(r.Context(), teamID, id, uuid.Nil, "")
 		mapStoreErr(w, err)
 		return
 	}
@@ -306,8 +318,15 @@ func (a *API) handlePatchServiceDomain(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
+	if !a.checkDomainClaim(w, r, in.Host, "service_domain", domainID) {
+		return
+	}
+	if !a.claimServiceDomainHosts(w, r, teamID, id, domainID, in.Host) {
+		return
+	}
 	updated, err := a.Store.UpdateServiceDomain(r.Context(), teamID, id, domainID, in)
 	if err != nil {
+		_ = a.claimServiceDomainHostsErr(r.Context(), teamID, id, uuid.Nil, "")
 		mapStoreErr(w, err)
 		return
 	}
@@ -331,6 +350,42 @@ func (a *API) handleDeleteServiceDomain(w http.ResponseWriter, r *http.Request) 
 		mapStoreErr(w, err)
 		return
 	}
+	// Re-claim the remaining aggregate so the removed host is released.
+	_ = a.claimServiceDomainHostsErr(r.Context(), teamID, id, uuid.Nil, "")
 	warnings := a.syncDomainsOntoService(r, teamID, id)
 	writeJSON(w, http.StatusOK, attachDNSWarnings(map[string]string{"status": "deleted"}, warnings))
+}
+
+// claimServiceDomainHostsErr claims, under the service, every host in its
+// service_domains rows (excluding excludeDomainID, the row being replaced)
+// plus extraHost. The service aggregate is the claim owner because
+// syncDomainsOntoService publishes exactly these hosts as services.fqdn;
+// claiming per-row would conflict with the service's own claim.
+func (a *API) claimServiceDomainHostsErr(ctx context.Context, teamID, serviceID, excludeDomainID uuid.UUID, extraHost string) error {
+	list, err := a.Store.ListServiceDomains(ctx, teamID, serviceID)
+	if err != nil {
+		return err
+	}
+	hosts := make([]string, 0, len(list)+1)
+	for _, d := range list {
+		if d.ID != excludeDomainID {
+			hosts = append(hosts, d.Host)
+		}
+	}
+	if extraHost != "" {
+		hosts = append(hosts, extraHost)
+	}
+	return a.claimDomainsErr(ctx, teamID, "service", serviceID, strings.Join(hosts, ","))
+}
+
+func (a *API) claimServiceDomainHosts(w http.ResponseWriter, r *http.Request, teamID, serviceID, excludeDomainID uuid.UUID, extraHost string) bool {
+	if err := a.claimServiceDomainHostsErr(r.Context(), teamID, serviceID, excludeDomainID, extraHost); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, errDomainClaimed.Error())
+		} else {
+			mapStoreErr(w, err)
+		}
+		return false
+	}
+	return true
 }

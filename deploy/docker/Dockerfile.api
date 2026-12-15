@@ -8,14 +8,15 @@ RUN npm ci
 COPY apps/web/ ./
 RUN npm run build
 
-FROM golang:1.26.11-alpine AS build
+FROM golang:1.26.12-alpine AS build
+ENV GOTOOLCHAIN=local CGO_ENABLED=0
 WORKDIR /src
 RUN apk add --no-cache git ca-certificates
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build \
+RUN go build -trimpath \
   -ldflags="-s -w -X github.com/dockfin/dockfin/internal/version.Version=${VERSION}" \
   -o /out/dockfin ./cmd/dockfin
 
@@ -33,5 +34,8 @@ ENV DOCKFIN_TEMPLATES_DIR=/app/templates \
     DOCKFIN_HTTP_ADDR=:8000
 EXPOSE 8000
 VOLUME ["/data"]
+# BusyBox wget ships with alpine; /health needs no auth.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:8000/health || exit 1
 ENTRYPOINT ["dockfin"]
 CMD ["serve"]

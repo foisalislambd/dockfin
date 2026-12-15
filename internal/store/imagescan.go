@@ -60,8 +60,23 @@ func (s *Store) SetImageScanPolicy(ctx context.Context, enabled bool, gate strin
 }
 
 func (s *Store) InsertImageScan(ctx context.Context, scan ImageScan) (*ImageScan, error) {
-	if len(scan.Findings) == 0 {
+	if err := verifyResourceOwned(ctx, s.Pool, scan.TeamID, scan.ResourceType, scan.ResourceID); err != nil {
+		return nil, err
+	}
+	if scan.ServerID != nil {
+		if err := verifyOwned(ctx, s.Pool, "servers", scan.TeamID, *scan.ServerID); err != nil {
+			return nil, err
+		}
+	}
+	if len(scan.Findings) == 0 || len(scan.Findings) > 1<<20 || !json.Valid(scan.Findings) {
 		scan.Findings = []byte("[]")
+	}
+	scan.Error = redactTruncate(scan.Error, 2000)
+	scan.ImageRef = truncate(scan.ImageRef, 512)
+	for _, n := range []*int{&scan.Critical, &scan.High, &scan.Medium, &scan.Low, &scan.Unknown} {
+		if *n < 0 {
+			*n = 0
+		}
 	}
 	if scan.Status == "" {
 		scan.Status = "completed"
@@ -144,7 +159,7 @@ func scanImageRows(rows pgx.Rows) ([]ImageScan, error) {
 }
 
 func (s *Store) SetImageScanCandidates(ctx context.Context, teamID, id uuid.UUID, candidates []byte) error {
-	if len(candidates) == 0 {
+	if len(candidates) == 0 || len(candidates) > 1<<20 || !json.Valid(candidates) {
 		candidates = []byte("{}")
 	}
 	tag, err := s.Pool.Exec(ctx, `UPDATE image_scans SET candidates=$3 WHERE team_id=$1 AND id=$2`, teamID, id, candidates)
@@ -195,6 +210,11 @@ func (s *Store) ImageScanIgnores(ctx context.Context, teamID uuid.UUID) (map[str
 }
 
 func (s *Store) IgnoreImageVuln(ctx context.Context, teamID uuid.UUID, vulnID, reason string) error {
+	vulnID = truncate(vulnID, 128)
+	reason = truncate(reason, 500)
+	if vulnID == "" {
+		return errors.New("vuln_id required")
+	}
 	_, err := s.Pool.Exec(ctx, `
 		INSERT INTO image_scan_ignores (team_id, vuln_id, reason)
 		VALUES ($1,$2,$3)

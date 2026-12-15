@@ -10,6 +10,7 @@ import { FormPageSkeleton, Skeleton } from '../components/ui/Skeleton'
 import { useCatalogWindow } from '../hooks/use-catalog-window'
 import { api, fetchAllEnvironments, LAST_ENV_KEY } from '../lib/api'
 import { filterServiceTemplates } from '../lib/new-resource-catalog'
+import { storageGet, storageSet } from '../lib/storage'
 
 const EMPTY_COMPOSE = `services:
   app:
@@ -43,7 +44,7 @@ export function CreateServicePage() {
   })
 
   useEffect(() => {
-    const saved = prefillEnv || localStorage.getItem(LAST_ENV_KEY) || ''
+    const saved = prefillEnv || storageGet(LAST_ENV_KEY) || ''
     const list = envs.data || []
     const pick = (saved && list.find((e) => e.id === saved)?.id) || list[0]?.id || ''
     const firstTpl = templates.data?.templates?.[0]?.type || ''
@@ -93,7 +94,7 @@ export function CreateServicePage() {
       )
     },
     onSuccess: (svc) => {
-      if (form.environment_id) localStorage.setItem(LAST_ENV_KEY, form.environment_id)
+      if (form.environment_id) storageSet(LAST_ENV_KEY, form.environment_id)
       void qc.invalidateQueries({ queryKey: ['services'] })
       const envMeta = (envs.data || []).find((e) => e.id === form.environment_id)
       const projectId = envMeta?.project_id || params.projectId

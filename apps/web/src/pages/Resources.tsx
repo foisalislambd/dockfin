@@ -11,6 +11,7 @@ import { Btn } from '../components/ui/Button'
 import { Header } from '../components/ui/Header'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
+import { storageSet } from '../lib/storage'
 
 export function ProjectsPage() {
   const qc = useQueryClient()
@@ -24,7 +25,7 @@ export function ProjectsPage() {
   const create = useMutation({
     mutationFn: () => api.createProject(name, description),
     onSuccess: (data) => {
-      localStorage.setItem(LAST_ENV_KEY, data.environment.id)
+      storageSet(LAST_ENV_KEY, data.environment.id)
       void qc.invalidateQueries({ queryKey: ['projects'] })
       void qc.invalidateQueries({ queryKey: ['all-environments'] })
       setShow(false)
@@ -120,7 +121,7 @@ export function ProjectsPage() {
                   params={projectHref.params}
                   className="flex min-w-0 flex-1 items-center gap-4"
                   onClick={() => {
-                    if (singleEnvId) localStorage.setItem(LAST_ENV_KEY, singleEnvId)
+                    if (singleEnvId) storageSet(LAST_ENV_KEY, singleEnvId)
                   }}
                 >
                   <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-brand-50 text-brand-600 dark:bg-brand-500/15 dark:text-brand-400">
@@ -149,7 +150,7 @@ export function ProjectsPage() {
                       to="/projects/$projectId/environments/$envId/new"
                       params={{ projectId: p.id, envId: singleEnvId }}
                       className="hidden text-sm font-medium text-brand-600 sm:inline dark:text-brand-400"
-                      onClick={() => localStorage.setItem(LAST_ENV_KEY, singleEnvId)}
+                      onClick={() => storageSet(LAST_ENV_KEY, singleEnvId)}
                     >
                       Add resource
                     </Link>

@@ -38,7 +38,7 @@ sudo bash scripts/vps-oneclick-test.sh
 ### C) Clone from Git
 
 ```bash
-git clone https://github.com/YOUR_USER/dockfin.git /opt/dockfin
+git clone https://github.com/foisalislambd/dockfin.git /opt/dockfin
 cd /opt/dockfin
 sudo bash scripts/vps-oneclick-test.sh
 ```
@@ -46,7 +46,7 @@ sudo bash scripts/vps-oneclick-test.sh
 Or set a clone URL if the source is missing:
 
 ```bash
-sudo DOCKFIN_GIT_URL=https://github.com/YOUR_USER/dockfin.git \
+sudo DOCKFIN_GIT_URL=https://github.com/foisalislambd/dockfin.git \
   bash scripts/vps-oneclick-test.sh
 ```
 
@@ -70,7 +70,7 @@ sudo SKIP_DEPLOY=1 bash scripts/vps-oneclick-test.sh
 
 - Report: `/opt/dockfin-smoke/report.txt`
 - API log: `/opt/dockfin-smoke/api.log`
-- Test user/password printed at the end of the script
+- Test user email printed at the end of the script (password and token are not printed)
 - Public VPS IP + URLs are printed, for example:
   - `API (public): http://YOUR_VPS_IP:8000`
   - `Health: http://YOUR_VPS_IP:8000/health`

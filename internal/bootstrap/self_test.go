@@ -53,3 +53,67 @@ func TestAuthorizePublicKeyIdempotent(t *testing.T) {
 	}
 	_ = pub
 }
+
+func TestAuthorizePublicKeyRejectsInjection(t *testing.T) {
+	dir := t.TempDir()
+	_, pub, err := EnsureKeyPair(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := AuthorizePublicKey("root", pub+pub); err == nil {
+		t.Fatal("two keys on one line / multi-line accepted")
+	}
+	if err := AuthorizePublicKey("root", "command=\"id\" "+strings.TrimSpace(pub)); err == nil {
+		t.Fatal("authorized_keys options accepted")
+	}
+	if err := AuthorizePublicKey("root", "not a key"); err == nil {
+		t.Fatal("garbage key accepted")
+	}
+}
+
+func TestEnsureKeyPairPermissionsAndSymlinkRefusal(t *testing.T) {
+	dir := t.TempDir()
+	if _, _, err := EnsureKeyPair(dir); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "ssh", "id_ed25519"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("private key mode %o, want 600", fi.Mode().Perm())
+	}
+	di, err := os.Stat(filepath.Join(dir, "ssh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if di.Mode().Perm() != 0o700 {
+		t.Fatalf("ssh dir mode %o, want 700", di.Mode().Perm())
+	}
+	// Symlinked key path must be refused, not followed.
+	dir2 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir2, "ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir2, "elsewhere")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir2, "ssh", "id_ed25519")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := EnsureKeyPair(dir2); err == nil {
+		t.Fatal("symlinked bootstrap key accepted")
+	}
+	if _, _, err := EnsureKeyPair(""); err == nil {
+		t.Fatal("empty data dir accepted")
+	}
+}
+
+func TestResolvePublicIPRejectsLinkLocal(t *testing.T) {
+	// Override is refused, so it falls through to detection; either way the
+	// link-local/metadata address itself must never come back.
+	if got := ResolvePublicIP("169.254.169.254"); got == "169.254.169.254" {
+		t.Fatal("link-local override accepted")
+	}
+}
