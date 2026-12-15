@@ -86,12 +86,13 @@ func (s *Store) DecryptStringAAD(enc, aad string) (string, error) {
 	return s.decryptStringAAD(enc, aad)
 }
 
-// S3 storage credential AAD contexts. Encrypt (httpapi create) and
-// decrypt (scheduler S3 replica) must agree on these strings.
+// S3StorageAccessKeyAAD is the AAD context for an S3 storage access key.
+// Encrypt (httpapi create) and decrypt (scheduler S3 replica) must agree.
 func S3StorageAccessKeyAAD(id uuid.UUID) string {
 	return "s3-storage:" + id.String() + ":access-key"
 }
 
+// S3StorageSecretKeyAAD is the AAD context for an S3 storage secret key.
 func S3StorageSecretKeyAAD(id uuid.UUID) string {
 	return "s3-storage:" + id.String() + ":secret-key"
 }
