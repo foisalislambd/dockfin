@@ -171,15 +171,15 @@ Reviewed in the new matrix and left as they are: unauthenticated API calls retur
 
 ## Dependency scan
 
-`govulncheck ./...` with Go 1.26.11 reports no vulnerabilities in code this module calls. One advisory remains in a required module that this code does not call.
+`govulncheck ./...` with Go 1.26.12 reports no vulnerabilities in code this module calls. One advisory remains in a required module that this code does not call.
 
 Updated:
 
 - `golang.org/x/crypto` v0.58.0, `golang.org/x/text` v0.43.0, `github.com/go-chi/chi/v5` v5.3.0, `github.com/jackc/pgx/v5` v5.9.2
-- `go.mod` toolchain `go1.26.11`. The API image builds `FROM golang:1.26.11-alpine`. GitHub Actions already uses `go-version: 1.26.x`, which tracks the current 1.26 patch.
+- `go.mod` toolchain `go1.26.12`. The API image builds `FROM golang:1.26.12-alpine`. GitHub Actions already uses `go-version: 1.26.x`, which tracks the current 1.26 patch.
 - Dashboard: Vite 8.3.6, Monaco 0.57.0, and a `dompurify` override at 3.4.17. `npm audit` in `apps/web` and `website` reports 0 vulnerabilities.
 
-The standard library findings (`net/http`, `crypto/tls`, `crypto/x509`, and others) are fixed by Go 1.26.11, including `GO-2026-6859` (HTTP/1 `MaxBytesReader` header race, CVE-2026-97054). Dockfin reads JSON bodies through `MaxBytesReader`. A binary built with 1.26.10 or older is still exposed; release builds must use 1.26.11 or newer.
+The standard library findings (`net/http`, `crypto/tls`, `crypto/x509`, `mime/multipart`, and others) are fixed by Go 1.26.12, including `GO-2026-6859` (HTTP/1 `MaxBytesReader` header race, CVE-2026-97054) and the 1.26.12 set `GO-2026-7037`, `GO-2026-7039`, `GO-2026-7049`, `GO-2026-7051`, `GO-2026-7052` (net/http and mime/multipart CPU/memory issues reachable from the API server). Dockfin reads JSON bodies through `MaxBytesReader`. A binary built with 1.26.11 or older is still exposed; release builds must use 1.26.12 or newer.
 
 `GO-2026-5932` is still recorded against `golang.org/x/crypto`. The fix is only in a commit after v0.58.0, and this code does not call the affected symbol. Dockfin stays on the latest release, v0.58.0.
 

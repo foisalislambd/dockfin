@@ -105,8 +105,8 @@ if [[ "${need_go}" -eq 1 ]]; then
     aarch64|arm64) GO_ARCH=arm64 ;;
     *) fail "unsupported architecture: $(uname -m)" ;;
   esac
-  log "Installing Go 1.26.11..."
-  curl -fsSL "https://go.dev/dl/go1.26.11.linux-${GO_ARCH}.tar.gz" -o /tmp/go.tgz
+  log "Installing Go 1.26.12..."
+  curl -fsSL "https://go.dev/dl/go1.26.12.linux-${GO_ARCH}.tar.gz" -o /tmp/go.tgz
   rm -rf /usr/local/go
   tar -C /usr/local -xzf /tmp/go.tgz
   export PATH="/usr/local/go/bin:${PATH}"
