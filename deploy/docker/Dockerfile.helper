@@ -1,6 +1,6 @@
 # docker:27-cli, multi-arch index digest pinned 2026-12-15.
 # Update deliberately: bump tag + digest together.
-FROM docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c
+FROM docker:29-cli@sha256:7033d6e9290fd5ef08d3844decb87257ec87670a62865d5be57f8fa10bbb3a08
 # Placeholder helper; runs as root only inside throwaway build containers.
 RUN apk add --no-cache git curl bash
 # Railpack is NOT installed here; the deploy pipeline installs the pinned,
