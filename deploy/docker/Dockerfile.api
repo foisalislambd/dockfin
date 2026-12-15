@@ -23,8 +23,9 @@ RUN go build -trimpath \
 FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 # git + openssh: compose auto-detect / local git operations inside the API container
 # docker-cli + compose: control-plane self-update via mounted docker.sock
-# util-linux-misc (setpriv) + su-exec: entrypoint privilege drop
-RUN apk add --no-cache ca-certificates tzdata git openssh-client docker-cli docker-cli-compose util-linux-misc su-exec
+# util-linux (real setpriv; the BusyBox applet lacks --reuid) + su-exec fallback:
+# entrypoint privilege drop
+RUN apk add --no-cache ca-certificates tzdata git openssh-client docker-cli docker-cli-compose util-linux su-exec
 # Panel runs as this unprivileged user. The entrypoint starts as root only
 # to migrate ownership of pre-existing root-owned /data volumes, then drops
 # to 10001 with no capabilities and no-new-privs before exec'ing dockfin.

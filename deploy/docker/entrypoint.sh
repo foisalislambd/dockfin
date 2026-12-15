@@ -78,7 +78,8 @@ if [ -S /var/run/docker.sock ]; then
   esac
 fi
 
-if command -v setpriv >/dev/null 2>&1; then
+# BusyBox setpriv lacks --reuid/--bounding-set; only use the util-linux one.
+if command -v setpriv >/dev/null 2>&1 && setpriv --help 2>&1 | grep -q -- '--reuid'; then
   exec setpriv \
     --reuid="${PANEL_UID}" --regid="${PANEL_GID}" --groups="${groups}" \
     --inh-caps=-all --ambient-caps=-all --bounding-set=-all \
@@ -90,7 +91,7 @@ fi
 # supplementary groups, so docker.sock access then relies on compose
 # group_add. Capabilities are cleared by the kernel on uid change.
 if command -v su-exec >/dev/null 2>&1; then
-  echo "dockfin-entrypoint: WARNING setpriv missing, falling back to su-exec" >&2
+  echo "dockfin-entrypoint: WARNING util-linux setpriv missing, falling back to su-exec" >&2
   exec su-exec "${PANEL_UID}:${PANEL_GID}" "$@"
 fi
 
