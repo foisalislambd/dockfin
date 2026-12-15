@@ -483,7 +483,7 @@ function DatabaseContainerMetrics({ dbId, active }: { dbId: string; active: bool
   return (
     <div className="space-y-3">
       <h3 className="text-sm font-medium text-gray-900 dark:text-white">Container</h3>
-      <div className="panel-card overflow-x-auto">
+      <div className="panel-card overflow-x-auto" tabIndex={0} aria-label="Container stats">
         <table className="w-full text-left text-sm">
           <thead className="bg-gray-50 text-gray-500 dark:bg-white/5 dark:text-gray-400">
             <tr>
@@ -2214,7 +2214,7 @@ export function ServerDetailPage() {
             <div className="border-b border-gray-200 px-4 py-3 dark:border-gray-800">
               <h2 className="text-lg font-semibold tracking-tight text-gray-900 dark:text-white">Images</h2>
             </div>
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto" tabIndex={0} aria-label="Images">
               <table className="w-full min-w-[36rem] text-left text-sm">
                 <thead className="text-xs text-gray-500">
                   <tr>

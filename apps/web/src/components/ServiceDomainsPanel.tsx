@@ -225,7 +225,7 @@ export function ServiceDomainsPanel({
               <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-900 dark:text-white">{unit}</span>
               <span className="text-xs text-gray-500">{list.length} domain{list.length === 1 ? '' : 's'}</span>
             </div>
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto" tabIndex={0} aria-label="Service domains">
               <table className="w-full table-fixed text-left text-[13px]">
                 <thead className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
                   <tr>

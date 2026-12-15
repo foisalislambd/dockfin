@@ -719,7 +719,7 @@ export function GitSourceDetailPage() {
               )}
 
               {gs.installed && tab === 'resources' && (
-                <div className="panel-card overflow-x-auto p-4">
+                <div className="panel-card overflow-x-auto p-4" tabIndex={0} aria-label="Resources using this GitHub App">
                   {apps.isLoading ? (
                     <TableSkeleton rows={3} cols={3} />
                   ) : (apps.data?.applications || []).length === 0 ? (

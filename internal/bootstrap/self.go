@@ -91,7 +91,7 @@ func EnsureKeyPair(dataDir string) (privatePEM, publicAuthorized string, err err
 		return "", "", err
 	}
 	// Tighten a pre-existing directory too; MkdirAll keeps old permissions.
-	_ = os.Chmod(dir, 0o700)
+	_ = os.Chmod(dir, 0o700) // #nosec G302 -- SSH key directory, not a file: 0700 is required for traversal
 	privPath := filepath.Join(dir, keyFileName)
 	pubPath := privPath + ".pub"
 
@@ -169,7 +169,7 @@ func AuthorizePublicKey(sshUser, publicAuthorized string) error {
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		return err
 	}
-	_ = os.Chmod(sshDir, 0o700)
+	_ = os.Chmod(sshDir, 0o700) // #nosec G302 -- .ssh directory, not a file: sshd requires 0700
 	authPath := filepath.Join(sshDir, "authorized_keys")
 	existing, _ := os.ReadFile(authPath)
 	line := strings.TrimSpace(publicAuthorized)

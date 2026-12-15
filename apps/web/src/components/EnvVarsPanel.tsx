@@ -177,7 +177,7 @@ export function EnvVarsPanel({
               </div>
             ) : null}
             {sortedVars.length > 0 ? (
-              <div className="panel-card overflow-x-auto">
+              <div className="panel-card overflow-x-auto" tabIndex={0} aria-label="Environment variables">
                 <table className="w-full min-w-[40rem] text-left text-[13px]">
                   <thead className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
                     <tr className="border-b border-gray-200 dark:border-gray-800">

@@ -114,7 +114,7 @@ export function VulnerabilitiesPage() {
           ) : null}
         </div>
       </div>
-      <div className="panel-card overflow-x-auto">
+      <div className="panel-card overflow-x-auto" tabIndex={0} aria-label="Image vulnerability scans">
         <table className="w-full text-left text-sm">
           <thead className="border-b border-gray-200 text-xs text-gray-500 dark:border-gray-800">
             <tr>
