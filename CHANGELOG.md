@@ -10,6 +10,23 @@ The same version, or a lower one, does not create a release. Git tag, GitHub Rel
 
 ## [Unreleased]
 
+### Fixed
+
+- **Installer port preflight.** `scripts/install.sh` now refuses to run
+  when port 8000 is held by something other than the Dockfin compose
+  panel (e.g. a host dev panel backed by the dev Postgres), instead of
+  failing to bind or silently coming up on the stale production
+  database. It also generates `DOCKFIN_METRICS_TOKEN` on upgrade for
+  older `.env` files, and no longer tells upgrading operators to
+  "register NOW" when a setup token is first added to an existing
+  install. Found during the v2.4.1 real-VPS upgrade test.
+- **Catalog categories.** The New Resource category dropdown no longer
+  shows raw comma lists (`database,observability,developer-tools`) or
+  case duplicates (`Networking` vs `networking`, `RSS`); categories are
+  normalized and multi-category templates match each of their
+  categories. Template headers for EMQX/FreshRSS/Linkding/Miniflux
+  normalized to lowercase slugs.
+
 ## [2.4.1] - 2026-12-17
 
 Socket-proxy release: closes residual risk #1 from 2.4.0 (see

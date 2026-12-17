@@ -10,6 +10,7 @@ import {
   catalogMatchesQuery,
   filterServiceTemplates,
   pageCatalog,
+  templateCategories,
 } from '../lib/new-resource-catalog'
 import { Header } from '../components/ui/Header'
 import { storageSet } from '../lib/storage'
@@ -234,7 +235,7 @@ export function NewResourcePage() {
   const categories = useMemo(() => {
     const set = new Set<string>()
     for (const t of templates.data?.templates || []) {
-      if (t.category) set.add(t.category)
+      for (const c of templateCategories(t.category)) set.add(c)
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b))
   }, [templates.data])

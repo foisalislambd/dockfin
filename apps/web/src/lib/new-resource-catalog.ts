@@ -14,6 +14,19 @@ export type CatalogTemplate = {
   category?: string
 }
 
+/**
+ * Normalize a template category header into individual categories.
+ * Headers are usually one lowercase slug, but some carry a comma list
+ * ("database,observability") or mixed case ("Networking", "RSS") — those
+ * must not show up as separate raw entries in the category dropdown.
+ */
+export function templateCategories(category: string | undefined): string[] {
+  return (category || '')
+    .split(',')
+    .map((c) => c.trim().toLowerCase())
+    .filter(Boolean)
+}
+
 /** Filter the full one-click catalog. Pagination must slice this result, not the raw list. */
 export function filterServiceTemplates<T extends CatalogTemplate>(
   templates: T[],
@@ -22,7 +35,7 @@ export function filterServiceTemplates<T extends CatalogTemplate>(
 ): T[] {
   const cat = category.trim().toLowerCase()
   return templates.filter((t) => {
-    if (cat && (t.category || '').toLowerCase() !== cat) return false
+    if (cat && !templateCategories(t.category).includes(cat)) return false
     return catalogMatchesQuery(query, t.name, t.type, t.description, t.category, 'service')
   })
 }
