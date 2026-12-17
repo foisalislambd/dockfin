@@ -11,7 +11,7 @@ COPY apps/web/ ./
 RUN npm run build
 
 # Cross-compile on the native platform (CGO off): no qemu Go build.
-FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS build
 ARG TARGETOS
 ARG TARGETARCH
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
@@ -25,7 +25,7 @@ RUN GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath \
   -ldflags="-s -w -X github.com/dockfin/dockfin/internal/version.Version=${VERSION}" \
   -o /out/dockfin ./cmd/dockfin
 
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # git + openssh: compose auto-detect / local git operations inside the API container
 # docker-cli + compose: control-plane self-update via mounted docker.sock
 # util-linux (real setpriv; the BusyBox applet lacks --reuid) + su-exec fallback:

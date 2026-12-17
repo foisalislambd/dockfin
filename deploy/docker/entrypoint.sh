@@ -78,11 +78,14 @@ if [ -S /var/run/docker.sock ]; then
   esac
 fi
 
-# BusyBox setpriv lacks --reuid/--bounding-set; only use the util-linux one.
+# BusyBox setpriv lacks --reuid; only use the util-linux one.
+# No --bounding-set=-all: with compose cap_drop ALL (no CAP_SETPCAP) newer
+# util-linux setpriv fails EPERM applying it (alpine 3.25); cap_drop already
+# empties the bounding set and the uid drop clears permitted/effective caps.
 if command -v setpriv >/dev/null 2>&1 && setpriv --help 2>&1 | grep -q -- '--reuid'; then
   exec setpriv \
     --reuid="${PANEL_UID}" --regid="${PANEL_GID}" --groups="${groups}" \
-    --inh-caps=-all --ambient-caps=-all --bounding-set=-all \
+    --inh-caps=-all --ambient-caps=-all \
     --no-new-privs \
     "$@"
 fi
