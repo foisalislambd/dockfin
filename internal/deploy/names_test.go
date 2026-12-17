@@ -27,7 +27,8 @@ func TestApplicationContainerNamesIncludesCustomAndCandidate(t *testing.T) {
 	if got := ComposeProjectName(app.ID, 7); got != "dockfin-"+app.ID.String()[:8]+"-pr-7" {
 		t.Fatalf("preview project %q", got)
 	}
-	if BuilderName(uuid.New(), app.ID, 0) == BuilderName(uuid.New(), app.ID, 0) {
+	teamA, teamB := uuid.New(), uuid.New()
+	if BuilderName(teamA, app.ID, 0) == BuilderName(teamB, app.ID, 0) {
 		t.Fatal("builder name must be team-scoped")
 	}
 }
