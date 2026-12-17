@@ -1,24 +1,27 @@
 # Weekly dependency updates. Base images and GitHub Actions are pinned by
 # digest/SHA in this repo; Dependabot is the bump process that keeps those
 # pins from freezing security updates. Minor+patch updates are grouped into
-# one PR per ecosystem; majors arrive individually for review.
+# one PR per ecosystem. GitHub Actions majors are grouped too (they are
+# mostly Node-runtime bumps and CI exercises them); docker/npm/gomod majors
+# arrive individually for review. Limits keep a first-run backlog from
+# opening a dozen PRs at once.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
     groups:
-      actions-minor-patch:
-        update-types: [minor, patch]
+      actions-all:
+        patterns: ["*"]
 
   # Dockerfile.api + Dockerfile.helper (digest-pinned FROM lines).
   - package-ecosystem: docker
     directory: /deploy/docker
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
     groups:
       docker-minor-patch:
         update-types: [minor, patch]
@@ -27,7 +30,7 @@ updates:
     directory: /apps/web
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
     groups:
       web-minor-patch:
         update-types: [minor, patch]
@@ -36,7 +39,7 @@ updates:
     directory: /website
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
     groups:
       website-minor-patch:
         update-types: [minor, patch]
@@ -45,7 +48,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
     groups:
       gomod-minor-patch:
         update-types: [minor, patch]
