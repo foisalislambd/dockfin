@@ -5,6 +5,7 @@ import {
   catalogMatchesQuery,
   filterServiceTemplates,
   pageCatalog,
+  templateCategories,
 } from './new-resource-catalog.ts'
 
 const catalog = [
@@ -37,6 +38,24 @@ describe('filterServiceTemplates', () => {
 
   it('is case-insensitive and trims query', () => {
     assert.equal(filterServiceTemplates(catalog, '  WordPress  ', '').length, 1)
+  })
+
+  it('normalizes comma-list and mixed-case categories', () => {
+    assert.deepEqual(templateCategories('database,observability,developer-tools'), [
+      'database',
+      'observability',
+      'developer-tools',
+    ])
+    assert.deepEqual(templateCategories('Networking'), ['networking'])
+    assert.deepEqual(templateCategories(' RSS '), ['rss'])
+    assert.deepEqual(templateCategories(undefined), [])
+    const multi = [
+      { name: 'Redis Insight', type: 'redis-insight', category: 'database,observability' },
+      { name: 'EMQX', type: 'emqx', category: 'Networking' },
+    ]
+    assert.equal(filterServiceTemplates(multi, '', 'observability').length, 1)
+    assert.equal(filterServiceTemplates(multi, '', 'database').length, 1)
+    assert.equal(filterServiceTemplates(multi, '', 'networking').length, 1)
   })
 })
 

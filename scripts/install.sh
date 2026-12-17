@@ -101,6 +101,34 @@ for cmd in curl openssl; do
   command -v "${cmd}" >/dev/null 2>&1 || { echo "Required command not found: ${cmd}" >&2; exit 1; }
 done
 
+# Preflight: the panel publishes :8000. If something else already listens
+# there — most often a host dev panel (`go run ./cmd/dockfin serve`) backed
+# by the dev Postgres — compose would fail to bind, or worse, the operator
+# would not notice the production panel silently switched to the (possibly
+# stale) ${DOCKFIN_DIR} database while the live data sits in the dev DB.
+# The running Dockfin compose panel itself is fine (upgrade path).
+if [[ "${DOCKFIN_SKIP_PORT_CHECK:-}" != "1" ]]; then
+  if (exec 3<>/dev/tcp/127.0.0.1/8000) 2>/dev/null; then
+    exec 3>&- 3<&- || true
+    PANEL_CONTAINER="$(docker ps --filter 'publish=8000' \
+      --filter "label=com.docker.compose.project.working_dir=${DOCKFIN_DIR}" \
+      --filter 'label=com.docker.compose.service=dockfin' \
+      --format '{{.Names}}' 2>/dev/null | head -n1)"
+    if [[ -z "${PANEL_CONTAINER}" ]]; then
+      echo "Port 8000 is already in use by something that is not the Dockfin" >&2
+      echo "compose panel in ${DOCKFIN_DIR}." >&2
+      echo "If this is a host dev panel (go run ./cmd/dockfin serve), stop it" >&2
+      echo "first — and note its data lives in the dev Postgres, NOT in the" >&2
+      echo "${DOCKFIN_DIR} volume this installer will use. Migrate that" >&2
+      echo "database (and DOCKFIN_MASTER_KEY) before switching, or the panel" >&2
+      echo "will come up on the old/empty production database." >&2
+      echo "Set DOCKFIN_SKIP_PORT_CHECK=1 only if you know port 8000 is free" >&2
+      echo "for the panel container." >&2
+      exit 1
+    fi
+  fi
+fi
+
 mkdir -p "${DOCKFIN_DIR}"
 cd "${DOCKFIN_DIR}"
 
@@ -114,6 +142,7 @@ fi
 
 SETUP_TOKEN=""
 SETUP_TOKEN_GENERATED=0
+EXISTING_ENV=0
 if [[ ! -f "${ENV_FILE}" ]]; then
   MASTER_KEY=$(openssl rand -hex 32)
   DB_PASS=$(openssl rand -hex 24)
@@ -169,6 +198,17 @@ else
   if ! grep -q '^DOCKFIN_AUTHORIZED_KEYS_FILE=' "${ENV_FILE}"; then
     echo "DOCKFIN_AUTHORIZED_KEYS_FILE=/data/ssh/authorized_keys" >> "${ENV_FILE}"
   fi
+  # Metrics token: fresh installs get one; older .env files predate it and
+  # the panel then denies /metrics with a startup warning. Generate on
+  # upgrade too (preserve a valid existing token).
+  if ! grep -qE '^DOCKFIN_METRICS_TOKEN=.{32,}' "${ENV_FILE}"; then
+    METRICS_TOKEN=$(openssl rand -hex 32)
+    if grep -q '^DOCKFIN_METRICS_TOKEN=' "${ENV_FILE}"; then
+      sed -i "s/^DOCKFIN_METRICS_TOKEN=.*/DOCKFIN_METRICS_TOKEN=${METRICS_TOKEN}/" "${ENV_FILE}"
+    else
+      echo "DOCKFIN_METRICS_TOKEN=${METRICS_TOKEN}" >> "${ENV_FILE}"
+    fi
+  fi
   # Panel <-> dockfin-updater shared secret. Preserve a valid existing
   # token; generate one on upgrade from pre-updater installs (or if the
   # line is empty/too short, which the updater would refuse).
@@ -181,6 +221,7 @@ else
     fi
   fi
   chmod 600 "${ENV_FILE}"
+  EXISTING_ENV=1
   echo "==> Using existing ${ENV_FILE}"
 fi
 
@@ -449,7 +490,13 @@ echo "  Version:   http://${IP}:8000/api/v1/version"
 echo "  Data:      ${DOCKFIN_DIR}"
 echo "  Image:     ${IMAGE}"
 echo ""
-if [[ "${SETUP_TOKEN_GENERATED}" -eq 1 ]]; then
+if [[ "${SETUP_TOKEN_GENERATED}" -eq 1 && "${EXISTING_ENV}" -eq 1 ]]; then
+  echo "A setup token was added to ${ENV_FILE} (this install predates it)."
+  echo "It is only needed if no admin account exists yet:"
+  echo "  http://${IP}:8000/register?setup=${SETUP_TOKEN}"
+  echo "If you already have an admin account, just sign in — the token is"
+  echo "not needed and registration stays closed."
+elif [[ "${SETUP_TOKEN_GENERATED}" -eq 1 ]]; then
   echo "Next: register your admin account NOW using this one-time setup link:"
   echo "  http://${IP}:8000/register?setup=${SETUP_TOKEN}"
   echo "The setup token is required for the first account, so nobody else can claim"

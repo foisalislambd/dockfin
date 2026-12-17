@@ -1,6 +1,6 @@
 # documentation: https://linkding.link/
 # slogan: A self-hosted bookmark manager designed to be minimal, fast, and easy to set up. (Includes feature for archiving websites as HTML snapshots)
-# category: RSS
+# category: rss
 # tags: rss, feed
 # logo: svgs/linkding.svg
 # port: 9090
