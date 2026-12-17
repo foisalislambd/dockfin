@@ -29,7 +29,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useConfirm } from '../components/ConfirmDialog'
-import { AppOverview, DeploymentRows, primaryVisitUrl } from '../components/AppOverview'
+import { AppOverview, DeploymentRows, isRunningStatus, isScanningDeployment, primaryVisitUrl } from '../components/AppOverview'
 import { ConfigSideNav } from '../components/ConfigSideNav'
 import { DangerConfirmModal, DangerZoneCard } from '../components/DangerConfirmModal'
 import { DomainsPanel, domainsWantAutoHttps, normalizeDomains } from '../components/DomainsPanel'
@@ -1200,7 +1200,11 @@ export function ApplicationDetailPage() {
             </a>
           ) : null}
           <LinksMenu links={a.links || []} />
-          {activeDep ? <Btn onClick={() => cancel.mutate(activeDep.id)}>Cancel deploy</Btn> : null}
+{activeDep && isScanningDeployment(activeDep) && isRunningStatus(a.status) ? (
+            <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Scanning image…</span>
+          ) : activeDep ? (
+            <Btn onClick={() => cancel.mutate(activeDep.id)}>Cancel deploy</Btn>
+          ) : null}
           <Btn primary onClick={() => requestDeploy({})} disabled={deploy.isPending}>
             <span className="inline-flex items-center gap-1.5">
               <Rocket className="h-3.5 w-3.5" />

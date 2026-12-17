@@ -21,6 +21,14 @@ func (q *Queue) scanDeployedImages(ctx context.Context, teamID, serverID, deploy
 	if !policy.Enabled || len(refs) == 0 {
 		return nil
 	}
+	if policy.Gate != "block" {
+		// Advisory scan (gate off/warn): the container is already up, so
+		// holding the deployment in_progress while Syft/Grype pull and run
+		// makes a live app read as a stuck deploy. Queue the scan as a
+		// background job and let the deployment finish now. Only the
+		// blocking gate scans synchronously, before "finished".
+		return q.enqueueAdvisoryScans(ctx, teamID, serverID, deploymentID, resourceID, kind, refs, log)
+	}
 	client, err := sshdial.DialClient(ctx, q.Store, q.SSH, teamID, serverID)
 	if err != nil {
 		if policy.Gate == "block" {
@@ -92,6 +100,52 @@ func (q *Queue) scanDeployedImages(ctx context.Context, teamID, serverID, deploy
 	}
 	if blocked != "" {
 		return fmt.Errorf("image scan blocked the deploy: %s", blocked)
+	}
+	return nil
+}
+
+// advisoryScanRefs dedupes refs and drops invalid ones (advisory mode
+// never blocks a deploy on a bad ref).
+func advisoryScanRefs(refs []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, ref := range refs {
+		if _, dup := seen[ref]; dup {
+			continue
+		}
+		seen[ref] = struct{}{}
+		if !imagescan.ValidImageRef(ref) {
+			continue
+		}
+		out = append(out, ref)
+	}
+	return out
+}
+
+func advisoryScanPayload(serverID, deploymentID, resourceID uuid.UUID, kind, ref string) []byte {
+	payload, _ := json.Marshal(map[string]string{
+		"server_id":     serverID.String(),
+		"resource_type": kind,
+		"resource_id":   resourceID.String(),
+		"deployment_id": deploymentID.String(),
+		"image":         ref,
+	})
+	return payload
+}
+
+func (q *Queue) enqueueAdvisoryScans(ctx context.Context, teamID, serverID, deploymentID, resourceID uuid.UUID, kind string, refs []string, log func(stage, line string)) error {
+	queued := 0
+	for _, ref := range advisoryScanRefs(refs) {
+		if _, err := q.Store.EnqueueJob(ctx, teamID, "image_scan", advisoryScanPayload(serverID, deploymentID, resourceID, kind, ref)); err != nil {
+			if log != nil {
+				log("finalize", "Warning: could not queue image scan for "+ref+": "+err.Error())
+			}
+			continue
+		}
+		queued++
+	}
+	if queued > 0 && log != nil {
+		log("finalize", "Image scan queued — it runs in the background; results appear under Vulnerabilities")
 	}
 	return nil
 }

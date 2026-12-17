@@ -1160,6 +1160,12 @@ export const api = {
     }),
 
   instanceSettings: () => request<{ settings: InstanceSettings }>('/api/v1/settings'),
+  updaterStatus: () => request<{ updater: UpdaterInfo }>('/api/v1/settings/updater'),
+  triggerUpdate: () =>
+    request<{ status: string; image: string }>('/api/v1/settings/updater/update', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   patchInstanceSettings: (body: Partial<InstanceSettingsPatch>) =>
     request<{ settings: InstanceSettings; panel_route_warning?: string }>('/api/v1/settings', {
       method: 'PATCH',
@@ -2425,6 +2431,14 @@ export type InstanceSettings = {
   oidc_allow_register: boolean
   oidc_auto_join_root: boolean
   updated_at: string
+}
+export type UpdaterInfo = {
+  configured: boolean
+  healthy: boolean
+  state: 'healthy' | 'unreachable' | 'not_configured'
+  message: string
+  helper_status?: string
+  helper_image?: string
 }
 export type InstanceSettingsPatch = {
   public_url?: string

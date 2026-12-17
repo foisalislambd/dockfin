@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, type LucideIcon } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { storageGet, storageSet } from '../lib/storage'
 
 const RESOURCE_NAV_KEY = 'dockfin.resourceNavOpen'
@@ -113,9 +113,65 @@ export function ConfigSideNav<T extends string>({
     <nav className="space-y-0.5">{items.map(renderItem)}</nav>
   )
 
+  // Mobile: one horizontal, scrollable tab bar so page content comes
+  // first instead of below the full settings menu. Desktop keeps the
+  // vertical side nav below (hidden on small screens).
+  const mobileItems: SideNavItem<T>[] = []
+  const seenMobile = new Set<T>()
+  const pushMobile = (item?: SideNavItem<T>) => {
+    if (item && !seenMobile.has(item.id)) {
+      seenMobile.add(item.id)
+      mobileItems.push(item)
+    }
+  }
+  pinnedItems.forEach(pushMobile)
+  if (grouped) grouped.forEach((g) => g.list.forEach(pushMobile))
+  else items.forEach(pushMobile)
+
+  const mobileNavRef = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    mobileNavRef.current
+      ?.querySelector('[aria-current="page"]')
+      ?.scrollIntoView?.({ block: 'nearest', inline: 'center' })
+  }, [active])
+
   return (
+    <>
+      {header ? <div className="md:hidden">{header}</div> : null}
+      <nav
+        ref={mobileNavRef}
+        aria-label="Resource sections"
+        className="panel-scrollbar -mx-3 flex gap-1 overflow-x-auto px-3 pb-1 md:hidden"
+      >
+        {mobileItems.map((item) => {
+          const Icon = item.icon
+          const isActive = active === item.id
+          return (
+            <button
+              key={item.id}
+              type="button"
+              aria-current={isActive ? 'page' : undefined}
+              onClick={() => onSelect(item.id)}
+              className={`flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-[13px] leading-5 whitespace-nowrap ${
+                isActive
+                  ? 'border-brand-500 bg-brand-500 font-semibold text-white'
+                  : 'border-gray-200 bg-white font-medium text-gray-600 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-300'
+              }`}
+            >
+              <Icon className="h-4 w-4 shrink-0" aria-hidden />
+              {item.label}
+              {item.badge ? (
+                <span className="inline-flex min-w-4 justify-center rounded-full bg-amber-500/20 px-1.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                  {item.badge}
+                </span>
+              ) : null}
+              {item.dot ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden /> : null}
+            </button>
+          )
+        })}
+      </nav>
     <aside
-      className={`panel-subnav flex w-full shrink-0 flex-col border-r border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900 ${open ? '' : 'is-collapsed'}`}
+      className={`panel-subnav hidden w-full shrink-0 flex-col border-r border-gray-200 bg-white md:flex dark:border-gray-800 dark:bg-gray-900 ${open ? '' : 'is-collapsed'}`}
     >
       {open ? (
         <div className="panel-scrollbar min-h-0 flex-1 overflow-y-auto p-2">
@@ -178,5 +234,6 @@ export function ConfigSideNav<T extends string>({
         </button>
       </div>
     </aside>
+    </>
   )
 }

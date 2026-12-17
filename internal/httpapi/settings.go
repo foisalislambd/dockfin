@@ -10,6 +10,7 @@ import (
 
 	"github.com/dockfin/dockfin/internal/bootstrap"
 	"github.com/dockfin/dockfin/internal/proxy"
+	"github.com/dockfin/dockfin/internal/scheduler"
 	"github.com/dockfin/dockfin/internal/sshdial"
 	"github.com/dockfin/dockfin/internal/store"
 	"github.com/go-chi/chi/v5"
@@ -182,4 +183,42 @@ func (a *API) handlePatchOauthSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"oauth_setting": row})
+}
+
+// handleUpdaterStatus probes the dockfin-updater helper live for
+// Settings → Updates. Instance-admin only; never exposes the token.
+func (a *API) handleUpdaterStatus(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInstanceAdmin(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"updater": scheduler.ProbeUpdater(r.Context())})
+}
+
+// handleTriggerUpdate starts an immediate update through the helper
+// ("Update now"). Step-up + instance-admin via route middleware/handler;
+// single-flight in the scheduler, helper 409 surfaces in the status.
+func (a *API) handleTriggerUpdate(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInstanceAdmin(w, r) {
+		return
+	}
+	image, err := scheduler.TriggerManualUpdate(r.Context(), a.Store)
+	if errors.Is(err, scheduler.ErrUpdateBusy) {
+		writeError(w, http.StatusConflict, "an update is already in progress")
+		return
+	}
+	if errors.Is(err, scheduler.ErrUpdaterUnavailable) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":   err.Error(),
+			"updater": scheduler.ProbeUpdater(r.Context()),
+		})
+		return
+	}
+	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status": "running",
+		"image":  image,
+	})
 }

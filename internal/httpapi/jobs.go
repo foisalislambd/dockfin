@@ -84,6 +84,7 @@ func (a *API) jobImageScan(ctx context.Context, job *store.BackgroundJob) ([]byt
 		ServerID     string `json:"server_id"`
 		ResourceType string `json:"resource_type"`
 		ResourceID   string `json:"resource_id"`
+		DeploymentID string `json:"deployment_id"`
 		Image        string `json:"image"`
 	}
 	if err := json.Unmarshal(job.Payload, &p); err != nil {
@@ -97,7 +98,11 @@ func (a *API) jobImageScan(ctx context.Context, job *store.BackgroundJob) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	sc, err := a.scanImage(ctx, job.TeamID, serverID, p.ResourceType, resourceID, p.Image)
+	var deploymentID *uuid.UUID
+	if id, perr := uuid.Parse(p.DeploymentID); perr == nil {
+		deploymentID = &id
+	}
+	sc, err := a.scanImageForDeployment(ctx, job.TeamID, serverID, p.ResourceType, resourceID, deploymentID, p.Image)
 	raw, _ := json.Marshal(map[string]any{"scan_id": scID(sc), "error": errStringOr(err)})
 	if err != nil {
 		return raw, err

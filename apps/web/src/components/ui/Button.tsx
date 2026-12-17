@@ -6,18 +6,21 @@ export function Btn({
   primary,
   type = 'button',
   disabled,
+  title,
 }: {
   children: ReactNode
   onClick?: () => void
   primary?: boolean
   type?: 'button' | 'submit'
   disabled?: boolean
+  title?: string
 }) {
   return (
     <button
       type={type}
       onClick={onClick}
       disabled={disabled}
+      title={title}
       className={`inline-flex h-10 items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 sm:h-9 ${
         primary
           ? 'bg-brand-500 text-white shadow-[0_1px_2px_rgba(70,95,255,0.2)] hover:bg-brand-600'

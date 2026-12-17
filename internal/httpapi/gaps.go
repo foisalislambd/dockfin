@@ -219,6 +219,10 @@ func (a *API) scanOnServer(r *http.Request, serverID uuid.UUID, kind string, res
 }
 
 func (a *API) scanImage(ctx context.Context, teamID, serverID uuid.UUID, kind string, resourceID uuid.UUID, imageRef string) (*store.ImageScan, error) {
+	return a.scanImageForDeployment(ctx, teamID, serverID, kind, resourceID, nil, imageRef)
+}
+
+func (a *API) scanImageForDeployment(ctx context.Context, teamID, serverID uuid.UUID, kind string, resourceID uuid.UUID, deploymentID *uuid.UUID, imageRef string) (*store.ImageScan, error) {
 	if !imagescan.ValidImageRef(imageRef) {
 		return nil, errors.New("invalid image reference")
 	}
@@ -232,7 +236,7 @@ func (a *API) scanImage(ctx context.Context, teamID, serverID uuid.UUID, kind st
 	}
 	raw, runErr := imagescan.Run(client, imageRef)
 	scan := store.ImageScan{
-		TeamID: teamID, ResourceType: kind, ResourceID: resourceID,
+		TeamID: teamID, ResourceType: kind, ResourceID: resourceID, DeploymentID: deploymentID,
 		ServerID: &serverID, ImageRef: imageRef, Status: "completed", Findings: []byte("[]"),
 	}
 	if runErr != nil {

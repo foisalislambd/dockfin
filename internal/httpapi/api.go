@@ -476,6 +476,8 @@ func (a *API) Router() http.Handler {
 
 			r.Post("/settings/detect-public-ip", a.handleDetectPublicIP)
 			r.Get("/settings", a.handleGetInstanceSettings)
+			r.Get("/settings/updater", a.handleUpdaterStatus)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Post("/settings/updater/update", a.handleTriggerUpdate)
 			r.With(a.requireSession, a.requireStepUpMiddleware).Patch("/settings", a.handlePatchInstanceSettings)
 			r.Get("/settings/oauth", a.handleListOauthSettings)
 			r.With(a.requireSession, a.requireStepUpMiddleware).Patch("/settings/oauth/{provider}", a.handlePatchOauthSetting)

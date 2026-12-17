@@ -173,6 +173,14 @@ func (a *API) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	if _, err := a.Store.GetServer(r.Context(), currentTeamID(r), id); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	if n, err := a.Store.ServerResourceCount(r.Context(), id); err == nil && n > 0 {
+		writeError(w, http.StatusConflict, "server still has resources — delete its applications, services and databases first so their containers are cleaned up, then delete the server")
+		return
+	}
 	if err := a.Store.DeleteServer(r.Context(), currentTeamID(r), id); err != nil {
 		mapStoreErr(w, err)
 		return
