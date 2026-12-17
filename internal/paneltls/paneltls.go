@@ -234,14 +234,13 @@ func (m *Manager) probe(ctx context.Context, identifier string) error {
 	if addr == "" {
 		addr = net.JoinHostPort(identifier, "443")
 	}
-	serverName := identifier
-	if net.ParseIP(identifier) != nil {
-		serverName = "" // browsers send no SNI for IP literals
-	}
+	// Full verification: Go sends no SNI for IP literals (matching
+	// browsers, hence the default-cert sync) but still verifies the
+	// IP SAN against ServerName. "active" therefore means a browser
+	// would accept the certificate without a warning.
 	dialer := &tls.Dialer{Config: &tls.Config{
-		InsecureSkipVerify: true, // status probe only; chain shown, not trusted here
-		ServerName:         serverName,
-		MinVersion:         tls.VersionTLS12,
+		ServerName: identifier,
+		MinVersion: tls.VersionTLS12,
 	}}
 	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
