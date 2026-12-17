@@ -254,6 +254,31 @@ type DeletionPayload struct {
 	DeleteConfigurations bool   `json:"delete_configurations"`
 	DeleteNetworks       bool   `json:"delete_networks"`
 	DockerCleanup        bool   `json:"docker_cleanup"`
+	// WasDeployed records, at schedule time, whether the resource ever
+	// ran on a server. Cleanup uses it to refuse a silent DB-only delete
+	// (orphaned containers) when no server is recorded anymore.
+	WasDeployed bool `json:"was_deployed,omitempty"`
+}
+
+// ResourceWasDeployed reports whether a resource ever reached a server:
+// a finished/in-progress deployment, or (databases) a running status.
+func (s *Store) ResourceWasDeployed(ctx context.Context, teamID uuid.UUID, kind string, id uuid.UUID) (bool, error) {
+	var q string
+	switch kind {
+	case "application":
+		q = `SELECT EXISTS (SELECT 1 FROM deployments WHERE team_id=$1 AND application_id=$2 AND status IN ('finished','in_progress'))`
+	case "service":
+		q = `SELECT EXISTS (SELECT 1 FROM deployments WHERE team_id=$1 AND service_id=$2 AND status IN ('finished','in_progress'))`
+	case "preview":
+		q = `SELECT EXISTS (SELECT 1 FROM application_previews WHERE team_id=$1 AND id=$2 AND status IN ('running','healthy','degraded'))`
+	case "database":
+		q = `SELECT EXISTS (SELECT 1 FROM databases WHERE team_id=$1 AND id=$2 AND status IN ('running','healthy','degraded'))`
+	default:
+		return false, fmt.Errorf("unknown resource type")
+	}
+	var ok bool
+	err := s.Pool.QueryRow(ctx, q, teamID, id).Scan(&ok)
+	return ok, err
 }
 
 func (s *Store) GetDatabaseAny(ctx context.Context, teamID, id uuid.UUID) (*Database, error) {

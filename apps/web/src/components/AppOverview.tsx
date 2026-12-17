@@ -38,6 +38,45 @@ export function primaryVisitUrl(app: VisitTarget): string | undefined {
   return safeExternalHref(`${magic ? 'http' : 'https'}://${host}`)
 }
 
+const STAGE_LABELS: Record<string, string> = {
+  prepare: 'Preparing',
+  fetch: 'Pulling image',
+  build: 'Building',
+  transfer: 'Transferring image',
+  run: 'Starting container',
+  healthcheck: 'Health check',
+  scan: 'Image scan',
+  finalize: 'Finishing',
+}
+
+export function deploymentStageLabel(stage?: string) {
+  if (!stage) return ''
+  return STAGE_LABELS[stage] || stage.replace(/_/g, ' ')
+}
+
+/** A deployment still busy only because the post-deploy image scan runs. */
+export function isScanningDeployment(d?: Deployment) {
+  return Boolean(d && (d.status === 'queued' || d.status === 'in_progress') && d.current_stage === 'scan')
+}
+
+export function isRunningStatus(status?: string) {
+  const s = (status || '').toLowerCase()
+  return (s.includes('running') || s.includes('healthy')) && !s.includes('unhealthy') && !s.includes('not running')
+}
+
+/**
+ * Badge for the Production Deployment card. When the app is already live
+ * and only the image scan is still running, the deployment is not stuck:
+ * show the app status and surface the scan separately.
+ */
+export function productionStatus(appStatus: string, latest?: Deployment) {
+  const scanning = isScanningDeployment(latest)
+  if (scanning && isRunningStatus(appStatus)) {
+    return { badge: appStatus, scanning: true }
+  }
+  return { badge: latest?.status || appStatus, scanning }
+}
+
 function PreviewChrome({
   host,
   logoSrc,
@@ -101,7 +140,8 @@ export function DeploymentRows({
     <div className="divide-y divide-gray-200 dark:divide-gray-800">
       {deployments.map((d) => {
         const busy = d.status === 'queued' || d.status === 'in_progress'
-        const title = (d.commit_message || '').trim() || d.current_stage || d.status
+        const title =
+          (d.commit_message || '').trim() || deploymentStageLabel(d.current_stage) || d.status.replace(/_/g, ' ')
         return (
           <div key={d.id} className="flex flex-wrap items-center gap-3 px-4 py-3 hover:bg-gray-50 dark:hover:bg-white/[0.03]">
             <button
@@ -132,7 +172,7 @@ export function DeploymentRows({
               </div>
             </button>
             <div className="flex shrink-0 items-center gap-2">
-              {busy && onCancel ? (
+              {busy && !isScanningDeployment(d) && onCancel ? (
                 <button
                   type="button"
                   className="text-xs font-medium text-error-500 hover:underline"
@@ -220,7 +260,14 @@ export function AppOverview({
                 Production Deployment
               </h2>
             </div>
-            <StatusBadge status={latest?.status || app.status} />
+            <span className="flex items-center gap-2">
+              {productionStatus(app.status, latest).scanning ? (
+                <span className="text-[11px] font-medium text-gray-500 dark:text-gray-400">
+                  Scanning image…
+                </span>
+              ) : null}
+              <StatusBadge status={productionStatus(app.status, latest).badge} />
+            </span>
           </div>
 
           <div className="border-b border-gray-200 bg-gray-50 px-4 py-3 dark:border-gray-800 dark:bg-white/[0.03]">

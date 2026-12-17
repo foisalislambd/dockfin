@@ -8,10 +8,49 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
-## [Unreleased]
+## [2.4.2] - 2026-12-17
+
+UX fixes from the v2.4.1 real-VPS browser test, plus the installer and
+catalog fixes that landed after 2.4.1 (PR #41). No new migrations.
+Existing installs on the auto-update channel pick this up through the
+updater helper — its first real self-update cycle.
 
 ### Fixed
 
+- **Live app no longer reads as a stuck deploy.** The post-deploy image
+  scan (Syft/Grype) ran after the container was already up but before
+  the deployment was marked finished, so a running app showed
+  "In Progress" + "Cancel deploy" for minutes. Advisory scans (gate
+  off/warn, the default) now run as a background job and the deployment
+  finishes as soon as the app is live; only the blocking gate still
+  scans synchronously. While a scan runs, the overview shows the app's
+  Running status with a separate "Scanning image…" note, and the
+  deployment list labels the stage "Image scan".
+- **Settings version digits.** "Running 2.4.2" no longer renders with
+  spaced digits (`2 . 4 . 2`) from the monospace font.
+- **Updater helper check/fix buttons.** Settings → Updates now shows the
+  updater helper state live (Healthy / Unreachable / Not configured)
+  with **Check now** and **Update now** buttons. Update now triggers an
+  immediate update through the helper (instance-admin + step-up,
+  single-flight). If the helper is down, the panel shows the exact
+  repair command with a copy button — it cannot restart the helper
+  itself, by design it has no Docker socket.
+- **Mobile resource pages.** Application/service/server pages opened on
+  the full settings menu with content below the fold. On small screens
+  the menu is now a horizontal scrollable tab bar and content comes
+  first; desktop is unchanged.
+
+- **Delete actually removes containers from the server.** Compose-based
+  applications were orphaned on delete (only the single-container name
+  was removed): cleanup now runs compose down plus a project-label
+  sweep, removes custom/candidate container names, the per-app BuildKit
+  builder, and fan-out copies on additional destinations; services and
+  previews get the same label sweep when their compose file is gone.
+  A deployed resource whose server record was deleted first no longer
+  silently DB-deletes — cleanup fails visibly in Pending deletions with
+  Retry/Forget, and deleting a server that still has resources is
+  refused until they are deleted. Delete stays on the SSH path; the
+  updater helper/socket-proxy does not affect it.
 - **Installer port preflight.** `scripts/install.sh` now refuses to run
   when port 8000 is held by something other than the Dockfin compose
   panel (e.g. a host dev panel backed by the dev Postgres), instead of

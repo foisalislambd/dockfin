@@ -30,6 +30,7 @@ import { Btn } from '../components/ui/Button'
 import { Header } from '../components/ui/Header'
 import { DangerConfirmModal } from '../components/DangerConfirmModal'
 import { StepUpPrompt } from '../components/StepUpPrompt'
+import { UpdaterStatusPanel } from '../components/UpdaterStatusPanel'
 
 type TopTab = 'configuration' | 'backup' | 'email' | 'oauth' | 'scheduled' | 'profile'
 type ConfigSub = 'general' | 'advanced' | 'updates' | 'registries'
@@ -858,6 +859,7 @@ export function SettingsPage() {
                   placeholder="0 0 * * *"
                   disabled={!form.is_auto_update_enabled}
                 />
+                <UpdaterStatusPanel canEdit={canEdit} />
                 {(form.auto_update_last_status || form.auto_update_last_at) && (
                   <div className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-800">
                     <div className="font-medium text-gray-900 dark:text-white">
@@ -905,7 +907,7 @@ export function SettingsPage() {
                   </select>
                 </label>
                 <div className="panel-card mt-4 p-4 text-sm text-gray-600 dark:text-gray-300">
-                  Running <span className="font-mono">{version.data?.version || '—'}</span> (
+                  Running <span className="font-medium tabular-nums">{version.data?.version || '—'}</span> (
                   {version.data?.name || 'Dockfin'})
                 </div>
               </form>
