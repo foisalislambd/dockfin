@@ -1,20 +1,23 @@
 #!/bin/sh
-# Dockfin panel entrypoint: fix ownership as root, then drop to the
-# unprivileged "dockfin" user (uid/gid 10001) before exec'ing the panel.
+# Dockfin entrypoint, shared by the panel (`dockfin serve`) and the
+# dockfin-updater helper (`dockfin updater`): fix ownership as root, then
+# drop to the unprivileged "dockfin" user (uid/gid 10001) before exec.
 #
 # Why root at all: existing installs have a root-owned /data volume (the
 # panel used to run as root). A plain `USER 10001` image could not read or
 # write that volume and every upgrade would break. So the entrypoint starts
-# as root ONLY to chown the data volume (and the compose/.env files the
-# self-updater rewrites), then drops uid/gid, supplementary groups (keeping
-# only the docker socket's group, so self-update still works), all
-# capabilities, and sets no-new-privs. The panel process itself never runs
-# as root.
+# as root ONLY to chown the data volume (panel; the updater gets a scratch
+# tmpfs /data instead) and the compose/.env files the updater rewrites,
+# then drops uid/gid, supplementary groups, all capabilities, and sets
+# no-new-privs. Neither process itself ever runs as root.
 #
-# Honest limit: access to /var/run/docker.sock is host-root-equivalent no
-# matter which uid holds it. Non-root still matters — a panel RCE no longer
-# starts as container root with host /root/.ssh mounted — but treat panel
-# compromise as host compromise. See docs/PRODUCTION.md.
+# Trust boundary: the panel mounts NO docker.sock and NO host install dir;
+# it reaches the updater over the compose network with a bearer token.
+# Only the updater container holds /var/run/docker.sock (plus the install
+# dir), and socket access is host-root-equivalent no matter which uid
+# holds it — so the socket-group logic below only ever fires in the
+# updater, where the socket exists. Treat updater compromise as host
+# compromise; panel compromise alone no longer is. See docs/PRODUCTION.md.
 #
 # Escape hatch: DOCKFIN_RUN_AS_ROOT=1 skips the drop (debugging only).
 set -eu
@@ -30,7 +33,7 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 if [ "${DOCKFIN_RUN_AS_ROOT:-}" = "1" ]; then
-  echo "dockfin-entrypoint: WARNING DOCKFIN_RUN_AS_ROOT=1, panel runs as root" >&2
+  echo "dockfin-entrypoint: WARNING DOCKFIN_RUN_AS_ROOT=1, process runs as root" >&2
   exec "$@"
 fi
 
@@ -48,9 +51,10 @@ else
 fi
 chmod 700 "${DATA_DIR}/ssh" 2>/dev/null || true
 
-# Self-update rewrites docker-compose.yml and reads .env in the install dir
-# (mounted at /host/dockfin). Hand those two files to the panel user; the
-# rest of the host tree stays root-owned.
+# Updater only: self-update rewrites docker-compose.yml and reads .env in
+# the install dir (mounted at /host/dockfin in the updater; the panel has
+# no such mount, so this loop is a no-op there). Hand those two files to
+# uid 10001; the rest of the host tree stays root-owned.
 for f in /host/dockfin/docker-compose.yml /host/dockfin/.env; do
   if [ -e "${f}" ] && [ "$(stat -c %u "${f}" 2>/dev/null || echo unknown)" != "${PANEL_UID}" ]; then
     chown "${PANEL_UID}:${PANEL_GID}" "${f}" 2>/dev/null \
@@ -58,16 +62,18 @@ for f in /host/dockfin/docker-compose.yml /host/dockfin/.env; do
   fi
 done
 
-# git/docker CLIs want a writable HOME; keep it inside the data volume so a
-# read-only root filesystem works.
+# git/docker CLIs want a writable HOME; keep it inside /data (panel data
+# volume, updater scratch tmpfs) so a read-only root filesystem works.
 case "${HOME:-}" in
   ""|/root) HOME="${DATA_DIR}/home"; export HOME ;;
 esac
 
 # --- drop privileges -----------------------------------------------------
-# Supplementary groups: panel group plus the docker socket's group (the
-# socket is root:docker 0660 on most hosts; without its group, self-update
-# and instance backup lose docker access after the uid drop).
+# Supplementary groups: the dockfin group, plus — updater only, the sole
+# container with the socket mounted — the docker socket's group (the
+# socket is root:docker 0660 on most hosts; without its group the updater
+# loses docker access after the uid drop). The panel has no socket, so it
+# keeps only its own group.
 groups="${PANEL_GID}"
 if [ -S /var/run/docker.sock ]; then
   sock_gid="$(stat -c %g /var/run/docker.sock 2>/dev/null || echo '')"
@@ -91,13 +97,13 @@ if command -v setpriv >/dev/null 2>&1 && setpriv --help 2>&1 | grep -q -- '--reu
 fi
 
 # Fallback (no setpriv in image): su-exec drops uid/gid and clears
-# supplementary groups, so docker.sock access then relies on compose
-# group_add. Capabilities are cleared by the kernel on uid change.
+# supplementary groups, so updater docker.sock access then relies on
+# compose group_add. Capabilities are cleared by the kernel on uid change.
 if command -v su-exec >/dev/null 2>&1; then
   echo "dockfin-entrypoint: WARNING util-linux setpriv missing, falling back to su-exec" >&2
   exec su-exec "${PANEL_UID}:${PANEL_GID}" "$@"
 fi
 
-echo "dockfin-entrypoint: ERROR neither setpriv nor su-exec available; refusing to run panel as root" >&2
+echo "dockfin-entrypoint: ERROR neither setpriv nor su-exec available; refusing to run as root" >&2
 echo "dockfin-entrypoint: set DOCKFIN_RUN_AS_ROOT=1 only if you accept running as root" >&2
 exit 1

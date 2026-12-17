@@ -154,12 +154,17 @@ jobs:
         run: npx playwright test
 
   # Build the production image and boot it the way the installer does
-  # (hardened flags, no docker.sock) against a real Postgres, then assert
-  # the panel process dropped to uid 10001 with no capabilities and that
-  # /health answers. serve auto-migrates, so no separate migrate step.
+  # (hardened flags) against a real Postgres: dockfin-updater helper first
+  # (the only docker.sock holder in production; here run without the socket
+  # to prove token auth + validation), then the panel wired to it, with NO
+  # docker.sock. Assert both dropped to uid 10001 with no capabilities,
+  # /health answers, updater /healthz needs the token, and an invalid
+  # update image is rejected. serve auto-migrates, so no migrate step.
   image-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      DOCKFIN_UPDATER_TOKEN: ci-updater-token-at-least-32-chars-0123456789
     services:
       postgres:
         image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
@@ -191,6 +196,51 @@ jobs:
             VERSION=ci-smoke
           cache-from: type=gha,scope=ci-image
           cache-to: type=gha,mode=max,scope=ci-image,ignore-error=true
+      - name: Run updater container (installer hardening, no docker.sock)
+        run: |
+          # Host network so the runner can curl :8090 (production publishes
+          # no updater port; it is compose-network only). No socket mount:
+          # this proves auth/validation, not a real self-update. The
+          # --health-cmd mirrors the compose healthcheck (token header,
+          # shell-expanded inside the container) to prove that quoting.
+          docker run -d --name dockfin-updater-smoke \
+            --network host \
+            --cap-drop ALL \
+            --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
+            --cap-add SETGID --cap-add SETUID \
+            --security-opt no-new-privileges:true \
+            --read-only --tmpfs /tmp:rw,nosuid,nodev,size=2g \
+            --tmpfs /data:rw,nosuid,nodev,size=64m \
+            --health-cmd 'wget -q -O /dev/null --header="Authorization: Bearer $DOCKFIN_UPDATER_TOKEN" http://127.0.0.1:8090/healthz' \
+            --health-interval 5s --health-timeout 3s \
+            --health-start-period 5s --health-retries 3 \
+            -e DOCKFIN_UPDATER_TOKEN \
+            -e DOCKFIN_UPDATER_ADDR=':8090' \
+            -e DOCKFIN_DIR=/tmp \
+            dockfin:ci-smoke updater
+      - name: Wait for updater /healthz (token required)
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 2 -H "Authorization: Bearer $DOCKFIN_UPDATER_TOKEN" http://127.0.0.1:8090/healthz; then
+              echo
+              break
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' dockfin-updater-smoke)" != "true" ]; then
+              echo "updater container exited early" >&2
+              docker logs dockfin-updater-smoke >&2 || true
+              exit 1
+            fi
+            if [ "$i" = 30 ]; then
+              echo "updater did not become healthy in 30s" >&2
+              docker logs dockfin-updater-smoke >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/healthz)"
+          [ "$code" = "401" ] || { echo "updater /healthz without token is $code, want 401" >&2; exit 1; }
+          code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer wrong-token-wrong-token-wrong-0123' http://127.0.0.1:8090/healthz)"
+          [ "$code" = "401" ] || { echo "updater /healthz with wrong token is $code, want 401" >&2; exit 1; }
       - name: Run panel container (installer hardening, no docker.sock)
         run: |
           docker run -d --name dockfin-smoke \
@@ -205,6 +255,8 @@ jobs:
             -e DOCKFIN_MASTER_KEY='ci-image-smoke-master-key-0123456789' \
             -e DOCKFIN_PUBLIC_URL='http://127.0.0.1:8000' \
             -e DOCKFIN_BOOTSTRAP_SELF=0 \
+            -e DOCKFIN_UPDATER_URL='http://127.0.0.1:8090' \
+            -e DOCKFIN_UPDATER_TOKEN \
             dockfin:ci-smoke
       - name: Wait for /health
         run: |
@@ -236,9 +288,39 @@ jobs:
           [ "$capeff" = "0000000000000000" ] || { echo "panel CapEff is $capeff, want 0" >&2; exit 1; }
           [ "$nonew" = "1" ] || { echo "panel NoNewPrivs is $nonew, want 1" >&2; exit 1; }
           curl -fsS http://127.0.0.1:8000/api/v1/version | grep -q 'ci-smoke'
+          # The panel must not hold the socket; only the updater does.
+          docker exec dockfin-smoke sh -c 'test ! -S /var/run/docker.sock' \
+            || { echo "panel container has /var/run/docker.sock" >&2; exit 1; }
+      - name: Assert updater non-root, healthcheck, invalid image rejected
+        run: |
+          status="$(docker exec dockfin-updater-smoke cat /proc/1/status)"
+          echo "$status" | grep -E '^(Uid|Gid|CapEff|NoNewPrivs):'
+          uid="$(echo "$status" | awk '/^Uid:/{print $2}')"
+          capeff="$(echo "$status" | awk '/^CapEff:/{print $2}')"
+          [ "$uid" = "10001" ] || { echo "updater uid is $uid, want 10001" >&2; exit 1; }
+          [ "$capeff" = "0000000000000000" ] || { echo "updater CapEff is $capeff, want 0" >&2; exit 1; }
+          for i in $(seq 1 30); do
+            health="$(docker inspect -f '{{.State.Health.Status}}' dockfin-updater-smoke)"
+            [ "$health" = "healthy" ] && break
+            if [ "$i" = 30 ]; then
+              echo "updater docker health is $health, want healthy" >&2
+              docker inspect -f '{{json .State.Health}}' dockfin-updater-smoke >&2 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          code="$(curl -s -o /tmp/updater-update.out -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $DOCKFIN_UPDATER_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d '{"image":"!!not a valid image!!"}' \
+            http://127.0.0.1:8090/update)"
+          cat /tmp/updater-update.out; echo
+          [ "$code" = "400" ] || { echo "updater /update invalid image is $code, want 400" >&2; exit 1; }
       - name: Container logs on failure
         if: failure()
-        run: docker logs dockfin-smoke || true
+        run: |
+          docker logs dockfin-smoke || true
+          docker logs dockfin-updater-smoke || true
       - name: Cleanup
         if: always()
-        run: docker rm -f dockfin-smoke || true
+        run: docker rm -f dockfin-smoke dockfin-updater-smoke || true

@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue" /></a>
-  <a href="VERSION.md"><img alt="Version 2.4.0" src="https://img.shields.io/badge/version-2.4.0-6E56CF" /></a>
+  <a href="VERSION.md"><img alt="Version 2.4.1" src="https://img.shields.io/badge/version-2.4.1-6E56CF" /></a>
   <img alt="Go 1.26" src="https://img.shields.io/badge/go-1.26-00ADD8?logo=go&logoColor=white" />
   <img alt="React 19" src="https://img.shields.io/badge/react-19-149ECA?logo=react&logoColor=white" />
   <img alt="PostgreSQL" src="https://img.shields.io/badge/postgres-16-336791?logo=postgresql&logoColor=white" />
@@ -135,18 +135,18 @@ Instance settings live under Settings: public URL, proxy images, backups, email,
 A Ubuntu or Debian VPS with a public IP is enough. The script installs Docker if it is missing, writes `/data/dockfin`, pulls the image, and listens on port **8000** so 80 and 443 stay free for the proxy.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.1/scripts/install.sh | sudo bash
 ```
 
 The installer generates a one-time **setup token**, stores it as `DOCKFIN_SETUP_TOKEN` in `/data/dockfin/.env`, and prints it once. Open `http://YOUR_SERVER_IP:8000/`, register the first admin, and enter that token — the first registration is refused without it, so a scanner that reaches the panel before you cannot claim the instance. The token only gates that first registration; after it succeeds you can remove `DOCKFIN_SETUP_TOKEN` from `.env` (or rotate it — it has no effect once a user exists). Still register promptly, and set a panel domain with HTTPS (Settings → Domain) before inviting anyone: until then credentials and the session cookie cross the network in plain HTTP. The install registers that VPS as a server when `DOCKFIN_BOOTSTRAP_SELF` is on (the default).
 
-> **Trust boundary:** the panel runs as an unprivileged user (uid 10001, capabilities dropped, read-only rootfs) and does not mount the host's SSH keys — the installer pre-authorizes its bootstrap key. It still mounts the host Docker socket for self-update, and `docker.sock` access is host-root-equivalent for any uid. Anyone who compromises the panel — or an account that can deploy to that host — effectively has root on it. Run Dockfin on a host you are willing to trust that far, keep the panel behind HTTPS, and back up `/data/dockfin/.env` (it holds `DOCKFIN_MASTER_KEY`; without it, stored secrets cannot be decrypted) somewhere encrypted and off-server. Existing installs: re-run the installer once to pick up the hardened compose. See [docs/PRODUCTION.md](docs/PRODUCTION.md).
+> **Trust boundary:** the panel runs as an unprivileged user (uid 10001, capabilities dropped, read-only rootfs), does not mount the host's SSH keys (the installer pre-authorizes its bootstrap key), and no longer mounts the host Docker socket or the host install directory. Self-update runs through a separate internal-only `dockfin-updater` helper (same image) that alone holds `docker.sock`, publishes no port, requires the `DOCKFIN_UPDATER_TOKEN` shared secret, and will only compose pull/up the Dockfin image itself (strict allowlist). So a panel compromise alone is no longer host-root-equivalent — but compromise of the updater or its token is, and an account that can deploy to that host still effectively has root on it via SSH deploys. Run Dockfin on a host you are willing to trust that far, keep the panel behind HTTPS, and back up `/data/dockfin/.env` (it holds `DOCKFIN_MASTER_KEY` and `DOCKFIN_UPDATER_TOKEN`; without the master key, stored secrets cannot be decrypted) somewhere encrypted and off-server. Existing installs: re-run the installer once to migrate to the socket-free compose — until then the legacy socket mount and self-update path remain. See [docs/PRODUCTION.md](docs/PRODUCTION.md).
 
-The installer is pinned to this release (image tag `2.4.0`, not `latest`). Pin a different release:
+The installer is pinned to this release (image tag `2.4.1`, not `latest`). Pin a different release:
 
 ```bash
-sudo DOCKFIN_VERSION=2.4.0 \
-  bash -c 'curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/install.sh | bash'
+sudo DOCKFIN_VERSION=2.4.1 \
+  bash -c 'curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.1/scripts/install.sh | bash'
 ```
 
 Update an existing install: re-run the installer from the newer release
@@ -158,8 +158,8 @@ signature before starting it.
 
 | Registry | Image |
 | --- | --- |
-| GitHub Container Registry (what `install.sh` pulls) | `ghcr.io/foisalislambd/dockfin:2.4.0` |
-| Docker Hub | `foisalislambd/dockfin:2.4.0` |
+| GitHub Container Registry (what `install.sh` pulls) | `ghcr.io/foisalislambd/dockfin:2.4.1` |
+| Docker Hub | `foisalislambd/dockfin:2.4.1` |
 
 ### Local development
 
@@ -229,6 +229,8 @@ Copy [`.env.example`](.env.example). Do not commit `.env`. Service public domain
 | `DOCKFIN_COOKIE_SECURE` | Set `0` when the panel is plain HTTP |
 | `DOCKFIN_BOOTSTRAP_SELF` | Register this machine as a server on the first signup |
 | `DOCKFIN_SETUP_TOKEN` | One-time token the first registration must present. The installer generates and prints it; remove it after registering |
+| `DOCKFIN_UPDATER_TOKEN` | Shared secret (≥32 chars) between panel and the internal `dockfin-updater` helper; installers generate it. Host-root-equivalent — keep secret |
+| `DOCKFIN_UPDATER_URL` | Updater helper URL. Compose default `http://dockfin-updater:8090`; empty = legacy socket self-update path |
 | `DOCKFIN_TRUST_PROXY` | Honor `X-Forwarded-*` only when `1` |
 | `DOCKFIN_RATE_LIMIT_PER_MINUTE` | Per-IP API budget. Default 600. `0` disables it. |
 | `DOCKFIN_AUTH_RATE_LIMIT_PER_15M` | Auth attempts per IP. Default 30. |

@@ -118,7 +118,7 @@ Both scripts share `/data/dockfin` and the same Docker volumes so switching prod
 ### Production (GHCR)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.1/scripts/install.sh | sudo bash
 
 # Pin a version
 sudo DOCKFIN_VERSION=1.0.9 bash -c 'curl -fsSL …/install.sh | bash'
@@ -291,7 +291,7 @@ docker compose down -v          # wipes dockfin-pg + dockfin-data
 cd /root/dockfin && sudo bash scripts/install-dev.sh
 
 # Or production (GHCR pull):
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.1/scripts/install.sh | sudo bash
 ```
 
 ### Reset control-plane database (hot-reload Postgres volume)
@@ -372,6 +372,9 @@ docker exec compose-postgres-1 psql -U dockfin -d dockfin \
 | `DOCKFIN_IMAGE` | Override image for install scripts |
 | `DOCKFIN_VERSION` | Tag / build-arg for install scripts |
 | `DOCKFIN_DIR` | Install directory override |
+| `DOCKFIN_UPDATER_TOKEN` | Panel↔`dockfin-updater` shared secret (≥32 chars, installer-generated; host-root-equivalent, keep secret) |
+| `DOCKFIN_UPDATER_URL` | Updater helper URL (compose default `http://dockfin-updater:8090`; empty = legacy socket self-update) |
+| `DOCKFIN_DOCKER_GID` | Docker socket group id for the updater container only (panel mounts no socket) |
 
 Magic domains (`sslip.io` / `nip.io`) stay **HTTP** by default (no Let's Encrypt) — rate limits on shared magic DNS.
 

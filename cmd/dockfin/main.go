@@ -22,6 +22,7 @@ import (
 	"github.com/dockfin/dockfin/internal/sshx"
 	"github.com/dockfin/dockfin/internal/store"
 	"github.com/dockfin/dockfin/internal/terminal"
+	"github.com/dockfin/dockfin/internal/updater"
 	"github.com/dockfin/dockfin/internal/version"
 	"github.com/dockfin/dockfin/internal/worker"
 	"github.com/dockfin/dockfin/internal/ws"
@@ -54,6 +55,10 @@ func main() {
 		if err := runServe(); err != nil {
 			fatal(err)
 		}
+	case "updater":
+		if err := runUpdater(); err != nil {
+			fatal(err)
+		}
 	case "worker":
 		// Alias of serve — workers are embedded in the API process (not a separate binary).
 		fmt.Fprintln(os.Stderr, "note: 'dockfin worker' is an alias of 'dockfin serve' (workers run in-process)")
@@ -73,6 +78,7 @@ Usage:
   dockfin migrate   Run database migrations
   dockfin serve     Start API + embedded workers
   dockfin worker    Alias of serve (workers are not a separate process)
+  dockfin updater   Run the auto-update helper (holds docker.sock; panel-only API)
   dockfin version   Print version
 `)
 }
@@ -192,4 +198,29 @@ func runServe() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+// runUpdater runs the dockfin-updater helper service. It deliberately does
+// not load the panel config: no database, no master key — only
+// DOCKFIN_UPDATER_TOKEN, DOCKFIN_UPDATER_ADDR (default :8090) and
+// DOCKFIN_DIR (compose directory, default /host/dockfin) from the env.
+func runUpdater() error {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+	addr := os.Getenv("DOCKFIN_UPDATER_ADDR")
+	if addr == "" {
+		addr = updater.DefaultAddr
+	}
+	dir := os.Getenv("DOCKFIN_DIR")
+	if dir == "" {
+		dir = updater.DefaultDir
+	}
+	token := os.Getenv("DOCKFIN_UPDATER_TOKEN")
+	if len(token) < updater.MinTokenLength {
+		return fmt.Errorf("DOCKFIN_UPDATER_TOKEN must be at least %d characters", updater.MinTokenLength)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	logger.Info("dockfin updater starting", "addr", addr, "dir", dir, "version", version.Version)
+	return updater.Run(ctx, addr, token, dir)
 }

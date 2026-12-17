@@ -150,6 +150,8 @@ pinned to version tags with the remainder allowlisted and test-enforced.
    own compose/`.env` in the install-dir mount. The privileged-helper /
    socket-proxy split (allowlisted compose pull/up, inspect/exec) is
    still owed. Treat panel compromise as host compromise.
+   *(Closed in 2.4.1 for migrated installs — see the 2.4.1 section
+   below.)*
 2. **Per-app builder is still privileged.** BuildKit-in-Docker requires
    it; per-app isolation bounds cache and network, not privilege, so a
    build escape is host-level. Rootless BuildKit is owed. Compose builds
@@ -192,6 +194,72 @@ production: fresh install + register + bootstrap-self, self-update,
 instance backup/restore, two-environment network isolation, railpack
 and Dockerfile builds on the per-app builder, and the new CI image-smoke
 job's first run.
+
+## 2026-12-17 socket-proxy round (2.4.1)
+
+Closes residual #1 from the 2.4.0 list above. The panel container no
+longer mounts the host Docker socket or the host install directory.
+Self-update moves to a new internal-only `dockfin-updater` helper
+service (same image, `dockfin updater`) that alone holds `docker.sock`:
+no published port, internal compose network only, every request
+authenticated with the `DOCKFIN_UPDATER_TOKEN` shared secret
+(installer-generated, ≥32 chars), and a strict image allowlist — the
+helper will only `docker compose pull` / `up` the Dockfin image
+itself, never arbitrary images, containers, commands, or compose
+files. Auto-update keeps working through the helper; if the helper is
+down, Settings shows a visible failed update status, and the manual
+fallback (re-run the installer, or edit the pinned tag and
+`cd /data/dockfin && docker compose pull && docker compose up -d`) is
+documented in [docs/PRODUCTION.md](docs/PRODUCTION.md).
+
+### Residual risks after 2.4.1 (ranked, still open)
+
+1. **Unmigrated installs keep the old boundary.** The socket leaves
+   the panel only when the installer is re-run from the v2.4.1 tag and
+   rewrites compose. Until then the legacy socket mount and legacy
+   self-update path remain, and panel compromise is still host
+   compromise on that install.
+2. **The updater and its token are host-root-equivalent.** The helper
+   holds `docker.sock`; its surface is tiny (internal network, no
+   published port, token auth, Dockfin-image-only allowlist), but a
+   compromise of the helper process or disclosure of
+   `DOCKFIN_UPDATER_TOKEN` from `.env` is host root. `.env` is now a
+   host-root-grade secret as well as the master-key holder. Likewise
+   unchanged: an account that can deploy to the host is effectively
+   host root via SSH deploys, even though panel compromise alone no
+   longer is.
+3. **Per-app builder is still privileged.** As after 2.4.0: per-app
+   isolation bounds cache and network, not privilege; rootless
+   BuildKit is owed, compose builds share the daemon builder cache,
+   and per-app builders/cache volumes are not garbage-collected on
+   app delete yet.
+4. **Exposed containers still share the ingress network**, and PR
+   preview deployments still share the production environment network
+   and can reach its database. Databases and internal services remain
+   unreachable cross-tenant.
+5. **Old plaintext backups remain plaintext** until re-run or deleted;
+   dormant stored secrets keep needing the old master key until
+   rewritten; per-field ciphertext AAD for stored secrets is still
+   designed, not switched on.
+6. **47 template image references still float** (allowlisted);
+   privileged / host-network / docker.sock templates remain
+   host-trusting by design, without a per-template warning yet.
+7. **Step-up state is in-process** and scheduler leases / job reclaim
+   are still single-replica assumptions; auth throttles are shared
+   only with `DOCKFIN_RATE_LIMIT_STORE=postgres`.
+8. **Unchanged from earlier rounds:** plain HTTP until a domain/HTTPS
+   is set; secrets visible in host `ps` / `docker inspect` on target
+   hosts; file mounts `chmod 644` on the host; digest/SHA pins freeze
+   updates if Dependabot PRs are ignored; installer cosign
+   verification only when cosign is already installed; install is
+   still `curl | bash` from a release tag, and a tag is not immutable.
+
+Verification owed on a real Docker host before trusting this round in
+production: fresh install (panel has no socket/install-dir mount,
+updater internal-only), auto-update end-to-end through the helper,
+helper-down failed status in Settings, upgrade of a 2.4.0 install by
+re-running the installer (token generated, legacy mounts gone), and
+the manual update fallback.
 
 ## Fixed
 

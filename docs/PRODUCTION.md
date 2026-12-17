@@ -39,30 +39,66 @@ key, authorizes it in the host's `/root/.ssh/authorized_keys`, and seeds
 the private key into the panel data volume, so a panel compromise cannot
 read the host's other SSH private keys.
 
-That does not make the panel safe to compromise. It still mounts the
-host Docker socket (for self-update and instance backup), and **access
-to `docker.sock` is host-root-equivalent no matter which uid holds it** —
-anyone who can talk to the socket can start a privileged container with
-the host filesystem mounted. By default the panel also registers its own
-host as a server and deploys to it over SSH as root. Treat panel
-compromise — or any account allowed to deploy to that host — as root on
-that host, for every tenant on it. There is no per-tenant Docker network
-isolation on a destination either: containers can reach each other by
-IP. Keep the panel behind HTTPS, give deploy access only to people you
-would trust with the host, and see the residual-risk list in
-[SECURITY_AUDIT.md](../SECURITY_AUDIT.md) before hosting other people's
-data.
+The panel also no longer mounts the host Docker socket or the host
+install directory. Self-update is delegated to a separate
+`dockfin-updater` helper service (the same image, run as
+`dockfin updater`) that alone holds `docker.sock`. The helper is the
+trust boundary now, and it is deliberately tiny: it publishes no port,
+is reachable only on the internal compose network, requires the
+`DOCKFIN_UPDATER_TOKEN` shared secret on every request, and enforces a
+strict image allowlist — it will only `docker compose pull` / `up` the
+Dockfin image itself, never arbitrary images, containers, commands, or
+compose files.
 
-**Upgrading an existing install:** re-run the installer once
-(`curl -fsSL …/install.sh | sudo bash`, or `scripts/install-dev.sh` for a
-local build). It rewrites the compose file without the `/root/.ssh`
-mount, adds the hardening above, records the Docker socket group in
-`.env`, and pre-authorizes/seeds the bootstrap key without overwriting
-the key already in your data volume. A plain `docker compose pull &&
-docker compose up -d` also gets the non-root panel (the entrypoint
-migrates `/data` ownership), but keeps your old compose mounts until you
-re-run the installer. `DOCKFIN_RUN_AS_ROOT=1` disables the privilege
+That does not make the host safe to compromise. **Access to
+`docker.sock` is host-root-equivalent no matter which uid holds it** —
+anyone who can talk to the socket can start a privileged container with
+the host filesystem mounted. So compromise of the updater, or of
+`DOCKFIN_UPDATER_TOKEN`, is host root; treat that token as a
+host-root-grade secret. A panel compromise alone no longer is — but be
+honest about the remaining path: by default the panel registers its own
+host as a server and deploys to it over SSH as root, so **any account
+allowed to deploy to that host is still effectively root on it**, for
+every tenant on it. Keep the panel behind HTTPS, give deploy access
+only to people you would trust with the host, keep an encrypted
+off-server backup of `/data/dockfin/.env` (it holds both
+`DOCKFIN_MASTER_KEY` and `DOCKFIN_UPDATER_TOKEN`), and see the
+residual-risk list in [SECURITY_AUDIT.md](../SECURITY_AUDIT.md) before
+hosting other people's data.
+
+**Upgrading an existing install:** re-run the installer once from the
+v2.4.1 tag
+(`curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.1/scripts/install.sh | sudo bash`,
+or `scripts/install-dev.sh` for a local build). It rewrites the compose
+file without the socket and install-dir mounts on the panel, adds the
+`dockfin-updater` service, generates `DOCKFIN_UPDATER_TOKEN` in `.env`
+if missing, records the Docker socket group for the updater, and
+pre-authorizes/seeds the bootstrap key without overwriting the key
+already in your data volume. Until you re-run it, an old install keeps
+the legacy socket mount and the legacy self-update path still works —
+but so does the old risk: panel compromise is still host compromise on
+an unmigrated install. `DOCKFIN_RUN_AS_ROOT=1` disables the privilege
 drop for debugging; do not leave it set.
+
+## Auto-update
+
+With the migrated compose, the panel asks the `dockfin-updater` helper
+(at `DOCKFIN_UPDATER_URL`, default `http://dockfin-updater:8090` on the
+internal network) to pull the new Dockfin image and recreate the stack;
+the panel itself never touches the socket. The helper authenticates the
+panel with `DOCKFIN_UPDATER_TOKEN` and refuses anything outside its
+allowlist (Dockfin image only, compose pull/up only).
+
+If the helper is down or unreachable, auto-update cannot run and
+Settings shows a visible failed update status — check
+`docker compose ps` / `docker compose logs dockfin-updater` in
+`/data/dockfin`. Updating by hand always works as a fallback: re-run
+the installer from the newer release tag, or edit the pinned image tag
+in `/data/dockfin/docker-compose.yml` and run:
+
+```bash
+cd /data/dockfin && docker compose pull && docker compose up -d
+```
 
 ## Health
 
