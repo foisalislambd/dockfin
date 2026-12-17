@@ -150,6 +150,7 @@ GET /api/v1/services/{serviceID}/webhook session
 GET /api/v1/settings session
 GET /api/v1/settings/backup admin
 GET /api/v1/settings/backup/executions admin
+GET /api/v1/settings/https admin
 GET /api/v1/settings/image-scanning session
 GET /api/v1/settings/oauth admin
 GET /api/v1/settings/passkeys session
@@ -315,6 +316,8 @@ POST /api/v1/settings/backup/configure admin
 POST /api/v1/settings/backup/restore admin
 POST /api/v1/settings/backup/run admin
 POST /api/v1/settings/detect-public-ip admin
+POST /api/v1/settings/https/renew admin
+POST /api/v1/settings/https/toggle admin
 POST /api/v1/settings/updater/update admin
 POST /api/v1/shared-env-vars/ session
 POST /api/v1/tags/ admin

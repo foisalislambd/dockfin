@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Dockfin — production install (Ubuntu/Debian)
 #
-#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.2/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.0/scripts/install.sh | sudo bash
 #
 # Pulls the published image from GitHub Container Registry (GHCR), then starts
 # Postgres + Dockfin via Docker Compose. No manual .env editing.
@@ -12,7 +12,7 @@ set -euo pipefail
 # first. If cosign is present, the image signature is verified before start.
 #
 # Optional:
-#   DOCKFIN_VERSION=2.4.2          # image tag (default: this release, pinned)
+#   DOCKFIN_VERSION=2.5.0          # image tag (default: this release, pinned)
 #   DOCKFIN_IMAGE=ghcr.io/...:...  # full override
 #   DOCKFIN_DIR=/data/dockfin      # install directory
 #   DOCKFIN_SKIP_COSIGN_VERIFY=1   # skip signature check (unsigned old tags)
@@ -23,7 +23,7 @@ ENV_FILE="${DOCKFIN_DIR}/.env"
 
 # Production default: GitHub Packages (GHCR)
 GHCR_IMAGE="ghcr.io/foisalislambd/dockfin"
-VERSION="${DOCKFIN_VERSION:-2.4.2}"
+VERSION="${DOCKFIN_VERSION:-2.5.0}"
 IMAGE="${DOCKFIN_IMAGE:-${GHCR_IMAGE}:${VERSION}}"
 
 # Reject values that would break out of the generated .env / compose YAML.
@@ -45,7 +45,7 @@ echo "    Registry:    GitHub Container Registry (ghcr.io)"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Please run as root:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.2/scripts/install.sh | sudo bash"
+  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.0/scripts/install.sh | sudo bash"
   exit 1
 fi
 
@@ -156,7 +156,7 @@ DOCKFIN_HTTP_ADDR=:8000
 DOCKFIN_DATABASE_URL=postgres://dockfin:${DB_PASS}@postgres:5432/dockfin?sslmode=disable
 DOCKFIN_MASTER_KEY=${MASTER_KEY}
 DOCKFIN_MASTER_KEY_OLD=
-DOCKFIN_CORS_ORIGINS=http://${PUBLIC_IP}:8000
+DOCKFIN_CORS_ORIGINS=http://${PUBLIC_IP}:8000,https://${PUBLIC_IP}
 DOCKFIN_PUBLIC_URL=http://${PUBLIC_IP}:8000
 DOCKFIN_PUBLIC_IP=${PUBLIC_IP}
 DOCKFIN_BOOTSTRAP_SELF=1
@@ -485,6 +485,9 @@ else
 fi
 echo ""
 echo "  Dashboard: http://${IP}:8000/"
+echo "  HTTPS:     https://${PUBLIC_IP}/ (Let's Encrypt IP certificate;"
+echo "             issued automatically after first register — check Settings"
+echo "             if it is not ready yet; plain HTTP above stays as fallback)"
 echo "  Health:    http://${IP}:8000/health"
 echo "  Version:   http://${IP}:8000/api/v1/version"
 echo "  Data:      ${DOCKFIN_DIR}"

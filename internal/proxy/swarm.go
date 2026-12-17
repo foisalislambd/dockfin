@@ -111,6 +111,12 @@ func TraefikStackCompose(image, network, acmeEmail string) (string, error) {
       - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=http
       - --certificatesresolvers.letsencrypt.acme.email=%s
       - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.letsencrypt-ip.acme.httpchallenge=true
+      - --certificatesresolvers.letsencrypt-ip.acme.httpchallenge.entrypoint=http
+      - --certificatesresolvers.letsencrypt-ip.acme.email=%s
+      - --certificatesresolvers.letsencrypt-ip.acme.storage=/letsencrypt/acme-ip.json
+      - --certificatesresolvers.letsencrypt-ip.acme.profile=shortlived
+      - --certificatesresolvers.letsencrypt-ip.acme.disablecommonname=true
       - --api.dashboard=false
     ports:
       - target: 80
@@ -135,7 +141,7 @@ func TraefikStackCompose(image, network, acmeEmail string) (string, error) {
 networks:
   %s:
     external: true
-`, image, network, acmeEmail, network, network), nil
+`, image, network, acmeEmail, acmeEmail, network, network), nil
 }
 
 func deploySwarmStack(client *ssh.Client, compose string) error {

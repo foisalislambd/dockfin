@@ -8,6 +8,29 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
+## [2.5.0] - 2026-12-17
+
+### Added
+
+- **Panel HTTPS with a Let's Encrypt IP certificate.** The panel is now
+  reachable at `https://<server-ip>/` with a publicly trusted
+  certificate — no domain and no browser warning. Let's Encrypt issues
+  IP-address certificates only under its shortlived profile (~160h), so
+  Traefik gets a dedicated `letsencrypt-ip` resolver (profile
+  `shortlived`, separate `acme-ip.json` storage, SAN-only CSR) and
+  renews automatically; Dockfin keeps the route and Traefik's default
+  certificate synced (browsers send no SNI for IP literals) and shows
+  status, issuer, and expiry in Settings → Panel HTTPS with an
+  enable/disable toggle and a renew/re-sync button. A configured panel
+  domain keeps using the classic resolver. Plain HTTP on :8000 stays
+  available as a fallback, so a certificate problem can never lock you
+  out. Enabled by default in production (`DOCKFIN_HTTPS_ENABLED=0` to
+  opt out; `DOCKFIN_PUBLIC_IP` overrides IP detection — NAT setups need
+  ports 80/443 reachable at that IP). Existing installs: the proxy
+  restarts once on first sync to gain the new resolver. Verified on a
+  real VPS against Let's Encrypt staging and production, including an
+  app deploy through the same proxy.
+
 ## [2.4.2] - 2026-12-17
 
 UX fixes from the v2.4.1 real-VPS browser test, plus the installer and

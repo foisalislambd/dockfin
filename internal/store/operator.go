@@ -323,3 +323,15 @@ func (s *Store) RollApiToken(ctx context.Context, userID, teamID, tokenID uuid.U
 	}
 	return &t, err
 }
+
+// SelfServerRef finds the bootstrapped local server (any team) for
+// panel-level operations that run outside a request, e.g. routing the
+// panel ACME challenge through Traefik.
+func (s *Store) SelfServerRef(ctx context.Context, publicIP string) (teamID, serverID uuid.UUID, err error) {
+	err = s.Pool.QueryRow(ctx, `
+		SELECT team_id, id FROM servers
+		WHERE name = 'localhost' OR ($1 <> '' AND (ip = $1 OR public_ip = $1))
+		ORDER BY (name = 'localhost') DESC
+		LIMIT 1`, publicIP).Scan(&teamID, &serverID)
+	return teamID, serverID, err
+}

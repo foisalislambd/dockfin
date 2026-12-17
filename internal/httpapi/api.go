@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dockfin/dockfin/internal/config"
+	"github.com/dockfin/dockfin/internal/paneltls"
 	"github.com/dockfin/dockfin/internal/store"
 	"github.com/dockfin/dockfin/internal/terminal"
 	"github.com/dockfin/dockfin/internal/version"
@@ -41,6 +42,7 @@ type API struct {
 	SSH        interface{ Close() } // *sshx.Pool
 	Logger     *slog.Logger
 	TaskRunner TaskRunner
+	PanelTLS   *paneltls.Manager
 
 	limiter     *requestLimiter
 	policy      RatePolicy
@@ -477,6 +479,9 @@ func (a *API) Router() http.Handler {
 			r.Post("/settings/detect-public-ip", a.handleDetectPublicIP)
 			r.Get("/settings", a.handleGetInstanceSettings)
 			r.Get("/settings/updater", a.handleUpdaterStatus)
+			r.Get("/settings/https", a.handlePanelHTTPSStatus)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Post("/settings/https/renew", a.handlePanelHTTPSRenew)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Post("/settings/https/toggle", a.handlePanelHTTPSToggle)
 			r.With(a.requireSession, a.requireStepUpMiddleware).Post("/settings/updater/update", a.handleTriggerUpdate)
 			r.With(a.requireSession, a.requireStepUpMiddleware).Patch("/settings", a.handlePatchInstanceSettings)
 			r.Get("/settings/oauth", a.handleListOauthSettings)

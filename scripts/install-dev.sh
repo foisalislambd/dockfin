@@ -404,7 +404,7 @@ echo "Rebuild after code changes:"
 echo "  sudo bash ${SCRIPT_DIR}/install-dev.sh"
 echo ""
 echo "Switch to production image (GHCR):"
-echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.2/scripts/install.sh | sudo bash"
+echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.0/scripts/install.sh | sudo bash"
 echo ""
 if [[ "${ok}" -ne 1 ]]; then
   exit 1

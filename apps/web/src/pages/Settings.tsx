@@ -31,6 +31,7 @@ import { Header } from '../components/ui/Header'
 import { DangerConfirmModal } from '../components/DangerConfirmModal'
 import { StepUpPrompt } from '../components/StepUpPrompt'
 import { UpdaterStatusPanel } from '../components/UpdaterStatusPanel'
+import { PanelHTTPSPanel } from '../components/PanelHTTPSPanel'
 
 type TopTab = 'configuration' | 'backup' | 'email' | 'oauth' | 'scheduled' | 'profile'
 type ConfigSub = 'general' | 'advanced' | 'updates' | 'registries'
@@ -860,6 +861,8 @@ export function SettingsPage() {
                   disabled={!form.is_auto_update_enabled}
                 />
                 <UpdaterStatusPanel canEdit={canEdit} />
+                <h3 className="pt-2 text-sm font-semibold text-gray-900 dark:text-white">Panel HTTPS</h3>
+                <PanelHTTPSPanel canEdit={canEdit} />
                 {(form.auto_update_last_status || form.auto_update_last_at) && (
                   <div className="rounded-lg border border-gray-200 p-3 text-sm dark:border-gray-800">
                     <div className="font-medium text-gray-900 dark:text-white">

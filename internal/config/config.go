@@ -54,6 +54,11 @@ type Config struct {
 	// on a fresh panel reachable before the owner registers. It is
 	// irrelevant once any user exists.
 	SetupToken string
+	// Panel HTTPS: Let's Encrypt IP certificate (shortlived profile)
+	// served by Traefik on https://<public-ip>/; plain HTTP :8000
+	// stays as fallback. Enabled by default in production.
+	HTTPSEnabled     bool
+	ACMEDirectoryURL string
 }
 
 func Load() (*Config, error) {
@@ -83,6 +88,12 @@ func Load() (*Config, error) {
 		BootstrapSSHPort: 22,
 	}
 	cfg.BootstrapSelf = parseBool(getenv("DOCKFIN_BOOTSTRAP_SELF", "1"), true)
+	cfg.ACMEDirectoryURL = strings.TrimSpace(getenv("DOCKFIN_ACME_DIRECTORY", ""))
+	if v := strings.TrimSpace(os.Getenv("DOCKFIN_HTTPS_ENABLED")); v != "" {
+		cfg.HTTPSEnabled = parseBool(v, false)
+	} else {
+		cfg.HTTPSEnabled = cfg.Env == "production"
+	}
 	cfg.TrustProxy = parseBool(getenv("DOCKFIN_TRUST_PROXY", "0"), false)
 	cfg.AllowUnsignedWebhooks = parseBool(getenv("DOCKFIN_ALLOW_UNSIGNED_WEBHOOKS", "0"), false)
 	cfg.RateLimitPerMinute = parseNonNegInt(getenv("DOCKFIN_RATE_LIMIT_PER_MINUTE", "600"), 600, 1_000_000)

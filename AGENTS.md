@@ -118,7 +118,7 @@ Both scripts share `/data/dockfin` and the same Docker volumes so switching prod
 ### Production (GHCR)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.2/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.0/scripts/install.sh | sudo bash
 
 # Pin a version
 sudo DOCKFIN_VERSION=1.0.9 bash -c 'curl -fsSL …/install.sh | bash'
@@ -291,7 +291,7 @@ docker compose down -v          # wipes dockfin-pg + dockfin-data
 cd /root/dockfin && sudo bash scripts/install-dev.sh
 
 # Or production (GHCR pull):
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.2/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.0/scripts/install.sh | sudo bash
 ```
 
 ### Reset control-plane database (hot-reload Postgres volume)
@@ -369,6 +369,8 @@ docker exec compose-postgres-1 psql -U dockfin -d dockfin \
 | `DOCKFIN_CORS_ORIGINS` | Include Vite origin in dual-process mode |
 | `DOCKFIN_COOKIE_SECURE` | `0` for plain HTTP IPs |
 | `DOCKFIN_BOOTSTRAP_SELF` | Auto-register this host as a server |
+| `DOCKFIN_HTTPS_ENABLED` | Panel HTTPS `https://<public-ip>/` (LE IP cert via Traefik `letsencrypt-ip` resolver; default on in production) |
+| `DOCKFIN_ACME_DIRECTORY` | ACME directory override for both Traefik resolvers (staging/testing) |
 | `DOCKFIN_IMAGE` | Override image for install scripts |
 | `DOCKFIN_VERSION` | Tag / build-arg for install scripts |
 | `DOCKFIN_DIR` | Install directory override |
