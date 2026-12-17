@@ -8,6 +8,24 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
+## [2.5.1] - 2026-12-17
+
+### Fixed
+
+- **Panel HTTPS is live from the install moment, before first
+  register.** Previously the Traefik proxy only started when the first
+  user registered (first-server bootstrap), so `https://<server-ip>/`
+  was dead until then and the setup link was plain HTTP. The panel now
+  bootstraps the proxy on boot over its existing SSH-to-host path
+  (installer-seeded bootstrap key; still no docker.sock in the panel),
+  the certificate sync retries every 30s until active, and the
+  installer waits for the certificate and prints the warning-free
+  `https://<ip>/register?setup=…` link (plain HTTP fallback with a
+  clear note if issuance is pending, e.g. port 80 blocked). Existing
+  installs: proxy already running is left untouched; first-register
+  bootstrap finds it already up. Caddy-proxy installs still need
+  Traefik for panel HTTPS (status shows the error).
+
 ## [2.5.0] - 2026-12-17
 
 ### Added

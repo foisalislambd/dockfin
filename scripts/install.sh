@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Dockfin — production install (Ubuntu/Debian)
 #
-#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.0/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.1/scripts/install.sh | sudo bash
 #
 # Pulls the published image from GitHub Container Registry (GHCR), then starts
 # Postgres + Dockfin via Docker Compose. No manual .env editing.
@@ -12,7 +12,7 @@ set -euo pipefail
 # first. If cosign is present, the image signature is verified before start.
 #
 # Optional:
-#   DOCKFIN_VERSION=2.5.0          # image tag (default: this release, pinned)
+#   DOCKFIN_VERSION=2.5.1          # image tag (default: this release, pinned)
 #   DOCKFIN_IMAGE=ghcr.io/...:...  # full override
 #   DOCKFIN_DIR=/data/dockfin      # install directory
 #   DOCKFIN_SKIP_COSIGN_VERIFY=1   # skip signature check (unsigned old tags)
@@ -23,7 +23,7 @@ ENV_FILE="${DOCKFIN_DIR}/.env"
 
 # Production default: GitHub Packages (GHCR)
 GHCR_IMAGE="ghcr.io/foisalislambd/dockfin"
-VERSION="${DOCKFIN_VERSION:-2.5.0}"
+VERSION="${DOCKFIN_VERSION:-2.5.1}"
 IMAGE="${DOCKFIN_IMAGE:-${GHCR_IMAGE}:${VERSION}}"
 
 # Reject values that would break out of the generated .env / compose YAML.
@@ -45,7 +45,7 @@ echo "    Registry:    GitHub Container Registry (ghcr.io)"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Please run as root:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.0/scripts/install.sh | sudo bash"
+  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.1/scripts/install.sh | sudo bash"
   exit 1
 fi
 
@@ -476,6 +476,28 @@ done
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 IP="${IP:-$PUBLIC_IP}"
 
+# Panel HTTPS comes up during install (proxy + Let's Encrypt IP
+# certificate), before first register. Wait for the certificate so the
+# register link printed below is the warning-free https URL. If
+# issuance is still pending (e.g. port 80 blocked), fall back to the
+# plain HTTP link with a clear note — never block the install on it.
+HTTPS_READY=0
+if [[ "${ok}" -eq 1 && "${PUBLIC_IP}" != "127.0.0.1" ]] && ! grep -qE '^DOCKFIN_HTTPS_ENABLED=(0|false|no)$' "${ENV_FILE}"; then
+  echo "==> Waiting for panel HTTPS certificate (https://${PUBLIC_IP}/)…"
+  for i in $(seq 1 60); do
+    if curl -fsS --max-time 5 "https://${PUBLIC_IP}/health" >/dev/null 2>&1; then
+      HTTPS_READY=1
+      break
+    fi
+    sleep 5
+  done
+fi
+if [[ "${HTTPS_READY}" -eq 1 ]]; then
+  PANEL_BASE="https://${PUBLIC_IP}"
+else
+  PANEL_BASE="http://${IP}:8000"
+fi
+
 echo ""
 if [[ "${ok}" -eq 1 ]]; then
   echo "Dockfin is ready (production)."
@@ -485,9 +507,12 @@ else
 fi
 echo ""
 echo "  Dashboard: http://${IP}:8000/"
-echo "  HTTPS:     https://${PUBLIC_IP}/ (Let's Encrypt IP certificate;"
-echo "             issued automatically after first register — check Settings"
-echo "             if it is not ready yet; plain HTTP above stays as fallback)"
+if [[ "${HTTPS_READY}" -eq 1 ]]; then
+  echo "  HTTPS:     https://${PUBLIC_IP}/ (Let's Encrypt IP certificate, ready)"
+else
+  echo "  HTTPS:     https://${PUBLIC_IP}/ (certificate still issuing — check"
+  echo "             ports 80/443 are open; plain HTTP above works meanwhile)"
+fi
 echo "  Health:    http://${IP}:8000/health"
 echo "  Version:   http://${IP}:8000/api/v1/version"
 echo "  Data:      ${DOCKFIN_DIR}"
@@ -496,12 +521,12 @@ echo ""
 if [[ "${SETUP_TOKEN_GENERATED}" -eq 1 && "${EXISTING_ENV}" -eq 1 ]]; then
   echo "A setup token was added to ${ENV_FILE} (this install predates it)."
   echo "It is only needed if no admin account exists yet:"
-  echo "  http://${IP}:8000/register?setup=${SETUP_TOKEN}"
+  echo "  ${PANEL_BASE}/register?setup=${SETUP_TOKEN}"
   echo "If you already have an admin account, just sign in — the token is"
   echo "not needed and registration stays closed."
 elif [[ "${SETUP_TOKEN_GENERATED}" -eq 1 ]]; then
   echo "Next: register your admin account NOW using this one-time setup link:"
-  echo "  http://${IP}:8000/register?setup=${SETUP_TOKEN}"
+  echo "  ${PANEL_BASE}/register?setup=${SETUP_TOKEN}"
   echo "The setup token is required for the first account, so nobody else can claim"
   echo "this instance first. It is also saved in ${ENV_FILE} (keep it secret)."
   echo "If an admin account already exists, the token is no longer needed."
