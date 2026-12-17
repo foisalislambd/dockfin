@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/dockfin/dockfin/internal/sshx"
@@ -34,7 +35,7 @@ func StartTraefik(client *ssh.Client, image, network, acmeEmail string) error {
 	if err := sshx.EnsureNetwork(client, network); err != nil {
 		return err
 	}
-	if _, errOut, err := sshx.Run(client, "mkdir -p /data/dockfin/proxy/traefik/letsencrypt /data/dockfin/proxy/traefik/dynamic && touch /data/dockfin/proxy/traefik/letsencrypt/acme.json && chmod 600 /data/dockfin/proxy/traefik/letsencrypt/acme.json"); err != nil {
+	if _, errOut, err := sshx.Run(client, "mkdir -p /data/dockfin/proxy/traefik/letsencrypt /data/dockfin/proxy/traefik/dynamic && touch /data/dockfin/proxy/traefik/letsencrypt/acme.json /data/dockfin/proxy/traefik/letsencrypt/acme-ip.json && chmod 600 /data/dockfin/proxy/traefik/letsencrypt/acme.json /data/dockfin/proxy/traefik/letsencrypt/acme-ip.json"); err != nil {
 		return fmt.Errorf("prepare traefik dirs: %v %s", err, strings.TrimSpace(errOut))
 	}
 	if SwarmManager(client) {
@@ -84,8 +85,27 @@ func StartTraefik(client *ssh.Client, image, network, acmeEmail string) error {
 		"--certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=http",
 		"--certificatesresolvers.letsencrypt.acme.email="+acmeEmail,
 		"--certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json",
+		// IP-address certificates (panel HTTPS https://<ip>/): Let's
+		// Encrypt only issues them under the shortlived profile (~160h,
+		// auto-renewed by Traefik). Separate storage so the short-lived
+		// cert never mixes with classic domain certificates.
+		"--certificatesresolvers.letsencrypt-ip.acme.httpchallenge=true",
+		"--certificatesresolvers.letsencrypt-ip.acme.httpchallenge.entrypoint=http",
+		"--certificatesresolvers.letsencrypt-ip.acme.email="+acmeEmail,
+		"--certificatesresolvers.letsencrypt-ip.acme.storage=/letsencrypt/acme-ip.json",
+		"--certificatesresolvers.letsencrypt-ip.acme.profile=shortlived",
+		// lego puts the IP in the CSR Common Name by default; Let's
+		// Encrypt rejects that (badCSR) — SAN-only CSR required.
+		"--certificatesresolvers.letsencrypt-ip.acme.disablecommonname=true",
 		"--api.dashboard=false",
 	)
+	if dir := os.Getenv("DOCKFIN_ACME_DIRECTORY"); dir != "" {
+		// Staging/testing override for both resolvers.
+		args = append(args,
+			"--certificatesresolvers.letsencrypt.acme.caserver="+dir,
+			"--certificatesresolvers.letsencrypt-ip.acme.caserver="+dir,
+		)
+	}
 	if accessLog {
 		args = append(args,
 			"--accesslog=true",

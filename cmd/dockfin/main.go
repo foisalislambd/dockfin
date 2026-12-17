@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,6 +19,7 @@ import (
 	"github.com/dockfin/dockfin/internal/crypto"
 	"github.com/dockfin/dockfin/internal/db"
 	"github.com/dockfin/dockfin/internal/httpapi"
+	"github.com/dockfin/dockfin/internal/paneltls"
 	"github.com/dockfin/dockfin/internal/redact"
 	"github.com/dockfin/dockfin/internal/scheduler"
 	"github.com/dockfin/dockfin/internal/secrets"
@@ -170,6 +174,19 @@ func runServe() error {
 		Logger:     logger,
 		TaskRunner: sched,
 	}
+	// Panel HTTPS: Let's Encrypt IP certificate via Traefik (domain
+	// when a panel domain is configured). Plain HTTP stays as fallback.
+	panelTLS := &paneltls.Manager{
+		Dir:        cfg.DataDir,
+		Identifier: panelHTTPSIdentifier(cfg, st),
+		Enabled:    cfg.HTTPSEnabled,
+		Logger:     logger,
+	}
+	api.PanelTLS = panelTLS
+	panelTLS.SyncRoute = api.SyncPanelHTTPSRoute
+	panelTLS.RemoveRoute = api.RemovePanelHTTPSRoute
+	panelTLS.Load()
+	go panelTLS.Run(ctx)
 	api.StartJobs(ctx)
 	defer api.StopJobs()
 	if !cfg.IsDev() && cfg.MetricsToken == "" {
@@ -223,4 +240,33 @@ func runUpdater() error {
 	defer stop()
 	logger.Info("dockfin updater starting", "addr", addr, "dir", dir, "version", version.Version)
 	return updater.Run(ctx, addr, token, dir)
+}
+
+// panelHTTPSIdentifier picks the certificate name: configured panel
+// domain first, then instance public IPv4, then DOCKFIN_PUBLIC_IP.
+func panelHTTPSIdentifier(cfg *config.Config, st *store.Store) string {
+	if settings, err := st.GetInstanceSettings(context.Background()); err == nil {
+		if host := publicURLHost(settings.PublicURL); host != "" && net.ParseIP(host) == nil &&
+			host != "localhost" && strings.Contains(host, ".") &&
+			!strings.HasSuffix(host, ".sslip.io") && !strings.HasSuffix(host, ".nip.io") {
+			return host
+		}
+		if paneltls.ValidPublicIP(settings.PublicIPv4) {
+			return settings.PublicIPv4
+		}
+	}
+	if host := publicURLHost(cfg.PublicURL); host != "" && net.ParseIP(host) == nil &&
+		host != "localhost" && strings.Contains(host, ".") &&
+		!strings.HasSuffix(host, ".sslip.io") && !strings.HasSuffix(host, ".nip.io") {
+		return host
+	}
+	return cfg.PublicIP
+}
+
+func publicURLHost(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
 }

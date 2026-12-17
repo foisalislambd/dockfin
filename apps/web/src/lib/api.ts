@@ -1161,6 +1161,17 @@ export const api = {
 
   instanceSettings: () => request<{ settings: InstanceSettings }>('/api/v1/settings'),
   updaterStatus: () => request<{ updater: UpdaterInfo }>('/api/v1/settings/updater'),
+  panelHTTPSStatus: () => request<PanelHTTPSInfo>('/api/v1/settings/https'),
+  panelHTTPSRenew: () =>
+    request<PanelHTTPSInfo>('/api/v1/settings/https/renew', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  panelHTTPSToggle: (enabled: boolean) =>
+    request<PanelHTTPSInfo>('/api/v1/settings/https/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
   triggerUpdate: () =>
     request<{ status: string; image: string }>('/api/v1/settings/updater/update', {
       method: 'POST',
@@ -2439,6 +2450,17 @@ export type UpdaterInfo = {
   message: string
   helper_status?: string
   helper_image?: string
+}
+export type PanelHTTPSInfo = {
+  enabled: boolean
+  state: 'disabled' | 'waiting' | 'issuing' | 'active' | 'failed' | 'invalid_ip'
+  identifier?: string
+  is_ip: boolean
+  url?: string
+  issuer?: string
+  not_after?: string
+  last_error?: string
+  last_attempt?: string
 }
 export type InstanceSettingsPatch = {
   public_url?: string

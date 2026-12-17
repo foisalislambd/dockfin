@@ -1,0 +1,298 @@
+// Package paneltls manages panel HTTPS: https://<public-ip>/ with a
+// Let's Encrypt IP-address certificate (shortlived profile, ~160h), or
+// https://<panel-domain>/ with a classic certificate.
+//
+// Design (verified on a real VPS): Traefik owns host :80/:443 and its
+// ACME HTTP-01 handler intercepts every /.well-known/acme-challenge/
+// request, answering 404 for tokens it did not create — so a separate
+// panel ACME client cannot validate through it. Traefik v3.6 supports
+// ACME issuance profiles, therefore issuance/renewal is delegated to a
+// dedicated Traefik resolver (letsencrypt-ip, profile=shortlived, own
+// acme-ip.json storage) and this package only keeps the route synced
+// (via SSH, like the existing panel-domain route) and probes the
+// served certificate for Settings status. Plain HTTP :8000 always
+// stays up as fallback; nobody can be locked out by a cert failure.
+package paneltls
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Status struct {
+	Enabled     bool       `json:"enabled"`
+	State       string     `json:"state"` // disabled|waiting|issuing|active|failed|invalid_ip
+	Identifier  string     `json:"identifier,omitempty"`
+	IsIP        bool       `json:"is_ip"`
+	URL         string     `json:"url,omitempty"`
+	Issuer      string     `json:"issuer,omitempty"`
+	NotAfter    *time.Time `json:"not_after,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+	LastAttempt *time.Time `json:"last_attempt,omitempty"`
+}
+
+type Manager struct {
+	Dir        string // data dir; toggle persisted under Dir/tls
+	Identifier string // public IP or panel domain
+	Enabled    bool   // initial value; use SetEnabled at runtime
+	Logger     *slog.Logger
+	// SyncRoute writes the Traefik HTTPS route for the identifier
+	// (proxy.EnsurePanelHTTPSRoute over SSH to the local server).
+	SyncRoute func(ctx context.Context, identifier string) error
+	// RemoveRoute drops the route when disabled.
+	RemoveRoute func(ctx context.Context) error
+	// ProbeAddr overrides the TLS probe target (tests); default
+	// identifier:443.
+	ProbeAddr string
+
+	enabled  atomic.Bool
+	initOnce sync.Once
+	status   atomic.Pointer[Status]
+	busy     atomic.Bool
+}
+
+var ErrBusy = errors.New("panel HTTPS sync already in progress")
+
+func (m *Manager) log() *slog.Logger {
+	if m.Logger != nil {
+		return m.Logger
+	}
+	return slog.Default()
+}
+
+func (m *Manager) IsEnabled() bool {
+	m.initOnce.Do(func() { m.enabled.Store(m.Enabled) })
+	return m.enabled.Load()
+}
+
+func (m *Manager) SetEnabled(v bool) {
+	m.initOnce.Do(func() {})
+	m.enabled.Store(v)
+	if v {
+		m.setStatus(func(s *Status) {
+			if s.State == "disabled" || s.State == "" {
+				s.State = "waiting"
+			}
+		})
+	}
+}
+
+// SetEnabledPersist toggles panel HTTPS and persists the choice in the
+// data volume so it survives restarts/upgrades.
+func (m *Manager) SetEnabledPersist(ctx context.Context, v bool) error {
+	val := "0"
+	if v {
+		val = "1"
+	}
+	dir := filepath.Join(m.Dir, "tls")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "enabled"), []byte(val), 0o600); err != nil {
+		return err
+	}
+	m.SetEnabled(v)
+	if !v && m.RemoveRoute != nil {
+		_ = m.RemoveRoute(ctx)
+		m.setStatus(func(s *Status) { s.State = "disabled"; s.URL = "" })
+	}
+	return nil
+}
+
+// Load applies the persisted toggle, if any.
+func (m *Manager) Load() {
+	if raw, err := os.ReadFile(filepath.Join(m.Dir, "tls", "enabled")); err == nil {
+		m.SetEnabled(strings.TrimSpace(string(raw)) == "1")
+	}
+}
+
+// ValidPublicIP reports whether s is a globally routable IP literal.
+// Private/reserved/loopback addresses cannot get a public certificate.
+func ValidPublicIP(s string) bool {
+	addr, err := netip.ParseAddr(strings.TrimSpace(s))
+	if err != nil {
+		return false
+	}
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
+		return false
+	}
+	// netip counts CGNAT (100.64.0.0/10) and documentation ranges as
+	// global; Let's Encrypt will not issue for them.
+	for _, prefix := range []string{"100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24",
+		"198.51.100.0/24", "203.0.113.0/24", "198.18.0.0/15", "240.0.0.0/4",
+		"2001:db8::/32"} {
+		if p, err := netip.ParsePrefix(prefix); err == nil && p.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Manager) isIP() bool { return net.ParseIP(strings.TrimSpace(m.Identifier)) != nil }
+
+func (m *Manager) setStatus(mut func(*Status)) {
+	for {
+		old := m.status.Load()
+		next := Status{Enabled: m.IsEnabled(), Identifier: m.Identifier, IsIP: m.isIP()}
+		if old != nil {
+			next = *old
+			next.Enabled = m.IsEnabled()
+			next.Identifier = m.Identifier
+			next.IsIP = m.isIP()
+		}
+		mut(&next)
+		if m.status.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
+
+func (m *Manager) Status() Status {
+	if !m.IsEnabled() {
+		return Status{Enabled: false, State: "disabled", Identifier: m.Identifier, IsIP: m.isIP()}
+	}
+	if st := m.status.Load(); st != nil {
+		return *st
+	}
+	return Status{Enabled: true, State: "waiting", Identifier: m.Identifier, IsIP: m.isIP()}
+}
+
+// Run keeps the route synced and the status probed until ctx ends.
+// Sync is idempotent; probing is a single TLS handshake.
+func (m *Manager) Run(ctx context.Context) {
+	for {
+		delay := 15 * time.Minute // keep default-cert files synced after Traefik renewals
+		if m.IsEnabled() {
+			if err := m.Ensure(ctx, false); err != nil && ctx.Err() == nil {
+				m.log().Warn("panel HTTPS", "err", err)
+				delay = 10 * time.Minute // proxy may not be up yet on fresh installs
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+	}
+}
+
+// Ensure syncs the Traefik route and probes the served certificate.
+// Traefik issues/renews the certificate itself once the route exists;
+// a probe that finds no matching cert yet reports "issuing".
+func (m *Manager) Ensure(ctx context.Context, force bool) error {
+	if !m.IsEnabled() {
+		return errors.New("panel HTTPS is disabled")
+	}
+	identifier := strings.TrimSpace(m.Identifier)
+	if identifier == "" {
+		m.setStatus(func(s *Status) {
+			s.State = "invalid_ip"
+			s.LastError = "no public IP or panel domain configured"
+		})
+		return errors.New("no public IP or panel domain configured for panel HTTPS")
+	}
+	if m.isIP() && !ValidPublicIP(identifier) {
+		m.setStatus(func(s *Status) {
+			s.State = "invalid_ip"
+			s.LastError = identifier + " is not a public IP; set DOCKFIN_PUBLIC_IP to the server's public address (NAT setups need ports 80/443 reachable at that IP)"
+		})
+		return fmt.Errorf("%s is not a public IP", identifier)
+	}
+	if !m.busy.CompareAndSwap(false, true) {
+		return ErrBusy
+	}
+	defer m.busy.Store(false)
+	now := time.Now()
+	m.setStatus(func(s *Status) { s.LastAttempt = &now })
+	if m.SyncRoute != nil {
+		if err := m.SyncRoute(ctx, identifier); err != nil {
+			m.setStatus(func(s *Status) {
+				if s.State != "active" {
+					s.State = "failed"
+				}
+				s.LastError = err.Error()
+			})
+			return err
+		}
+	}
+	return m.probe(ctx, identifier)
+}
+
+func (m *Manager) probe(ctx context.Context, identifier string) error {
+	addr := m.ProbeAddr
+	if addr == "" {
+		addr = net.JoinHostPort(identifier, "443")
+	}
+	// Full verification: Go sends no SNI for IP literals (matching
+	// browsers, hence the default-cert sync) but still verifies the
+	// IP SAN against ServerName. "active" therefore means a browser
+	// would accept the certificate without a warning.
+	dialer := &tls.Dialer{Config: &tls.Config{
+		ServerName: identifier,
+		MinVersion: tls.VersionTLS12,
+	}}
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	conn, err := dialer.DialContext(probeCtx, "tcp", addr)
+	if err != nil {
+		m.setStatus(func(s *Status) {
+			s.State = "issuing"
+			s.LastError = "certificate not served yet: " + err.Error()
+		})
+		return nil // route synced; Traefik may still be issuing
+	}
+	defer conn.Close()
+	state := conn.(*tls.Conn).ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		m.setStatus(func(s *Status) { s.State = "issuing"; s.LastError = "no certificate served yet" })
+		return nil
+	}
+	leaf := state.PeerCertificates[0]
+	matched := false
+	if ip := net.ParseIP(identifier); ip != nil {
+		for _, san := range leaf.IPAddresses {
+			if san.Equal(ip) {
+				matched = true
+			}
+		}
+	} else {
+		for _, san := range leaf.DNSNames {
+			if strings.EqualFold(san, identifier) {
+				matched = true
+			}
+		}
+	}
+	na := leaf.NotAfter
+	if !matched || time.Now().After(leaf.NotAfter) {
+		m.setStatus(func(s *Status) {
+			s.State = "issuing"
+			s.Issuer = leaf.Issuer.CommonName
+			s.NotAfter = &na
+			s.LastError = "served certificate does not match " + identifier + " yet (issuance in progress)"
+		})
+		return nil
+	}
+	host := identifier
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	m.setStatus(func(s *Status) {
+		s.State = "active"
+		s.Issuer = leaf.Issuer.CommonName
+		s.NotAfter = &na
+		s.URL = "https://" + host + "/"
+		s.LastError = ""
+	})
+	return nil
+}
