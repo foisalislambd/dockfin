@@ -23,9 +23,11 @@ token gates only that first registration — once a user exists it has no
 effect, and you can remove it from `.env` or rotate it freely. Existing
 installs upgrading in place do not need one.
 
-Register promptly anyway, then set a panel domain with HTTPS
-(Settings → Domain) **before inviting real users**: until HTTPS is on,
-credentials and the session cookie travel in plain HTTP.
+Panel HTTPS (`https://<server-ip>/`, Let's Encrypt IP certificate) is
+live from the install moment, before first register, and the installer
+prints the https setup link. Register promptly anyway; a panel domain
+(Settings → Domain) is optional. Plain HTTP :8000 remains only as a
+fallback if certificate issuance is blocked (ports 80/443).
 
 ## Trust boundary
 
@@ -67,8 +69,8 @@ residual-risk list in [SECURITY_AUDIT.md](../SECURITY_AUDIT.md) before
 hosting other people's data.
 
 **Upgrading an existing install:** re-run the installer once from the
-v2.5.0 tag
-(`curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.0/scripts/install.sh | sudo bash`,
+v2.5.1 tag
+(`curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.1/scripts/install.sh | sudo bash`,
 or `scripts/install-dev.sh` for a local build). It rewrites the compose
 file without the socket and install-dir mounts on the panel, adds the
 `dockfin-updater` service, generates `DOCKFIN_UPDATER_TOKEN` in `.env`

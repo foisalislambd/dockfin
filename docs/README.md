@@ -5,7 +5,7 @@
 Pulls **`ghcr.io/foisalislambd/dockfin:latest`** from GitHub Packages, then starts the stack:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.0/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.1/scripts/install.sh | sudo bash
 ```
 
 Then open `http://YOUR_SERVER_IP:8000/` and register **immediately** — the first account becomes the admin, and the panel is reachable by anyone who finds the IP until you do. Put it behind a domain with HTTPS (Settings → Domain) as soon as you are in.

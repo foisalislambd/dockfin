@@ -139,6 +139,15 @@ if grep -q 'DOCKFIN_VERSION:-latest' scripts/install.sh; then
 fi
 grep -q 'cosign verify' scripts/install.sh \
   || fail "install.sh must verify the image signature when cosign is present"
+# Panel HTTPS must come up during install, before first register: the
+# installer waits for the IP certificate and prints the https register
+# link (http fallback only while issuance is pending).
+grep -q 'HTTPS_READY' scripts/install.sh || fail "install.sh does not wait for panel HTTPS"
+grep -q 'PANEL_BASE}/register?setup=' scripts/install.sh || fail "install.sh register link does not prefer https"
+if grep -q 'issued automatically after first register' scripts/install.sh; then
+  fail "install.sh still claims HTTPS waits for first register"
+fi
+
 grep -q "certificate-identity-regexp 'https://github.com/foisalislambd/dockfin/" scripts/install.sh \
   || fail "install.sh cosign verify must pin the release workflow identity"
 grep -q 'DOCKFIN_SKIP_COSIGN_VERIFY' scripts/install.sh \

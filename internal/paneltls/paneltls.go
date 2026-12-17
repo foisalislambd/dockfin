@@ -168,16 +168,37 @@ func (m *Manager) Status() Status {
 	return Status{Enabled: true, State: "waiting", Identifier: m.Identifier, IsIP: m.isIP()}
 }
 
+// syncDelay picks the next sync cadence from the current state.
+// While a certificate is still issuing (fresh install: Traefik needs
+// ~a minute for ACME, then the default-cert files must be synced),
+// retry quickly so https://<ip>/ becomes warning-free within a
+// minute or two of install. Once active, settle to a slow cadence
+// that only keeps default-cert files synced after Traefik renewals.
+func syncDelay(state string, ensureErr error) time.Duration {
+	if ensureErr != nil {
+		return 2 * time.Minute // proxy/SSH may still be coming up
+	}
+	switch state {
+	case "active":
+		return 15 * time.Minute
+	case "disabled", "invalid_ip":
+		return 15 * time.Minute
+	default: // waiting, issuing, failed
+		return 30 * time.Second
+	}
+}
+
 // Run keeps the route synced and the status probed until ctx ends.
 // Sync is idempotent; probing is a single TLS handshake.
 func (m *Manager) Run(ctx context.Context) {
 	for {
-		delay := 15 * time.Minute // keep default-cert files synced after Traefik renewals
+		delay := 15 * time.Minute
 		if m.IsEnabled() {
-			if err := m.Ensure(ctx, false); err != nil && ctx.Err() == nil {
+			err := m.Ensure(ctx, false)
+			if err != nil && ctx.Err() == nil {
 				m.log().Warn("panel HTTPS", "err", err)
-				delay = 10 * time.Minute // proxy may not be up yet on fresh installs
 			}
+			delay = syncDelay(m.Status().State, err)
 		}
 		select {
 		case <-ctx.Done():

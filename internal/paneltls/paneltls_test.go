@@ -3,6 +3,7 @@ package paneltls
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 func TestValidPublicIP(t *testing.T) {
@@ -47,5 +48,22 @@ func TestTogglePersist(t *testing.T) {
 	m2.Load()
 	if m2.IsEnabled() || m2.Status().State != "disabled" {
 		t.Fatalf("persisted disable not honored: %+v", m2.Status())
+	}
+}
+
+func TestSyncDelayFastUntilActive(t *testing.T) {
+	// Fresh install: certificate issuing must retry in seconds, not
+	// quarter-hours, so https://<ip>/ is warning-free soon after
+	// install — before first register.
+	for _, state := range []string{"waiting", "issuing", "failed", ""} {
+		if d := syncDelay(state, nil); d > time.Minute {
+			t.Errorf("syncDelay(%q) = %v, want fast retry", state, d)
+		}
+	}
+	if d := syncDelay("active", nil); d < 10*time.Minute {
+		t.Errorf("syncDelay(active) = %v, want slow cadence", d)
+	}
+	if d := syncDelay("issuing", context.DeadlineExceeded); d > 5*time.Minute {
+		t.Errorf("syncDelay with error = %v, want bounded retry", d)
 	}
 }
