@@ -10,6 +10,51 @@ The same version, or a lower one, does not create a release. Git tag, GitHub Rel
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-17
+
+Socket-proxy release: closes residual risk #1 from 2.4.0 (see
+[SECURITY_AUDIT.md](SECURITY_AUDIT.md)). No new migrations.
+
+### Security
+
+- **Docker socket removed from the panel.** The panel container no
+  longer mounts the host Docker socket (`docker.sock`) or the host
+  install directory, so a panel compromise alone is no longer
+  host-root-equivalent through the socket.
+- **Dedicated updater helper.** Self-update moves to a new
+  internal-only `dockfin-updater` service (the same image, run as
+  `dockfin updater`). It alone holds the Docker socket, publishes no
+  port, and is reachable only on the internal compose network. Every
+  request must present the shared secret `DOCKFIN_UPDATER_TOKEN`, and
+  the helper enforces a strict image allowlist: it will only
+  `docker compose pull` / `up` the Dockfin image itself — no arbitrary
+  images, containers, commands, or compose files. Compromise of the
+  updater, or of its token, remains host-root-equivalent; the token is
+  a host-root-grade secret. An account that can deploy to the host is
+  still effectively host root via SSH deploys — that boundary is
+  unchanged.
+- **Auto-update keeps working** through the helper. If the helper is
+  down or unreachable, Settings shows a visible failed update status
+  instead of silently doing nothing.
+
+### Upgrade notes
+
+- **Re-run the installer once** from the v2.4.1 tag
+  (`curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.1/scripts/install.sh | sudo bash`).
+  It rewrites compose without the socket/install-dir mounts on the
+  panel, adds the `dockfin-updater` service, and generates
+  `DOCKFIN_UPDATER_TOKEN` in `/data/dockfin/.env` if missing. Until you
+  re-run it, an old install keeps the legacy socket mount and the
+  legacy self-update path still works — but so does the old risk.
+  Auto-update on the new compose needs the helper running.
+- **`.env` gains a secret.** `DOCKFIN_UPDATER_TOKEN` (shared by panel
+  and updater) is host-root-equivalent: keep `.env` secret, and keep
+  the encrypted off-server `.env` backup current.
+- **Manual update fallback** (helper down, or you prefer it): re-run
+  the installer from the newer release tag, or edit the pinned image
+  tag in `/data/dockfin/docker-compose.yml` and run
+  `cd /data/dockfin && docker compose pull && docker compose up -d`.
+
 ## [2.4.0] - 2026-12-15
 
 Residual-risk release: closes most of the ranked residuals left open by

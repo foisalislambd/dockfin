@@ -27,7 +27,7 @@ func TestPrintUsageAndVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(out)
-	for _, want := range []string{"dockfin migrate", "dockfin serve", "dockfin worker", "dockfin version"} {
+	for _, want := range []string{"dockfin migrate", "dockfin serve", "dockfin worker", "dockfin updater", "dockfin version"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("usage missing %s\n%s", want, text)
 		}
@@ -93,5 +93,24 @@ func assertCLIExit(t *testing.T, envKey, envVal string, args []string, code int,
 	}
 	if !strings.Contains(buf.String(), want) {
 		t.Fatalf("output missing %q\n%s", want, buf.String())
+	}
+}
+
+func TestCLIUpdaterRequiresTokenWithoutConfig(t *testing.T) {
+	// No master key / database config: the helper must fail on its own
+	// token validation, proving it never reaches config.Load.
+	t.Setenv("DOCKFIN_MASTER_KEY", "")
+	t.Setenv("DOCKFIN_DATABASE_URL", "")
+	t.Setenv("DOCKFIN_UPDATER_TOKEN", "short")
+	if err := runUpdater(); err == nil || !strings.Contains(err.Error(), "DOCKFIN_UPDATER_TOKEN") {
+		t.Fatalf("%v", err)
+	}
+	// A valid token with an unusable address fails at listen, still
+	// without needing panel config.
+	t.Setenv("DOCKFIN_UPDATER_TOKEN", "test-updater-token-0123456789abcdef")
+	t.Setenv("DOCKFIN_UPDATER_ADDR", "not-an-addr")
+	t.Setenv("DOCKFIN_DIR", t.TempDir())
+	if err := runUpdater(); err == nil || !strings.Contains(err.Error(), "listen") {
+		t.Fatalf("%v", err)
 	}
 }

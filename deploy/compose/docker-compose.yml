@@ -21,7 +21,11 @@ services:
       - "127.0.0.1:6379:6379"
     profiles: ["redis"]
 
-  # Single image: API + Vite dashboard
+  # Single image: API + Vite dashboard.
+  # The panel has NO docker.sock and NO host install-dir mount: self-update
+  # goes through the dockfin-updater helper below (token-authenticated,
+  # compose-network only). Panel compromise is no longer host-root via the
+  # socket; the updater is the trust boundary.
   dockfin:
     build:
       context: ../..
@@ -32,7 +36,9 @@ services:
       DOCKFIN_DATABASE_URL: postgres://dockfin:dockfin@postgres:5432/dockfin?sslmode=disable
       DOCKFIN_HTTP_ADDR: ":8000"
       DOCKFIN_WEB_DIR: /app/web
-      DOCKFIN_DIR: /host/dockfin
+      DOCKFIN_UPDATER_URL: http://dockfin-updater:8090
+      # DOCKFIN_UPDATER_TOKEN comes from ../../.env via env_file above; it
+      # must match the token interpolated into dockfin-updater below.
       # No host /root/.ssh mount: bootstrap key record lives in the data
       # volume; the installer pre-authorizes it on the host. With this
       # manual compose, add /data/ssh/id_ed25519.pub to the host's
@@ -53,18 +59,71 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=2g
-    group_add:
-      - "${DOCKFIN_DOCKER_GID:-999}"
     ports:
       - "8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
+      # service_started, not service_healthy: a broken updater must degrade
+      # auto-update, not block the panel from starting.
+      dockfin-updater:
+        condition: service_started
     volumes:
       - dockfin-data:/data
-      # Auto-update drives docker compose on the host.
+    restart: unless-stopped
+
+  # Self-update helper: the ONLY service with docker.sock (host-root-
+  # equivalent) and the host install dir. Same image, `dockfin updater`.
+  # No published port, default compose network only (never the external
+  # tenant "dockfin" network), no data volume, and deliberately NO env_file:
+  # it gets only the updater token/dir/addr, never the master key or DB
+  # password. The token is interpolated by Compose, so it must be visible to
+  # interpolation: put DOCKFIN_UPDATER_TOKEN (>=32 chars, same value the
+  # panel reads from ../../.env) in ../../.env and run with
+  #   docker compose --env-file ../../.env -f deploy/compose/docker-compose.yml up -d
+  # (or export it in the shell). Compose fails closed if it is unset.
+  dockfin-updater:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.api
+    command: ["updater"]
+    environment:
+      DOCKFIN_UPDATER_TOKEN: "${DOCKFIN_UPDATER_TOKEN:?DOCKFIN_UPDATER_TOKEN is required in ../../.env (pass --env-file ../../.env)}"
+      DOCKFIN_UPDATER_ADDR: ":8090"
+      DOCKFIN_DIR: /host/dockfin
+    # Same entrypoint ownership phase as the panel (uid 10001 drop).
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=2g
+      # No data volume: /data is scratch HOME for the entrypoint/docker CLI.
+      - /data:rw,nosuid,nodev,size=64m
+    group_add:
+      - "${DOCKFIN_DOCKER_GID:-999}"
+    volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /data/dockfin:/host/dockfin
+    # Overrides the image HEALTHCHECK (panel :8000/health). /healthz needs
+    # the bearer token; $$ escapes Compose interpolation so the container
+    # shell expands the token from its own environment.
+    healthcheck:
+      test: ["CMD-SHELL", 'wget -q -O /dev/null --header="Authorization: Bearer $$DOCKFIN_UPDATER_TOKEN" http://127.0.0.1:8090/healthz']
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - default
 
 volumes:
   dockfin-pg:

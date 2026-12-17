@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Dockfin — production install (Ubuntu/Debian)
 #
-#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.1/scripts/install.sh | sudo bash
 #
 # Pulls the published image from GitHub Container Registry (GHCR), then starts
 # Postgres + Dockfin via Docker Compose. No manual .env editing.
@@ -12,7 +12,7 @@ set -euo pipefail
 # first. If cosign is present, the image signature is verified before start.
 #
 # Optional:
-#   DOCKFIN_VERSION=2.4.0          # image tag (default: this release, pinned)
+#   DOCKFIN_VERSION=2.4.1          # image tag (default: this release, pinned)
 #   DOCKFIN_IMAGE=ghcr.io/...:...  # full override
 #   DOCKFIN_DIR=/data/dockfin      # install directory
 #   DOCKFIN_SKIP_COSIGN_VERIFY=1   # skip signature check (unsigned old tags)
@@ -23,7 +23,7 @@ ENV_FILE="${DOCKFIN_DIR}/.env"
 
 # Production default: GitHub Packages (GHCR)
 GHCR_IMAGE="ghcr.io/foisalislambd/dockfin"
-VERSION="${DOCKFIN_VERSION:-2.4.0}"
+VERSION="${DOCKFIN_VERSION:-2.4.1}"
 IMAGE="${DOCKFIN_IMAGE:-${GHCR_IMAGE}:${VERSION}}"
 
 # Reject values that would break out of the generated .env / compose YAML.
@@ -45,7 +45,7 @@ echo "    Registry:    GitHub Container Registry (ghcr.io)"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Please run as root:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/install.sh | sudo bash"
+  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.1/scripts/install.sh | sudo bash"
   exit 1
 fi
 
@@ -120,6 +120,7 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   SETUP_TOKEN=$(openssl rand -hex 32)
   SETUP_TOKEN_GENERATED=1
   METRICS_TOKEN=$(openssl rand -hex 32)
+  UPDATER_TOKEN=$(openssl rand -hex 32)
   (umask 077; cat > "${ENV_FILE}" <<EOF
 DOCKFIN_ENV=production
 DOCKFIN_HTTP_ADDR=:8000
@@ -136,6 +137,7 @@ DOCKFIN_WEB_DIR=/app/web
 POSTGRES_PASSWORD=${DB_PASS}
 DOCKFIN_METRICS_TOKEN=${METRICS_TOKEN}
 DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}
+DOCKFIN_UPDATER_TOKEN=${UPDATER_TOKEN}
 DOCKFIN_AUTHORIZED_KEYS_FILE=/data/ssh/authorized_keys
 EOF
   )
@@ -167,6 +169,17 @@ else
   if ! grep -q '^DOCKFIN_AUTHORIZED_KEYS_FILE=' "${ENV_FILE}"; then
     echo "DOCKFIN_AUTHORIZED_KEYS_FILE=/data/ssh/authorized_keys" >> "${ENV_FILE}"
   fi
+  # Panel <-> dockfin-updater shared secret. Preserve a valid existing
+  # token; generate one on upgrade from pre-updater installs (or if the
+  # line is empty/too short, which the updater would refuse).
+  if ! grep -qE '^DOCKFIN_UPDATER_TOKEN=.{32,}' "${ENV_FILE}"; then
+    UPDATER_TOKEN=$(openssl rand -hex 32)
+    if grep -q '^DOCKFIN_UPDATER_TOKEN=' "${ENV_FILE}"; then
+      sed -i "s/^DOCKFIN_UPDATER_TOKEN=.*/DOCKFIN_UPDATER_TOKEN=${UPDATER_TOKEN}/" "${ENV_FILE}"
+    else
+      echo "DOCKFIN_UPDATER_TOKEN=${UPDATER_TOKEN}" >> "${ENV_FILE}"
+    fi
+  fi
   chmod 600 "${ENV_FILE}"
   echo "==> Using existing ${ENV_FILE}"
 fi
@@ -183,9 +196,10 @@ chmod 600 "${SSH_USER_HOME}/.ssh/authorized_keys"
 mkdir -p "${DOCKFIN_DIR}/ssh"
 chmod 700 "${DOCKFIN_DIR}/ssh"
 
-# Docker socket group: panel runs as uid 10001 and needs this group for
-# self-update/backup docker access. Persist it in .env so later
-# "docker compose pull && up -d" keeps it; entrypoint also detects it live.
+# Docker socket group: only the dockfin-updater helper mounts docker.sock
+# (the panel no longer does) and it runs as uid 10001, so it needs this
+# group. Persist it in .env so later "docker compose pull && up -d" keeps
+# it; the entrypoint also detects it live from the socket.
 DOCKER_GID="$(stat -c %g /var/run/docker.sock 2>/dev/null || getent group docker 2>/dev/null | cut -d: -f3 || true)"
 case "${DOCKER_GID}" in ''|*[!0-9]*) DOCKER_GID=999 ;; esac
 if grep -q '^DOCKFIN_DOCKER_GID=' "${ENV_FILE}"; then
@@ -218,14 +232,17 @@ services:
     networks:
       - default
 
+  # The panel has NO docker.sock and NO host install-dir mount: self-update
+  # goes through dockfin-updater (token-authenticated, compose-network
+  # only). The updater is the host-root trust boundary, not the panel.
   dockfin:
     image: ${IMAGE}
     pull_policy: always
     env_file: .env
     environment:
       DOCKFIN_HTTP_ADDR: ":8000"
-      # Auto-update runs "docker compose pull/up -d" against the install dir.
-      DOCKFIN_DIR: /host/dockfin
+      DOCKFIN_UPDATER_URL: http://dockfin-updater:8090
+      # DOCKFIN_UPDATER_TOKEN comes from .env via env_file above.
       DOCKFIN_AUTHORIZED_KEYS_FILE: /data/ssh/authorized_keys
     # Panel drops to uid 10001 in its entrypoint; these caps exist only for
     # that root ownership-migration phase and are dropped before exec.
@@ -242,23 +259,72 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=2g
-    group_add:
-      - "\${DOCKFIN_DOCKER_GID:-999}"
     ports:
       - "8000:8000"
     volumes:
       - dockfin-data:/data
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ${DOCKFIN_DIR}:/host/dockfin
     depends_on:
       postgres:
         condition: service_healthy
+      # service_started, not service_healthy: a broken updater must
+      # degrade auto-update, not block the panel from starting.
+      dockfin-updater:
+        condition: service_started
     restart: unless-stopped
     networks:
       default:
         aliases: [dockfin]
       dockfin:
         aliases: [dockfin]
+
+  # Self-update helper: the ONLY service with docker.sock (host-root-
+  # equivalent) and the host install dir. Same image, "dockfin updater".
+  # No published port, default compose network only (never the external
+  # tenant "dockfin" network), no data volume, and deliberately NO
+  # env_file: only the token/dir/addr below, never the master key or DB
+  # password. The token is interpolated by Compose from .env beside this
+  # file; Compose fails closed if it is unset.
+  dockfin-updater:
+    image: ${IMAGE}
+    pull_policy: always
+    command: ["updater"]
+    environment:
+      DOCKFIN_UPDATER_TOKEN: "\${DOCKFIN_UPDATER_TOKEN:?DOCKFIN_UPDATER_TOKEN is required in .env}"
+      DOCKFIN_UPDATER_ADDR: ":8090"
+      DOCKFIN_DIR: /host/dockfin
+    # Same entrypoint ownership phase as the panel (uid 10001 drop).
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=2g
+      # No data volume: /data is scratch HOME for the entrypoint/docker CLI.
+      - /data:rw,nosuid,nodev,size=64m
+    group_add:
+      - "\${DOCKFIN_DOCKER_GID:-999}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DOCKFIN_DIR}:/host/dockfin
+    # Overrides the image HEALTHCHECK (panel :8000/health). /healthz needs
+    # the bearer token; double-dollar escapes Compose interpolation so the
+    # container shell expands the token from its own environment.
+    healthcheck:
+      test: ["CMD-SHELL", 'wget -q -O /dev/null --header="Authorization: Bearer \$\$DOCKFIN_UPDATER_TOKEN" http://127.0.0.1:8090/healthz']
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - default
 
 networks:
   dockfin:
@@ -272,7 +338,7 @@ EOF
 
 echo "==> Pulling ${IMAGE}…"
 # Avoid host-exported DOCKFIN_* overriding compose/.env (breaks DB hostname).
-unset DOCKFIN_DATABASE_URL DOCKFIN_MASTER_KEY DOCKFIN_HTTP_ADDR DOCKFIN_PUBLIC_URL DOCKFIN_DOCKER_GID 2>/dev/null || true
+unset DOCKFIN_DATABASE_URL DOCKFIN_MASTER_KEY DOCKFIN_HTTP_ADDR DOCKFIN_PUBLIC_URL DOCKFIN_DOCKER_GID DOCKFIN_UPDATER_TOKEN DOCKFIN_UPDATER_URL 2>/dev/null || true
 
 if ! docker compose pull; then
   echo ""
@@ -343,7 +409,9 @@ seed_bootstrap_key() {
     chown -R 10001:10001 /data/ssh /data/home 2>/dev/null || true
     chmod 700 /data/ssh
   ' sh "${pub}" < "${key}"
-  # Self-update (panel uid 10001) rewrites compose and reads .env.
+  # The dockfin-updater helper (uid 10001) rewrites compose during
+  # self-update and reads .env for Compose interpolation; the panel itself
+  # no longer mounts the install dir. Keep .env 0600 either way.
   chown 10001:10001 "${COMPOSE_FILE}" "${ENV_FILE}" 2>/dev/null || true
   chmod 644 "${COMPOSE_FILE}"
   chmod 600 "${ENV_FILE}"
@@ -391,6 +459,10 @@ else
   echo "Next: open the URL and register your admin account (setup token is in ${ENV_FILE})."
 fi
 echo "First register auto-adds this VPS as a server. Then create a project and deploy."
+echo ""
+echo "Auto-update runs through the dockfin-updater helper container (the only"
+echo "service with docker.sock; no published port). If it is unhealthy, check:"
+echo "  cd ${DOCKFIN_DIR} && docker compose ps && docker compose logs dockfin-updater"
 echo ""
 echo "Update later (this install is pinned to ${IMAGE}):"
 echo "  re-run the installer from the newer release tag, or:"

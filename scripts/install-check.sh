@@ -34,16 +34,83 @@ done
 # Production image must carry a healthcheck.
 grep -q '^HEALTHCHECK' deploy/docker/Dockerfile.api || fail "Dockerfile.api lacks HEALTHCHECK"
 
-# Privilege split: panel must not run as root or mount host SSH keys.
+# Extract one compose service block (2-space service keys) from a compose
+# file or from an installer's compose heredoc, so panel vs updater
+# assertions do not bleed into each other.
+service_block() { # file service
+  awk -v svc="$2" '
+    $0 ~ "^  " svc ":" { inblock = 1; print; next }
+    inblock && /^  [A-Za-z0-9_-]+:/ { exit }
+    inblock && /^  #/ { exit }
+    inblock && /^[^ ]/ { exit }
+    inblock { print }
+  ' "$1"
+}
+
+# Privilege split: panel must not run as root, mount host SSH keys, or hold
+# docker.sock / the host install dir / the docker group. Only the
+# dockfin-updater helper gets the socket (host-root trust boundary), on the
+# default compose network with no published port and no env_file (so it
+# never sees the master key or DB password).
 for f in scripts/install.sh scripts/install-dev.sh deploy/compose/docker-compose.yml; do
   if grep -qE ':/root/\.ssh|/root/\.ssh:' "$f"; then
     fail "$f mounts host /root/.ssh into the panel"
   fi
-  grep -q 'cap_drop:' "$f" || fail "$f lacks cap_drop for the panel"
-  grep -q 'no-new-privileges:true' "$f" || fail "$f lacks no-new-privileges for the panel"
-  grep -q 'read_only: true' "$f" || fail "$f panel rootfs is not read-only"
-  grep -q 'group_add:' "$f" || fail "$f lacks docker group_add for the panel"
+  grep -q 'cap_drop:' "$f" || fail "$f lacks cap_drop"
+  grep -q 'no-new-privileges:true' "$f" || fail "$f lacks no-new-privileges"
+  grep -q 'read_only: true' "$f" || fail "$f rootfs is not read-only"
   grep -q 'DOCKFIN_AUTHORIZED_KEYS_FILE' "$f" || fail "$f does not point bootstrap at the data-volume authorized_keys"
+  if grep -qE '^[[:space:]]*-[[:space:]]*"[^"]*:8090"' "$f"; then
+    fail "$f publishes the updater port 8090"
+  fi
+  panel="$(service_block "$f" dockfin)"
+  updater="$(service_block "$f" dockfin-updater)"
+  [ -n "$panel" ] || fail "$f has no dockfin panel service block"
+  [ -n "$updater" ] || fail "$f has no dockfin-updater service block"
+  if printf '%s\n' "$panel" | grep -q 'docker.sock'; then
+    fail "$f panel service mounts docker.sock (updater only)"
+  fi
+  if printf '%s\n' "$panel" | grep -q 'group_add:'; then
+    fail "$f panel service has group_add (docker group is updater only)"
+  fi
+  if printf '%s\n' "$panel" | grep -q '/host/dockfin'; then
+    fail "$f panel service mounts the host install dir (updater only)"
+  fi
+  printf '%s\n' "$panel" | grep -q 'DOCKFIN_UPDATER_URL: http://dockfin-updater:8090' \
+    || fail "$f panel does not point DOCKFIN_UPDATER_URL at dockfin-updater"
+  printf '%s\n' "$panel" | grep -qE '^[[:space:]]+dockfin-updater:$' \
+    || fail "$f panel does not depend_on dockfin-updater"
+  printf '%s\n' "$updater" | grep -q 'command: \["updater"\]' \
+    || fail "$f updater does not run the updater command"
+  printf '%s\n' "$updater" | grep -q '/var/run/docker.sock:/var/run/docker.sock' \
+    || fail "$f updater lacks the docker.sock mount"
+  printf '%s\n' "$updater" | grep -q ':/host/dockfin' \
+    || fail "$f updater lacks the host install-dir mount"
+  printf '%s\n' "$updater" | grep -q 'group_add:' \
+    || fail "$f updater lacks docker group_add"
+  printf '%s\n' "$updater" | grep -q 'DOCKFIN_UPDATER_TOKEN:.*DOCKFIN_UPDATER_TOKEN:?' \
+    || fail "$f updater token is not fail-closed interpolation"
+  printf '%s\n' "$updater" | grep -q 'cap_drop:' \
+    || fail "$f updater lacks cap_drop"
+  printf '%s\n' "$updater" | grep -q 'no-new-privileges:true' \
+    || fail "$f updater lacks no-new-privileges"
+  printf '%s\n' "$updater" | grep -q 'read_only: true' \
+    || fail "$f updater rootfs is not read-only"
+  printf '%s\n' "$updater" | grep -q -- '- default' \
+    || fail "$f updater is not on the default compose network"
+  if printf '%s\n' "$updater" | grep -qE 'env_file:|ports:|dockfin-data|aliases:'; then
+    fail "$f updater must have no env_file, no ports, no data volume, no tenant-network alias"
+  fi
+done
+for f in scripts/install.sh scripts/install-dev.sh; do
+  grep -q 'UPDATER_TOKEN=$(openssl rand -hex 32)' "$f" \
+    || fail "$f does not generate the updater token"
+  grep -q 'DOCKFIN_UPDATER_TOKEN=${UPDATER_TOKEN}' "$f" \
+    || fail "$f does not write DOCKFIN_UPDATER_TOKEN to .env"
+  grep -qE "grep -qE '\^DOCKFIN_UPDATER_TOKEN=" "$f" \
+    || fail "$f does not add the updater token to existing installs"
+  grep -q 'unset .*DOCKFIN_UPDATER_TOKEN .*DOCKFIN_UPDATER_URL' "$f" \
+    || fail "$f does not unset host updater vars before compose"
 done
 for f in scripts/install.sh scripts/install-dev.sh; do
   grep -q 'seed_bootstrap_key' "$f" || fail "$f does not pre-authorize/seed the bootstrap key"

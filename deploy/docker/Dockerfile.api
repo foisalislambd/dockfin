@@ -27,15 +27,19 @@ RUN GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath \
 
 FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # git + openssh: compose auto-detect / local git operations inside the API container
-# docker-cli + compose: control-plane self-update via mounted docker.sock
+# docker-cli + compose: used ONLY by the dockfin-updater service (same
+# image, `dockfin updater`), the sole container with docker.sock mounted;
+# the panel has no socket and talks to the updater over the compose network
 # util-linux (real setpriv; the BusyBox applet lacks --reuid) + su-exec fallback:
 # entrypoint privilege drop
 RUN apk add --no-cache ca-certificates tzdata git openssh-client docker-cli docker-cli-compose util-linux su-exec
-# Panel runs as this unprivileged user. The entrypoint starts as root only
-# to migrate ownership of pre-existing root-owned /data volumes, then drops
-# to 10001 with no capabilities and no-new-privs before exec'ing dockfin.
-# docker.sock access (host-root-equivalent) is via its group, added by the
-# entrypoint/compose group_add — see docs/PRODUCTION.md trust boundary.
+# Panel and updater run as this unprivileged user. The entrypoint starts
+# as root only to migrate ownership of pre-existing root-owned /data
+# volumes, then drops to 10001 with no capabilities and no-new-privs
+# before exec'ing dockfin. Trust boundary: docker.sock (host-root-
+# equivalent) is mounted only into dockfin-updater, reached via its group
+# (entrypoint/compose group_add); the panel never sees the socket or the
+# host install dir. See docs/PRODUCTION.md.
 RUN addgroup -g 10001 dockfin \
  && adduser -D -H -u 10001 -G dockfin -h /data/home -s /sbin/nologin dockfin \
  && mkdir -p /data/ssh /data/home \
@@ -54,7 +58,9 @@ ENV DOCKFIN_TEMPLATES_DIR=/app/templates \
     HOME=/data/home
 EXPOSE 8000
 VOLUME ["/data"]
-# BusyBox wget ships with alpine; /health needs no auth.
+# BusyBox wget ships with alpine; /health needs no auth. This is the PANEL
+# healthcheck: compose overrides it for dockfin-updater (token-authenticated
+# wget to 127.0.0.1:8090/healthz), since the updater serves no :8000.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:8000/health || exit 1
 ENTRYPOINT ["/usr/local/bin/dockfin-entrypoint", "dockfin"]
