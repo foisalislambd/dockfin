@@ -3,11 +3,26 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/dockfin/dockfin/internal/store"
 	"github.com/dockfin/dockfin/internal/testkit"
 )
+
+func TestComposeProjectVolumePruneArgs(t *testing.T) {
+	args := composeProjectVolumePruneArgs("dockfin-svc-abcd1234")
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "volume prune") || !strings.Contains(joined, "--all") {
+		t.Fatalf("named compose volumes need prune --all: %v", args)
+	}
+	if !strings.Contains(joined, "label=com.docker.compose.project=dockfin-svc-abcd1234") {
+		t.Fatalf("must filter by compose project: %v", args)
+	}
+	if strings.Contains(joined, "dockfin-svc-other") {
+		t.Fatal("must not mention another project")
+	}
+}
 
 // A deployed app whose server record is gone must NOT be silently
 // DB-deleted (containers would orphan while Dockfin claims deleted):

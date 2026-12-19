@@ -1,9 +1,22 @@
 package scheduler
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
+
+func TestLegacyAutoUpdateRejectsDisallowedImage(t *testing.T) {
+	r := &Runner{}
+	status, msg := r.performAutoUpdateLegacy(context.Background(), "evil.example/foisalislambd/dockfin:latest")
+	if status != "failed" || !strings.Contains(msg, "refusing auto-update") {
+		t.Fatalf("status=%q msg=%q", status, msg)
+	}
+	status, msg = r.performAutoUpdate(context.Background(), "ghcr.io/foisalislambd/dockfin:latest;rm")
+	if status != "failed" || !strings.Contains(msg, "refusing auto-update") {
+		t.Fatalf("performAutoUpdate status=%q msg=%q", status, msg)
+	}
+}
 
 func TestUpdateImageRef(t *testing.T) {
 	cases := []struct {

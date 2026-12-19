@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -803,14 +804,60 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request, cfg *config.Conf
 	})
 }
 
-// cookieSecureForRequest uses TLS termination on this process or explicit config.
-// X-Forwarded-Proto is intentionally ignored: with chi RealIP, clients can spoof
-// X-Forwarded-For to a private IP and force Secure cookies (breaking HTTP logins).
+// cookieSecureForRequest marks the session cookie Secure on HTTPS access.
+// Direct TLS on this process always qualifies. X-Forwarded-Proto is honored
+// only when DOCKFIN_TRUST_PROXY is set: port 8000 is published, so an
+// arbitrary client could otherwise spoof the header. When the instance is
+// HTTPS-capable (https PUBLIC_URL / CookieSecure, or production panel
+// HTTPS), requests whose Host is not the plain :8000 fallback are treated
+// as Traefik HTTPS (Host is the public IP or domain, no panel port).
+// Plain HTTP :8000 and local dev stay without Secure so those logins work.
 func cookieSecureForRequest(r *http.Request, cfg *config.Config) bool {
 	if r != nil && r.TLS != nil {
 		return true
 	}
-	return cfg != nil && cfg.CookieSecure
+	if cfg != nil && cfg.TrustProxy && r != nil && forwardedProtoHTTPS(r.Header.Get("X-Forwarded-Proto")) {
+		return true
+	}
+	if cfg != nil && (cfg.CookieSecure || cfg.HTTPSEnabled) && r != nil && !directPanelHTTPFallback(r, cfg) {
+		return true
+	}
+	return false
+}
+
+func forwardedProtoHTTPS(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	if i := strings.IndexByte(raw, ','); i >= 0 {
+		raw = raw[:i]
+	}
+	return strings.EqualFold(strings.TrimSpace(raw), "https")
+}
+
+// directPanelHTTPFallback reports whether this request hit the published
+// panel port (default 8000) over plain HTTP, which must keep working
+// without Secure cookies.
+func directPanelHTTPFallback(r *http.Request, cfg *config.Config) bool {
+	if r == nil {
+		return true
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		return true
+	}
+	_, port, err := net.SplitHostPort(host)
+	if err != nil {
+		// No port: browser HTTPS (443) or HTTP (80) via Traefik, not :8000.
+		return false
+	}
+	if port == "443" {
+		return false
+	}
+	// Any explicit non-443 port is a direct HTTP hit (:8000, Vite :5173).
+	_ = cfg
+	return true
 }
 
 func mapStoreErr(w http.ResponseWriter, err error) {
