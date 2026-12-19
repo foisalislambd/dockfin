@@ -312,6 +312,9 @@ func reconcileDecision(url string, lastAt *time.Time, helper *updaterStatusRespo
 }
 
 func (r *Runner) performAutoUpdate(ctx context.Context, image string) (string, string) {
+	if err := updater.ValidateImage(image); err != nil {
+		return "failed", "refusing auto-update: " + err.Error()
+	}
 	if url := updaterURL(); url != "" {
 		return performAutoUpdateViaHelper(ctx, url, image)
 	}
@@ -349,6 +352,9 @@ func performAutoUpdateViaHelper(ctx context.Context, url, image string) (string,
 // performAutoUpdateLegacy is the pre-helper path: the panel itself holds
 // docker.sock and runs compose pull/up in the host compose directory.
 func (r *Runner) performAutoUpdateLegacy(ctx context.Context, image string) (string, string) {
+	if err := updater.ValidateImage(image); err != nil {
+		return "failed", "refusing auto-update: " + err.Error()
+	}
 	dir := autoUpdateDir()
 	composePath := dir + "/docker-compose.yml"
 	if content, err := os.ReadFile(composePath); err == nil {

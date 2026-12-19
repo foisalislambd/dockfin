@@ -276,11 +276,15 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			newUser, _, createErr := a.Store.CreateUserOAuth(r.Context(), profile.Email, name)
-			releaseRegister()
 			if createErr != nil {
+				releaseRegister()
 				mapStoreErr(w, createErr)
 				return
 			}
+			if usersBefore == 0 {
+				_ = a.lockRegistrationAfterFirstUser(r.Context(), usersBefore)
+			}
+			releaseRegister()
 			user = newUser
 			if !profile.EmailVerified {
 				// Fresh account from an unverified provider email: allowed

@@ -140,6 +140,19 @@ if ! [[ "${PUBLIC_IP}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
   PUBLIC_IP="127.0.0.1"
 fi
 
+# Production panel HTTPS is on unless the operator disables it. When it
+# is on, PUBLIC_URL must be the https origin so session cookies and
+# generated links match how the dashboard is actually opened.
+panel_https_wanted() {
+  case "${DOCKFIN_HTTPS_ENABLED:-}" in
+    0|false|no|FALSE|NO) return 1 ;;
+  esac
+  if [[ -f "${ENV_FILE}" ]] && grep -qE '^DOCKFIN_HTTPS_ENABLED=(0|false|no)$' "${ENV_FILE}"; then
+    return 1
+  fi
+  [[ "${PUBLIC_IP}" != "127.0.0.1" ]]
+}
+
 SETUP_TOKEN=""
 SETUP_TOKEN_GENERATED=0
 EXISTING_ENV=0
@@ -150,6 +163,10 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   SETUP_TOKEN_GENERATED=1
   METRICS_TOKEN=$(openssl rand -hex 32)
   UPDATER_TOKEN=$(openssl rand -hex 32)
+  PUBLIC_URL_VALUE="http://${PUBLIC_IP}:8000"
+  if panel_https_wanted; then
+    PUBLIC_URL_VALUE="https://${PUBLIC_IP}"
+  fi
   (umask 077; cat > "${ENV_FILE}" <<EOF
 DOCKFIN_ENV=production
 DOCKFIN_HTTP_ADDR=:8000
@@ -157,7 +174,7 @@ DOCKFIN_DATABASE_URL=postgres://dockfin:${DB_PASS}@postgres:5432/dockfin?sslmode
 DOCKFIN_MASTER_KEY=${MASTER_KEY}
 DOCKFIN_MASTER_KEY_OLD=
 DOCKFIN_CORS_ORIGINS=http://${PUBLIC_IP}:8000,https://${PUBLIC_IP}
-DOCKFIN_PUBLIC_URL=http://${PUBLIC_IP}:8000
+DOCKFIN_PUBLIC_URL=${PUBLIC_URL_VALUE}
 DOCKFIN_PUBLIC_IP=${PUBLIC_IP}
 DOCKFIN_BOOTSTRAP_SELF=1
 DOCKFIN_DATA_DIR=/data
@@ -218,6 +235,21 @@ else
       sed -i "s/^DOCKFIN_UPDATER_TOKEN=.*/DOCKFIN_UPDATER_TOKEN=${UPDATER_TOKEN}/" "${ENV_FILE}"
     else
       echo "DOCKFIN_UPDATER_TOKEN=${UPDATER_TOKEN}" >> "${ENV_FILE}"
+    fi
+  fi
+  # Upgrade: rewrite only the installer default HTTP origin so a custom
+  # domain PUBLIC_URL is left alone. HTTPS panel + matching PUBLIC_URL
+  # is what marks session cookies Secure on Traefik HTTPS.
+  if panel_https_wanted; then
+    CURRENT_PUBLIC_URL=$(grep '^DOCKFIN_PUBLIC_URL=' "${ENV_FILE}" | cut -d= -f2- || true)
+    if [[ "${CURRENT_PUBLIC_URL}" == "http://${PUBLIC_IP}:8000" || "${CURRENT_PUBLIC_URL}" == "http://${PUBLIC_IP}:8000/" ]]; then
+      if grep -q '^DOCKFIN_PUBLIC_URL=' "${ENV_FILE}"; then
+        sed -i "s|^DOCKFIN_PUBLIC_URL=.*|DOCKFIN_PUBLIC_URL=https://${PUBLIC_IP}|" "${ENV_FILE}"
+      else
+        echo "DOCKFIN_PUBLIC_URL=https://${PUBLIC_IP}" >> "${ENV_FILE}"
+      fi
+    elif [[ -z "${CURRENT_PUBLIC_URL}" ]]; then
+      echo "DOCKFIN_PUBLIC_URL=https://${PUBLIC_IP}" >> "${ENV_FILE}"
     fi
   fi
   chmod 600 "${ENV_FILE}"

@@ -144,6 +144,10 @@ grep -q 'cosign verify' scripts/install.sh \
 # link (http fallback only while issuance is pending).
 grep -q 'HTTPS_READY' scripts/install.sh || fail "install.sh does not wait for panel HTTPS"
 grep -q 'PANEL_BASE}/register?setup=' scripts/install.sh || fail "install.sh register link does not prefer https"
+grep -q 'PUBLIC_URL_VALUE="https://${PUBLIC_IP}"' scripts/install.sh \
+  || fail "install.sh must set DOCKFIN_PUBLIC_URL to https://IP when panel HTTPS is enabled"
+grep -q 'DOCKFIN_PUBLIC_URL=https://${PUBLIC_IP}' scripts/install.sh \
+  || fail "install.sh upgrade path must rewrite the default HTTP PUBLIC_URL to https"
 if grep -q 'issued automatically after first register' scripts/install.sh; then
   fail "install.sh still claims HTTPS waits for first register"
 fi

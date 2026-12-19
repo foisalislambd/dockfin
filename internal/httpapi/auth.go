@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/mail"
@@ -61,6 +62,21 @@ const maxPasswordBytes = 1024
 // present DOCKFIN_SETUP_TOKEN. Once any user exists the token is
 // irrelevant (registration is locked, and an admin re-enabling it must
 // not resurrect the setup gate).
+// lockRegistrationAfterFirstUser closes open registration once the
+// instance has its first account, matching password first-register.
+func (a *API) lockRegistrationAfterFirstUser(ctx context.Context, usersBefore int) bool {
+	if usersBefore != 0 || a == nil || a.Store == nil {
+		return false
+	}
+	if err := a.Store.SetRegistrationEnabled(ctx, false); err != nil {
+		if a.Logger != nil {
+			a.Logger.Warn("failed to disable registration after first user", "error", err.Error())
+		}
+		return false
+	}
+	return true
+}
+
 func (a *API) setupTokenRequired(usersBefore int) bool {
 	return a.Cfg != nil && a.Cfg.SetupToken != "" && usersBefore == 0
 }
@@ -182,16 +198,7 @@ func (a *API) handleRegister(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	registrationLocked := false
-	if usersBefore == 0 {
-		if err := a.Store.SetRegistrationEnabled(r.Context(), false); err != nil {
-			if a.Logger != nil {
-				a.Logger.Warn("failed to disable registration after first user", "error", err.Error())
-			}
-		} else {
-			registrationLocked = true
-		}
-	}
+	registrationLocked := a.lockRegistrationAfterFirstUser(r.Context(), usersBefore)
 	releaseRegister()
 	a.recordAuth(r, user, user.Email, "register", "Registered an account", http.StatusCreated)
 	token, err := crypto.RandomToken(32)

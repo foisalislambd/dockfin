@@ -154,6 +154,14 @@ func (a *API) noteDeleteFailure(job *store.BackgroundJob, cause error) {
 
 var composeProjectRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
+// composeProjectVolumePruneArgs removes unused volumes for one compose
+// project. Docker 23+ skips named volumes on `volume prune` unless
+// `--all` is set; the project label filter keeps other stacks untouched.
+func composeProjectVolumePruneArgs(project string) []string {
+	return []string{"docker", "volume", "prune", "-f", "--all",
+		"--filter", "label=com.docker.compose.project=" + project}
+}
+
 // sweepComposeProject removes every container (and, when asked, volume)
 // carrying the compose project label. This is the authoritative cleanup
 // for compose-based resources: `docker compose down` needs the compose
@@ -170,8 +178,7 @@ func sweepComposeProject(ctx context.Context, client *ssh.Client, project string
 		return err
 	}
 	if deleteVolumes {
-		if err := runChecked(ctx, client, "docker", "volume", "prune", "-f",
-			"--filter", "label=com.docker.compose.project="+project); err != nil {
+		if err := runChecked(ctx, client, composeProjectVolumePruneArgs(project)...); err != nil {
 			return err
 		}
 	}

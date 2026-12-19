@@ -43,13 +43,16 @@ func (a *API) applyApplicationPower(ctx context.Context, teamID uuid.UUID, app *
 	if err != nil {
 		return err
 	}
-	if action != "stop" && app.BuildPack == "dockercompose" {
+	if action != "stop" {
 		// Prepared compose declares the environment network external;
-		// recreate it if pruned while the stack was down.
+		// recreate it if pruned while the stack was down. Single-container
+		// apps need the same network before start/restart isolation.
 		if envNet := environmentNetworkName(app.EnvironmentID); envNet != "" {
-			swarm := dest != nil && strings.EqualFold(strings.TrimSpace(dest.Kind), "swarm")
-			if _, err := proxy.EnsureEnvironmentNetwork(client, app.EnvironmentID.String(), swarm); err != nil {
-				return fmt.Errorf("environment network: %w", err)
+			if app.BuildPack != "dockercompose" || app.ComposePrepare {
+				swarm := dest != nil && strings.EqualFold(strings.TrimSpace(dest.Kind), "swarm")
+				if _, err := proxy.EnsureEnvironmentNetwork(client, app.EnvironmentID.String(), swarm); err != nil {
+					return fmt.Errorf("environment network: %w", err)
+				}
 			}
 		}
 	}
@@ -90,6 +93,14 @@ func (a *API) applyApplicationPower(ctx context.Context, teamID uuid.UUID, app *
 				cname := "dockfin-" + app.ID.String()
 				_, _, _ = sshx.RunArgsContext(ctx, extraClient, "docker", action, cname)
 			}
+			if action != "stop" {
+				_ = a.migrateApplicationNetworks(ctx, teamID, app, extraDest, extraClient)
+			}
+		}
+	}
+	if action != "stop" {
+		if err := a.migrateApplicationNetworks(ctx, teamID, app, dest, client); err != nil {
+			return err
 		}
 	}
 	return a.Store.UpdateApplicationStatus(ctx, app.ID, statusOnOK)
