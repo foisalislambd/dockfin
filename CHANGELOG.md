@@ -8,24 +8,29 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
-## [Unreleased]
+## [2.5.2] - 2026-12-19
 
 ### Fixed
 
-- **HTTPS session cookies get `Secure`.** Traefik-terminated panel HTTPS
-  now marks `dockfin_session` Secure (https `DOCKFIN_PUBLIC_URL` /
-  production panel HTTPS, Host without `:8000`). `X-Forwarded-Proto` is
-  honored only when `DOCKFIN_TRUST_PROXY=1`. Plain HTTP `:8000` and local
-  dev stay without Secure. Production `install.sh` writes
+- **HTTPS login session cookies get the `Secure` flag behind Traefik
+  panel HTTPS.** Traefik-terminated panel HTTPS now marks
+  `dockfin_session` Secure (https `DOCKFIN_PUBLIC_URL` / production
+  panel HTTPS, Host without `:8000`). `X-Forwarded-Proto` is honored
+  only when `DOCKFIN_TRUST_PROXY=1`. Plain HTTP `:8000` and local dev
+  stay without Secure. Production `install.sh` writes
   `DOCKFIN_PUBLIC_URL=https://<ip>` when panel HTTPS is enabled.
-- **Application start/restart applies v2.4.0 network isolation.** Pre-isolation
-  apps are attached to the environment network (and detached from the shared
-  ingress network when not proxy-exposed). Custom networks and host-mode
-  containers are left alone.
-- **Delete cleanup removes named Compose volumes** when the compose file is
-  gone (`docker volume prune --all` with the project label filter).
-- **OAuth first account locks registration**, matching password first-register.
-- **Legacy in-panel auto-update enforces the helper image allowlist.**
+- **Application start/restart migrates pre-isolation containers onto
+  their environment network (`dockfin-env-<uuid>`).** Pre-isolation
+  apps are attached to the environment network (and detached from the
+  shared ingress network when not proxy-exposed). Custom networks and
+  host-mode containers are left alone.
+- **Delete cleanup adds `--all` to Compose project `docker volume
+  prune`** so named volumes are removed when the compose file is gone
+  (project label filter keeps other stacks untouched).
+- **OAuth first-account registration locks registration**
+  (`SetRegistrationEnabled(false)`), matching password first-register.
+- **Legacy in-panel auto-update enforces `updater.ValidateImage`
+  allowlist.**
 
 ## [2.5.1] - 2026-12-17
 
