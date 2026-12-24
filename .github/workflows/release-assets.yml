@@ -1,0 +1,72 @@
+name: Release assets (backfill)
+
+# Attach install.sh / docker-compose.yml / checksums.txt to an
+# already-published release (releases before asset automation have an
+# empty asset list). Assets are generated from the tagged tree, so the
+# installer and compose match that exact version.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Existing release version (e.g. 2.7.5)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-assets-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Normalize version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          V="${INPUT_VERSION#v}"
+          if ! [[ "${V}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "version must be X.Y.Z (got ${INPUT_VERSION})" >&2
+            exit 1
+          fi
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${V}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build assets from the tagged tree
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          git rev-parse "${TAG}" >/dev/null
+          mkdir -p /tmp/tag-tree
+          git archive "${TAG}" | tar -x -C /tmp/tag-tree
+          # The asset script may not exist in old tags; use main's copy
+          # against the tagged install.sh.
+          cp scripts/release-assets.sh /tmp/tag-tree/scripts/release-assets.sh
+          (cd /tmp/tag-tree && bash scripts/release-assets.sh "${VER}" /tmp/release-assets)
+          ls -l /tmp/release-assets
+          (cd /tmp/release-assets && sha256sum -c checksums.txt)
+
+      - name: Upload assets to the existing release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
+          gh release upload "${TAG}" /tmp/release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" --clobber
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --json assets --jq '.assets[] | "\(.name) \(.size)"'

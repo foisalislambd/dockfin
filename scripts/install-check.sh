@@ -208,4 +208,25 @@ grep -q "dockfin/v${VERSION}/scripts/install.sh" website/src/pages/index.astro \
 grep -q "dockfin/v${VERSION}/scripts/install.sh" scripts/install.sh \
   || fail "install.sh self-reference is not pinned to v${VERSION}"
 
+# Release page assets: installer + production compose + checksums are
+# attached by the release workflow, generated from the tagged tree.
+bash -n scripts/release-assets.sh || fail "syntax error in scripts/release-assets.sh"
+grep -q 'scripts/release-assets.sh' .github/workflows/release.yml \
+  || fail "release workflow does not build release assets"
+grep -q 'fail_on_unmatched_files: true' .github/workflows/release.yml \
+  || fail "release workflow must fail if an asset file is missing"
+ASSET_TMP="$(mktemp -d)"
+trap 'rm -rf "${ASSET_TMP}"' EXIT
+bash scripts/release-assets.sh "${VERSION}" "${ASSET_TMP}" >/dev/null \
+  || fail "release-assets.sh failed for ${VERSION}"
+(cd "${ASSET_TMP}" && sha256sum -c checksums.txt >/dev/null) \
+  || fail "release asset checksums do not verify"
+grep -q "ghcr.io/foisalislambd/dockfin:${VERSION}" \
+  "${ASSET_TMP}/dockfin-${VERSION}-docker-compose.yml" \
+  || fail "compose release asset image is not pinned to ${VERSION}"
+if grep -q 'POSTGRES_PASSWORD: dockfin' \
+    "${ASSET_TMP}/dockfin-${VERSION}-docker-compose.yml"; then
+  fail "compose release asset contains the known dev password"
+fi
+
 echo "install-check: ok"
