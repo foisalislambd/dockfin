@@ -402,3 +402,15 @@ func TestMCPAppsHandlersIntegration(t *testing.T) {
 	spare := mustCall("add_server", map[string]any{"name": "spare", "ip": "10.20.30.41"})
 	mustCall("delete_server", map[string]any{"id": spare["id"].(uuid.UUID).String(), "confirm": true})
 }
+
+func TestMCPUpdateApplicationPreviewNetworkField(t *testing.T) {
+	tool := mcpAppsToolByName(t, "update_application")
+	props, _ := tool.InputSchema["properties"].(map[string]any)
+	prop, _ := props["preview_can_access_production_network"].(map[string]any)
+	if prop == nil || prop["type"] != "boolean" {
+		t.Fatalf("update_application must expose preview_can_access_production_network bool, got %v", props["preview_can_access_production_network"])
+	}
+	if !strings.Contains(tool.Description, "preview_can_access_production_network") {
+		t.Fatal("update_application description must document the preview network field")
+	}
+}

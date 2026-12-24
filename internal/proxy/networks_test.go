@@ -72,3 +72,67 @@ func TestProxyReconnectScriptFiltering(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewNetworkName(t *testing.T) {
+	id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	want := "dockfin-preview-" + id + "-pr-42"
+	if got := PreviewNetworkName(id, 42); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	if got := PreviewNetworkName(strings.ToUpper(id), 42); got != want {
+		t.Fatalf("uppercase uuid: got %q", got)
+	}
+	for _, tc := range []struct {
+		id string
+		pr int
+	}{
+		{"", 1}, {"dockfin", 1}, {"1111", 1}, {id + "; rm -rf /", 1},
+		{"--network=host", 1}, {id, 0}, {id, -3}, {id, 1000000000},
+	} {
+		if got := PreviewNetworkName(tc.id, tc.pr); got != "" {
+			t.Fatalf("PreviewNetworkName(%q,%d) = %q, want empty", tc.id, tc.pr, got)
+		}
+	}
+}
+
+func TestIsPreviewAndManagedNetwork(t *testing.T) {
+	preview := "dockfin-preview-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-pr-42"
+	if !IsPreviewNetwork(preview) || !IsManagedNetworkName(preview) {
+		t.Fatal("preview network must be recognized as managed")
+	}
+	if ValidDestinationNetwork(preview) {
+		t.Fatal("preview network must never be a destination/ingress network")
+	}
+	for _, n := range []string{
+		"dockfin-preview-not-a-uuid-pr-1",
+		"dockfin-preview-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-pr-0",
+		"dockfin-preview-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-pr-01",
+		"dockfin-preview-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-pr-evil",
+		"dockfin-preview-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		"dockfin-preview-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-pr-1_default",
+	} {
+		if IsPreviewNetwork(n) {
+			t.Fatalf("%q must not validate as a preview network", n)
+		}
+		// The dockfin-preview- prefix is still managed territory: a
+		// tenant must not claim any such name via compose.
+		if !IsManagedNetworkName(n) {
+			t.Fatalf("%q should be managed (prefix)", n)
+		}
+		if ProxyReconnectNetwork(n) {
+			t.Fatalf("proxy must not reconnect to %q", n)
+		}
+	}
+}
+
+func TestProxyReconnectPreviewNetwork(t *testing.T) {
+	preview := "dockfin-preview-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-pr-42"
+	if !ProxyReconnectNetwork(preview) {
+		t.Fatal("proxy should reconnect to a preview network of a traefik-enabled container")
+	}
+	for _, want := range []string{"dockfin-preview-", "-pr-[0-9]", "traefik.enable"} {
+		if !strings.Contains(proxyReconnectScript, want) {
+			t.Fatalf("reconnect script missing %q", want)
+		}
+	}
+}

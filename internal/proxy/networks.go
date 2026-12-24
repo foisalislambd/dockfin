@@ -3,6 +3,7 @@ package proxy
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/dockfin/dockfin/internal/sshx"
@@ -20,6 +21,14 @@ import (
 //     same-environment service discovery (app -> database by container
 //     name / alias) keeps working while other environments/tenants have
 //     no network path to it at all.
+//   - Preview deployments (PR previews) get their own isolated network
+//     per application+PR, PreviewNetworkName(appID, prID), by default:
+//     a preview cannot reach the production environment network (its
+//     databases/services) at all. Only an explicit per-application
+//     opt-in lets trusted previews join the environment network, and
+//     public (fork) previews never do. The proxy joins a preview
+//     network only for Traefik-enabled preview containers, exactly as
+//     for environment networks.
 //   - Databases and non-exposed compose services must join ONLY the
 //     environment network (plus their compose project default network),
 //     never the shared ingress network.
@@ -53,6 +62,27 @@ func IsEnvironmentNetwork(name string) bool {
 	return envNetworkRE.MatchString(strings.ToLower(strings.TrimSpace(name)))
 }
 
+var previewNetworkRE = regexp.MustCompile(`^dockfin-preview-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-pr-[1-9][0-9]{0,9}$`)
+
+// PreviewNetworkName returns the isolated per-preview Docker network
+// name dockfin-preview-<app-uuid>-pr-<n>, or "" when the app id is not
+// a UUID or the PR number is out of range (callers must treat "" as
+// "no preview network", never invent a name from unvalidated input:
+// the name ends up in docker argv and compose).
+func PreviewNetworkName(applicationID string, pullRequestID int) string {
+	id := strings.ToLower(strings.TrimSpace(applicationID))
+	if !uuidRE.MatchString(id) || pullRequestID < 1 || pullRequestID > 999999999 {
+		return ""
+	}
+	return "dockfin-preview-" + id + "-pr-" + strconv.Itoa(pullRequestID)
+}
+
+// IsPreviewNetwork reports whether name is a Dockfin per-preview
+// isolated network.
+func IsPreviewNetwork(name string) bool {
+	return previewNetworkRE.MatchString(strings.ToLower(strings.TrimSpace(name)))
+}
+
 // IsManagedNetworkName reports whether name is a host-global network name
 // Dockfin itself manages (shared ingress, per-environment, compose stack
 // projects, proxy infra). Tenant compose must never be able to claim or
@@ -75,13 +105,14 @@ func IsManagedNetworkName(name string) bool {
 		"dockfin-cloudflared", "dockfin-buildkit":
 		return true
 	}
-	return IsEnvironmentNetwork(n) ||
+	return IsEnvironmentNetwork(n) || IsPreviewNetwork(n) ||
 		// Application/service compose projects are named
 		// dockfin-<id8>; their default (and any fixed) networks are
 		// dockfin-<id8>_default etc. Joining one crosses into another
 		// tenant's stack.
 		stackProjectNetworkRE.MatchString(n) ||
 		strings.HasPrefix(n, "dockfin-env-") ||
+		strings.HasPrefix(n, "dockfin-preview-") ||
 		strings.HasPrefix(n, "dockfin-svc-") ||
 		strings.HasPrefix(n, "dockfin-proxy") ||
 		strings.HasPrefix(n, "dockfin-maintenance")
@@ -98,7 +129,8 @@ func ValidDestinationNetwork(name string) bool {
 	if !validDockerNetworkName(n) || sshx.ReservedNetworkName(n) {
 		return false
 	}
-	if IsEnvironmentNetwork(n) || strings.HasPrefix(n, "dockfin-env-") ||
+	if IsEnvironmentNetwork(n) || IsPreviewNetwork(n) || strings.HasPrefix(n, "dockfin-env-") ||
+		strings.HasPrefix(n, "dockfin-preview-") ||
 		strings.HasPrefix(n, "dockfin-svc-") || strings.HasPrefix(n, "dockfin-proxy") ||
 		strings.HasPrefix(n, "dockfin-maintenance") {
 		return false
@@ -127,6 +159,21 @@ func EnsureEnvironmentNetwork(client *ssh.Client, environmentID string, swarm bo
 	if name == "" {
 		return "", fmt.Errorf("invalid environment id %q", environmentID)
 	}
+	return ensureManagedNetwork(client, name, swarm)
+}
+
+// EnsurePreviewNetwork creates the preview's isolated network on the
+// target host if missing (overlay attachable for swarm destinations,
+// like EnsureEnvironmentNetwork).
+func EnsurePreviewNetwork(client *ssh.Client, applicationID string, pullRequestID int, swarm bool) (string, error) {
+	name := PreviewNetworkName(applicationID, pullRequestID)
+	if name == "" {
+		return "", fmt.Errorf("invalid preview network identity %q pr %d", applicationID, pullRequestID)
+	}
+	return ensureManagedNetwork(client, name, swarm)
+}
+
+func ensureManagedNetwork(client *ssh.Client, name string, swarm bool) (string, error) {
 	if client == nil {
 		return "", fmt.Errorf("ssh client is nil")
 	}
@@ -141,7 +188,7 @@ func EnsureEnvironmentNetwork(client *ssh.Client, environmentID string, swarm bo
 			if _, _, ierr := sshx.RunArgs(client, "docker", "network", "inspect", name); ierr == nil {
 				return name, nil
 			}
-			return "", fmt.Errorf("create environment network %s: %w", name, err)
+			return "", fmt.Errorf("create network %s: %w", name, err)
 		}
 		return name, nil
 	}
@@ -157,7 +204,18 @@ func EnsureEnvironmentNetwork(client *ssh.Client, environmentID string, swarm bo
 // containers still attached simply stays until they are gone, and a
 // later cleanup can retry.
 func RemoveEnvironmentNetwork(client *ssh.Client, environmentID string) {
-	name := EnvironmentNetworkName(environmentID)
+	removeManagedNetwork(client, EnvironmentNetworkName(environmentID))
+}
+
+// RemovePreviewNetwork best-effort removes a preview's isolated network
+// (preview deletion). It disconnects the proxy first and never touches
+// any other network; a network with containers still attached stays
+// until they are gone.
+func RemovePreviewNetwork(client *ssh.Client, applicationID string, pullRequestID int) {
+	removeManagedNetwork(client, PreviewNetworkName(applicationID, pullRequestID))
+}
+
+func removeManagedNetwork(client *ssh.Client, name string) {
 	if name == "" || client == nil {
 		return
 	}

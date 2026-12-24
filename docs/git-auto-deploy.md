@@ -37,7 +37,30 @@ A preview is a temporary deployment of a pull request branch on its own URL.
 Preview environment variables: when previews are enabled, **Environment
 Variables** gains Production / Preview tabs. Preview values override
 production ones for preview deployments only — point previews at a staging
-database/API, never production data.
+database/API, never production data. For example, add a preview
+`DATABASE_URL` that points at a test database; the production value is
+never used by that preview.
+
+### Preview network isolation
+
+By default each preview runs on its own isolated Docker network
+(`dockfin-preview-<app-id>-pr-<number>`). It cannot reach the production
+environment network, so production databases and services are not
+reachable from preview code by container name or address. The proxy still
+routes the preview URL to the preview container. Existing previews move
+to the isolated network on their next deploy; deleting a preview removes
+its network.
+
+If a preview genuinely needs production services, enable **Preview can
+access production network** in the application's **Preview Deployments**
+settings (team admin/owner only). Trusted previews then join the
+production environment network as before — treat this as giving preview
+code a network path to production data, and prefer a test database via
+preview environment variables where possible.
 
 Public PR previews (from forks) are off unless you enable them; treat them
-carefully, since preview code runs on your server.
+carefully, since preview code runs on your server. Fork previews never
+receive production secrets (only preview environment variables) and never
+join the production network, even when the opt-in above is on. Enabling
+public previews therefore keeps every preview of that application
+network-isolated and secret-free, including same-repository pull requests.

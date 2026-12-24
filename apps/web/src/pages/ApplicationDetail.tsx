@@ -43,6 +43,7 @@ import { EnvVarsPanel } from '../components/EnvVarsPanel'
 import { LinksMenu } from '../components/LinksMenu'
 import { MoveResourcePanel } from '../components/MoveResourcePanel'
 import { PersistentStoragesPanel } from '../components/PersistentStoragesPanel'
+import { PreviewNetworkToggle } from '../components/PreviewNetworkToggle'
 import { TrafficSummary } from '../components/TrafficAnalytics'
 import { DeployFreezeNotice } from '../components/DeployFreezeNotice'
 import { ResourceSetupBanner, type SetupCheck } from '../components/ResourceSetupBanner'
@@ -146,6 +147,7 @@ type AppCfg = {
   is_debug_enabled: boolean
   is_env_sorting_enabled: boolean
   is_pr_deployments_public_enabled: boolean
+  preview_can_access_production_network: boolean
   skip_rebuild_if_unchanged: boolean
   gpu_driver: string
   gpu_device_ids: string
@@ -225,6 +227,7 @@ function emptyAppCfg(): AppCfg {
     is_debug_enabled: false,
     is_env_sorting_enabled: true,
     is_pr_deployments_public_enabled: false,
+    preview_can_access_production_network: false,
     skip_rebuild_if_unchanged: true,
     gpu_driver: 'nvidia',
     gpu_device_ids: '',
@@ -304,6 +307,7 @@ function appCfgFromData(updated: {
   is_debug_enabled?: boolean
   is_env_sorting_enabled?: boolean
   is_pr_deployments_public_enabled?: boolean
+  preview_can_access_production_network?: boolean
   skip_rebuild_if_unchanged?: boolean
   gpu_driver?: string
   gpu_device_ids?: string
@@ -384,6 +388,9 @@ function appCfgFromData(updated: {
     is_debug_enabled: Boolean(updated.is_debug_enabled),
     is_env_sorting_enabled: updated.is_env_sorting_enabled !== false,
     is_pr_deployments_public_enabled: Boolean(updated.is_pr_deployments_public_enabled),
+    preview_can_access_production_network: Boolean(
+      updated.preview_can_access_production_network,
+    ),
     skip_rebuild_if_unchanged: updated.skip_rebuild_if_unchanged !== false,
     gpu_driver: updated.gpu_driver || 'nvidia',
     gpu_device_ids: updated.gpu_device_ids || '',
@@ -2805,9 +2812,15 @@ export function ApplicationDetailPage() {
                     Use <code className="font-mono">{'{{pr_id}}'}</code> and{' '}
                     <code className="font-mono">{'{{domain}}'}</code> placeholders.
                   </p>
+                  <PreviewNetworkToggle
+                    checked={cfg.preview_can_access_production_network}
+                    onChange={(checked) =>
+                      setCfg({ ...cfg, preview_can_access_production_network: checked })
+                    }
+                  />
                   <div className="flex items-end sm:col-span-2">
                     <Btn primary type="submit" disabled={save.isPending}>
-                      {save.isPending ? 'Saving…' : 'Save template'}
+                      {save.isPending ? 'Saving…' : 'Save preview settings'}
                     </Btn>
                   </div>
                 </form>

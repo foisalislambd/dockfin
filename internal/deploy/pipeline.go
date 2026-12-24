@@ -192,7 +192,7 @@ func (p *Pipeline) Run(ctx context.Context, req Request) error {
 	// apps are created on it and compose stacks declare it external, so it
 	// must exist on the deploy host before either path runs. Swarm
 	// destinations get an overlay attachable network.
-	if err := p.ensureAppEnvironmentNetwork(deployClient, req.App, req.Destination); err != nil {
+	if err := p.ensureDeployInternalNetwork(deployClient, req, req.Destination); err != nil {
 		return err
 	}
 
@@ -320,7 +320,7 @@ func (p *Pipeline) fanOutAdditionalDestinations(ctx context.Context, primaryClie
 		if err := p.ensureDestinationNetwork(client, dest); err != nil {
 			return fmt.Errorf("additional destination network: %w", err)
 		}
-		if err := p.ensureAppEnvironmentNetwork(client, req.App, dest); err != nil {
+		if err := p.ensureDeployInternalNetwork(client, req, dest); err != nil {
 			return fmt.Errorf("additional destination environment network: %w", err)
 		}
 		alt := req
@@ -1355,7 +1355,7 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 	candidate := name + "-new"
 	// The candidate/final containers are created on the environment
 	// network; make sure it exists before touching the old container.
-	if err := p.ensureAppEnvironmentNetwork(client, req.App, req.Destination); err != nil {
+	if err := p.ensureDeployInternalNetwork(client, req, req.Destination); err != nil {
 		return err
 	}
 	p.log("run", "Starting candidate container "+candidate)
@@ -1954,6 +1954,9 @@ func (p *Pipeline) deployCompose(ctx context.Context, client *ssh.Client, req Re
 	if publicPreview(req) && !req.App.ComposePrepare {
 		return fmt.Errorf("compose prepare must be enabled for public PR previews (raw compose from a fork could claim host resources)")
 	}
+	if previewRequiresComposePrepare(req) && !req.App.ComposePrepare {
+		return fmt.Errorf("compose prepare must be enabled for network-isolated previews (raw compose could join the production network); enable compose prepare or allow preview access to the production network")
+	}
 	if req.App.ComposePrepare {
 		adapted, err := p.adaptComposeForDockfin(ctx, client, req, composePath)
 		if err != nil {
@@ -2256,10 +2259,11 @@ func (p *Pipeline) adaptComposeForDockfin(ctx context.Context, client *ssh.Clien
 			}
 		}
 	}
-	// All stack services join the environment network; only routed units
-	// also join shared (see services.PrepareCompose).
+	// All stack services join the internal network (environment network,
+	// or the isolated preview network for previews without production
+	// access); only routed units also join shared (PrepareCompose).
 	// The network itself is ensured in Run / fan-out before compose up.
-	opts.InternalNetwork = appEnvironmentNetwork(req.App)
+	opts.InternalNetwork = deployInternalNetwork(req)
 	if p.Store != nil {
 		envMap, err := p.composeExistingEnv(ctx, req)
 		if err != nil {

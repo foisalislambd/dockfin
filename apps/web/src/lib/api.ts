@@ -2314,6 +2314,7 @@ export type Application = {
   is_debug_enabled?: boolean
   is_env_sorting_enabled?: boolean
   is_pr_deployments_public_enabled?: boolean
+  preview_can_access_production_network?: boolean
   skip_rebuild_if_unchanged?: boolean
   gpu_driver?: string
   gpu_device_ids?: string

@@ -202,3 +202,32 @@ func TestPrepareComposeMapFormNetworksKeepAliases(t *testing.T) {
 		t.Fatalf("db networks = %v\n%s", nets, out)
 	}
 }
+
+// Preview isolation: with the preview network as InternalNetwork, every
+// stack service joins it (never the production environment network), only
+// the routed service joins shared ingress, and tenant compose cannot
+// claim/join the production environment network or another preview's
+// network by fixing a network name.
+func TestPrepareComposePreviewIsolation(t *testing.T) {
+	const previewNet = "dockfin-preview-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-pr-7"
+	const otherPreviewNet = "dockfin-preview-99999999-8888-7777-6666-555555555555-pr-3"
+	raw := "# port: 8080\nservices:\n  web:\n    image: nginx\n    environment:\n      - SERVICE_URL_WEB\n    networks:\n      - default\n      - " + testEnvNet + "\n      - " + otherPreviewNet + "\n  db:\n    image: postgres\nnetworks:\n  prod:\n    name: " + testEnvNet + "\n    external: true\n  other:\n    name: " + otherPreviewNet + "\n    external: true\n"
+	out, _, err := PrepareCompose(raw, PrepareOpts{
+		BaseURL: "http://7.app.example.com", FQDN: "7.app.example.com",
+		Network: "dockfin", InternalNetwork: previewNet, RouterName: "app-pr-7",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, testEnvNet) || strings.Contains(out, otherPreviewNet) {
+		t.Fatalf("preview compose must not reference production/other-preview networks:\n%s", out)
+	}
+	web := serviceNetworks(t, out, "web")
+	if !web["dockfin"] || !web[previewNet] || !web["default"] {
+		t.Fatalf("web networks = %v, want default+shared+preview\n%s", web, out)
+	}
+	db := serviceNetworks(t, out, "db")
+	if db["dockfin"] || !db[previewNet] {
+		t.Fatalf("db networks = %v, want preview only (+default)\n%s", db, out)
+	}
+}

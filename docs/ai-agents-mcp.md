@@ -147,7 +147,7 @@ afterwards — it records tool, scopes, outcome, and target, never secret values
 | `restart_application` | deploy | Restart an application's containers (queued). |
 | `set_env_var` | write | Create or update an application environment variable (manage grant required). The value is never echoed. |
 | `start_application` | deploy | Start an application's containers (queued). |
-| `update_application` | write | Update safe application fields only (name, description, git repo/branch, build pack, base/compose/dockerfile locations, ports, registry image). Host-impacting fields, domains and destination changes are not available here. |
+| `update_application` | write | Update safe application fields only (name, description, git repo/branch, build pack, base/compose/dockerfile locations, ports, registry image, `preview_can_access_production_network`). Previews are network-isolated from production by default; enabling that field requires team admin/owner and never applies to public (fork) previews. Host-impacting fields, domains and destination changes are not available here. |
 
 **audit**
 
