@@ -123,11 +123,13 @@ func TarNamedDockerVolume(client *ssh.Client, volumeName, outPath string) error 
 
 func untarHostPathsCmd(archivePath string) string {
 	q := shellQuote(archivePath)
-	// Refuse absolute or ".." entries before extracting onto the host root,
-	// so a crafted archive cannot write outside its own volume paths.
+	// Refuse absolute/".." entries and link/device/fifo entries before
+	// extracting onto the host root: a symlink entry (a -> /etc) followed
+	// by a file entry (a/passwd) would otherwise escape the volume paths
+	// even though every entry name looks safe.
 	return fmt.Sprintf(
-		`test -f %s && tar tzf %s >/dev/null && ! tar tzf %s | grep -Eq '(^/|(^|/)\.\.(/|$))' && tar xzf %s -C /`,
-		q, q, q, q)
+		`test -f %s && tar tzf %s >/dev/null && ! tar tzf %s | grep -Eq '(^/|(^|/)\.\.(/|$))' && ! tar tzvf %s | grep -Eq '^[lhcbp]' && tar xzf %s -C /`,
+		q, q, q, q, q)
 }
 
 // UntarHostPaths extracts a gzipped tar created by TarHostPaths onto the remote host (/).

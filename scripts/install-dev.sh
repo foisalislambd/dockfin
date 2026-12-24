@@ -27,18 +27,35 @@ VERSION="${DOCKFIN_VERSION:-dev}"
 HOST_PORT="${DOCKFIN_HOST_PORT:-8000}"
 
 # Reject values that would break out of the generated .env / compose YAML.
+# Normalize trailing slashes so the compose working_dir label, volume
+# mount and paths below all agree ("/data/dockfin/" must be the same
+# install as "/data/dockfin" on upgrade).
+while [[ "${DOCKFIN_DIR}" != "/" && "${DOCKFIN_DIR}" == */ ]]; do
+  DOCKFIN_DIR="${DOCKFIN_DIR%/}"
+done
+# The dir is interpolated into generated compose YAML and bind-mounted
+# read-write into dockfin-updater, so keep it to a plain path alphabet
+# and refuse system directories: mounting e.g. / or /etc into the
+# updater (and chowning it below) would hand it far more than Dockfin.
+if ! [[ "${DOCKFIN_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "${DOCKFIN_DIR}" == *"/../"* || "${DOCKFIN_DIR}" == */.. || "${DOCKFIN_DIR}" == *"//"* ]]; then
+  echo "DOCKFIN_DIR must be a plain absolute path (letters, digits, '.', '_', '-', '/'; no '..')" >&2; exit 1
+fi
 case "${DOCKFIN_DIR}" in
-  /*) ;;
-  *) echo "DOCKFIN_DIR must be an absolute path" >&2; exit 1 ;;
+  /|/root|/etc|/usr|/bin|/sbin|/proc|/sys|/dev|/boot|/home)
+    echo "DOCKFIN_DIR must not be a system directory: ${DOCKFIN_DIR}" >&2; exit 1 ;;
 esac
-case "${DOCKFIN_DIR}" in
-  *[[:space:]:]*) echo "DOCKFIN_DIR must not contain whitespace or ':'" >&2; exit 1 ;;
-esac
+COMPOSE_FILE="${DOCKFIN_DIR}/docker-compose.yml"
+ENV_FILE="${DOCKFIN_DIR}/.env"
 if ! [[ "${IMAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; then
   echo "Invalid image reference: ${IMAGE}" >&2; exit 1
 fi
-if ! [[ "${HOST_PORT}" =~ ^[0-9]+$ ]] || (( HOST_PORT < 1 || HOST_PORT > 65535 )); then
+# No leading zeros: bash arithmetic would read 08000 as octal.
+if ! [[ "${HOST_PORT}" =~ ^(0|[1-9][0-9]*)$ ]] || (( HOST_PORT < 1 || HOST_PORT > 65535 )); then
   echo "DOCKFIN_HOST_PORT must be 1-65535" >&2; exit 1
+fi
+
+if ! [[ "${VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+  echo "Invalid DOCKFIN_VERSION: ${VERSION}" >&2; exit 1
 fi
 
 echo "==> Dockfin development installer"
@@ -59,9 +76,48 @@ if [[ ! -f "${REPO_ROOT}/deploy/docker/Dockerfile.api" ]]; then
 fi
 
 if ! command -v docker >/dev/null 2>&1; then
-  echo "==> Installing Docker…"
-  curl -fsSL https://get.docker.com | sh
-  systemctl enable --now docker
+  # Same GPG-pinned apt-repo install as production; never curl|sh,
+  # even for dev (this script runs as root, often on a real VPS).
+  echo "==> Installing Docker (official apt repo, GPG-verified)…"
+  # shellcheck disable=SC1091
+  . /etc/os-release 2>/dev/null || true
+  case "${ID:-}" in
+    debian|ubuntu) ;;
+    *)
+      echo "Docker is not installed, and this installer only auto-installs it on Debian/Ubuntu (detected: ${ID:-unknown})." >&2
+      echo "Install Docker Engine + the Compose plugin manually (https://docs.docker.com/engine/install/), then re-run." >&2
+      exit 1
+      ;;
+  esac
+  if [[ -z "${VERSION_CODENAME:-}" ]]; then
+    echo "Cannot determine the ${ID} release codename from /etc/os-release; install Docker manually, then re-run." >&2
+    exit 1
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl gnupg openssl >/dev/null
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  DOCKER_KEY_COUNT="$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc 2>/dev/null | grep -c '^pub:' || true)"
+  DOCKER_KEY_FP="$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc 2>/dev/null | awk -F: '/^fpr:/{print $10; exit}')"
+  if [[ "${DOCKER_KEY_COUNT}" != "1" || "${DOCKER_KEY_FP}" != "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" ]]; then
+    echo "Docker GPG key fingerprint mismatch: ${DOCKER_KEY_FP:-none}; refusing to install Docker." >&2
+    exit 1
+  fi
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" \
+    > /etc/apt/sources.list.d/docker.list
+  apt-get update -qq
+  apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
+  systemctl enable --now docker 2>/dev/null || service docker start 2>/dev/null || true
+fi
+
+if ! docker info >/dev/null 2>&1; then
+  systemctl start docker 2>/dev/null || service docker start 2>/dev/null || true
+  if ! docker info >/dev/null 2>&1; then
+    echo "Docker is installed but the daemon is not reachable; start it (systemctl start docker), then re-run." >&2
+    exit 1
+  fi
 fi
 
 if ! docker compose version >/dev/null 2>&1; then
@@ -73,6 +129,25 @@ for cmd in curl openssl; do
   command -v "${cmd}" >/dev/null 2>&1 || { echo "Required command not found: ${cmd}" >&2; exit 1; }
 done
 
+# Dev-panel trap (same as production): if a host dev panel
+# (go run ./cmd/dockfin serve) already holds the port, compose would
+# fail to bind and its data lives in the dev Postgres, not this stack.
+if [[ "${DOCKFIN_SKIP_PORT_CHECK:-}" != "1" ]]; then
+  if (exec 3<>"/dev/tcp/127.0.0.1/${HOST_PORT}") 2>/dev/null; then
+    exec 3>&- 3<&- || true
+    PANEL_CONTAINER="$(docker ps --filter "publish=${HOST_PORT}" \
+      --filter "label=com.docker.compose.project.working_dir=${DOCKFIN_DIR}" \
+      --filter 'label=com.docker.compose.service=dockfin' \
+      --format '{{.Names}}' 2>/dev/null | head -n1)"
+    if [[ -z "${PANEL_CONTAINER}" ]]; then
+      echo "Port ${HOST_PORT} is already in use by something that is not the Dockfin" >&2
+      echo "compose panel in ${DOCKFIN_DIR}. Stop the host dev panel first;" >&2
+      echo "its data lives in the dev Postgres, NOT in this stack's volume." >&2
+      exit 1
+    fi
+  fi
+fi
+
 echo "==> Building ${IMAGE} from source…"
 docker build \
   -f "${REPO_ROOT}/deploy/docker/Dockerfile.api" \
@@ -81,6 +156,9 @@ docker build \
   "${REPO_ROOT}"
 
 mkdir -p "${DOCKFIN_DIR}"
+# Updater (uid 10001) creates status/compose temp files in this dir.
+chown 10001:10001 "${DOCKFIN_DIR}" 2>/dev/null || true
+chmod 750 "${DOCKFIN_DIR}"
 cd "${DOCKFIN_DIR}"
 
 PUBLIC_IP="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null \
@@ -89,6 +167,11 @@ PUBLIC_IP="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null \
 PUBLIC_IP="$(echo "${PUBLIC_IP}" | tr -d '[:space:]')"
 if ! [[ "${PUBLIC_IP}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
   PUBLIC_IP="127.0.0.1"
+else
+  IFS=. read -r _o1 _o2 _o3 _o4 <<< "${PUBLIC_IP}"
+  if (( 10#${_o1} > 255 || 10#${_o2} > 255 || 10#${_o3} > 255 || 10#${_o4} > 255 )); then
+    PUBLIC_IP="127.0.0.1"
+  fi
 fi
 
 SETUP_TOKEN=""
@@ -123,7 +206,9 @@ EOF
   chmod 600 "${ENV_FILE}"
   echo "==> Generated .env for development"
 else
-  if ! grep -q '^POSTGRES_PASSWORD=' "${ENV_FILE}"; then
+  chmod 600 \"${ENV_FILE}\"
+  cp -a \"${ENV_FILE}\" \"${ENV_FILE}.bak\" 2>/dev/null && chmod 600 \"${ENV_FILE}.bak\" || true
+  if ! grep -qE '^POSTGRES_PASSWORD=.+' "${ENV_FILE}"; then
     DBURL=$(grep '^DOCKFIN_DATABASE_URL=' "${ENV_FILE}" | cut -d= -f2-)
     DBPASS=$(echo "$DBURL" | sed -n 's#.*dockfin:\([^@]*\)@.*#\1#p')
     if [[ -n "${DBPASS}" ]]; then
@@ -134,10 +219,23 @@ else
       exit 1
     fi
   fi
-  if ! grep -q '^DOCKFIN_SETUP_TOKEN=' "${ENV_FILE}"; then
+  if ! grep -qE '^DOCKFIN_SETUP_TOKEN=.{32,}' "${ENV_FILE}"; then
     SETUP_TOKEN=$(openssl rand -hex 32)
+    if grep -q '^DOCKFIN_SETUP_TOKEN=' "${ENV_FILE}"; then
+    sed -i "s/^DOCKFIN_SETUP_TOKEN=.*/DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}/" "${ENV_FILE}"
+    else
     echo "DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}" >> "${ENV_FILE}"
+    fi
     SETUP_TOKEN_GENERATED=1
+  fi
+  # Metrics token parity with production installer on existing .env.
+  if ! grep -qE '^DOCKFIN_METRICS_TOKEN=.{32,}' "${ENV_FILE}"; then
+    METRICS_TOKEN=$(openssl rand -hex 32)
+    if grep -q '^DOCKFIN_METRICS_TOKEN=' "${ENV_FILE}"; then
+      sed -i "s/^DOCKFIN_METRICS_TOKEN=.*/DOCKFIN_METRICS_TOKEN=${METRICS_TOKEN}/" "${ENV_FILE}"
+    else
+      echo "DOCKFIN_METRICS_TOKEN=${METRICS_TOKEN}" >> "${ENV_FILE}"
+    fi
   fi
   if ! grep -q '^DOCKFIN_AUTHORIZED_KEYS_FILE=' "${ENV_FILE}"; then
     echo "DOCKFIN_AUTHORIZED_KEYS_FILE=/data/ssh/authorized_keys" >> "${ENV_FILE}"
@@ -331,8 +429,23 @@ seed_bootstrap_key() {
     chmod 600 "${key}"
     chmod 644 "${key}.pub"
   fi
+  if [[ ! -f "${key}.pub" ]]; then
+    # Private key survived but .pub was lost: re-derive it instead of
+    # aborting the install (or worse, authorizing a mismatched key).
+    docker run --rm --entrypoint ssh-keygen \
+      -v "${DOCKFIN_DIR}/ssh:/keys" "${IMAGE}" \
+      -y -f /keys/id_ed25519 > "${key}.pub"
+    chmod 644 "${key}.pub"
+  fi
   local pub material
   pub="$(cat "${key}.pub")"
+  # The .pub content is appended verbatim to host root authorized_keys:
+  # require exactly one plain ed25519 line so a planted multi-line or
+  # options-prefixed (command=, from=) file cannot inject extra keys.
+  if [[ "$(grep -c '' "${key}.pub")" -ne 1 ]] || ! [[ "${pub}" =~ ^ssh-ed25519[[:space:]][A-Za-z0-9+/=]+([[:space:]][^[:space:]]+)?$ ]]; then
+    echo "Refusing to authorize malformed bootstrap public key: ${key}.pub" >&2
+    exit 1
+  fi
   material="$(awk '{print $1" "$2}' "${key}.pub")"
   if ! awk '{print $1" "$2}' "${SSH_USER_HOME}/.ssh/authorized_keys" | grep -qxF "${material}"; then
     echo "${pub}" >> "${SSH_USER_HOME}/.ssh/authorized_keys"
@@ -374,6 +487,7 @@ for i in $(seq 1 60); do
 done
 
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+if [[ "${PUBLIC_IP}" != "127.0.0.1" ]]; then IP="${PUBLIC_IP}"; fi
 IP="${IP:-$PUBLIC_IP}"
 
 echo ""
@@ -404,7 +518,7 @@ echo "Rebuild after code changes:"
 echo "  sudo bash ${SCRIPT_DIR}/install-dev.sh"
 echo ""
 echo "Switch to production image (GHCR):"
-echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.0/scripts/install.sh | sudo bash"
+echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.1/scripts/install.sh | sudo bash"
 echo ""
 if [[ "${ok}" -ne 1 ]]; then
   exit 1

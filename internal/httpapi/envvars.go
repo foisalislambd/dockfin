@@ -32,6 +32,9 @@ func (a *API) handleListEnvVars(w http.ResponseWriter, r *http.Request) {
 	}
 	reveal := r.URL.Query().Get("reveal") == "1"
 	if reveal {
+		if !requireStepUpForSession(w, r) {
+			return
+		}
 		// Plaintext secrets require a manage grant (or admin/unrestricted);
 		// a view/deploy grant must not be able to read them back.
 		if err := a.requireManageAccess(r, resourceType, rid); err != nil {
@@ -100,6 +103,9 @@ func (a *API) handleRevealEnvVar(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
+	if !requireStepUpForSession(w, r) {
+		return
+	}
 	teamID := currentTeamID(r)
 	typ, rid, err := a.Store.EnvVarTarget(r.Context(), teamID, id)
 	if err != nil {
@@ -129,6 +135,9 @@ func (a *API) handleRevealSharedEnvVar(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "varID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	if !requireStepUpForSession(w, r) {
 		return
 	}
 	teamID := currentTeamID(r)
@@ -338,6 +347,9 @@ func (a *API) handleListSharedEnv(w http.ResponseWriter, r *http.Request) {
 		scopeID = &id
 	}
 	reveal := r.URL.Query().Get("reveal") == "1"
+	if reveal && !requireStepUpForSession(w, r) {
+		return
+	}
 	if err := a.authorizeSharedEnv(r, currentTeamID(r), scope, scopeID, false, reveal); err != nil {
 		mapStoreErr(w, err)
 		return

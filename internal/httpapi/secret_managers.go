@@ -234,6 +234,10 @@ func (a *API) handleGetSecretManagerLink(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	if err := a.requireManageAccess(r, resourceType, resourceID); err != nil {
+		mapStoreErr(w, err)
+		return
+	}
 	link, err := a.Store.GetSecretManagerLink(r.Context(), currentTeamID(r), resourceType, resourceID)
 	if err != nil {
 		mapStoreErr(w, err)

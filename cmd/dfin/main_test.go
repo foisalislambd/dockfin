@@ -175,6 +175,15 @@ func TestEscapePathAndBoolFlags(t *testing.T) {
 	if _, ok := parseBoolFlag("maybe"); ok {
 		t.Fatal("parseBoolFlag accepted garbage")
 	}
+	if got := escapePath("/api/v1/applications/x?admin=1/deploy"); got != "/api/v1/applications/x%3Fadmin=1/deploy" {
+		t.Fatalf("escapePath ? in id = %q", got)
+	}
+	if got := escapePath("/api/v1/applications?environment_id=a%2Fb"); got != "/api/v1/applications?environment_id=a%2Fb" {
+		t.Fatalf("escapePath real query = %q", got)
+	}
+	if _, flags := splitFlags([]string{"--name"}); flags["name"] != "" {
+		t.Fatalf("value flag without value = %q, want empty", flags["name"])
+	}
 	if atoiFlag("99999999999999999999") != 0 {
 		t.Fatal("atoiFlag overflowed instead of rejecting")
 	}

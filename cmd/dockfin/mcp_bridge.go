@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -40,10 +41,25 @@ func runMCPBridge() error {
 	if token == "" {
 		return errors.New("DOCKFIN_MCP_TOKEN is required (create an MCP token in Dockfin settings)")
 	}
-	if u, err := url.Parse(endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("DOCKFIN_MCP_URL must be an http(s) URL, got %q", endpoint)
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return errors.New("DOCKFIN_MCP_URL must be an http(s) URL without credentials")
 	}
-	client := &http.Client{Timeout: 120 * time.Second}
+	// The bearer token must not cross the network in plaintext: plain
+	// http is only for a loopback panel.
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return errors.New("DOCKFIN_MCP_URL must use https for non-loopback hosts (the MCP token would be sent in plaintext)")
+	}
+	if !strings.HasPrefix(token, "dfmcp_") {
+		return errors.New("DOCKFIN_MCP_TOKEN must be an MCP token (dfmcp_...)")
+	}
+	client := &http.Client{
+		Timeout: 120 * time.Second,
+		// Never follow redirects with the Authorization header attached.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	return mcpBridgeLoop(context.Background(), client, endpoint, token, os.Stdin, os.Stdout)
 }
 
@@ -78,7 +94,7 @@ func mcpBridgeLoop(ctx context.Context, client *http.Client, endpoint, token str
 					return werr
 				}
 			}
-			fmt.Fprintln(os.Stderr, "dockfin mcp: request failed:", err)
+			fmt.Fprintln(os.Stderr, "dockfin mcp: request failed (server unreachable)")
 			continue
 		}
 		if status == http.StatusAccepted || len(bytes.TrimSpace(respBody)) == 0 {
@@ -109,6 +125,14 @@ func mcpBridgeLoop(ctx context.Context, client *http.Client, endpoint, token str
 		}
 	}
 	return scanner.Err()
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func writeMCPLine(writer *bufio.Writer, line []byte) error {

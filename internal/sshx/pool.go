@@ -60,7 +60,11 @@ func (p *Pool) key(t Target) string {
 	if t.Jump == nil {
 		return base
 	}
-	return t.Jump.RemoteAddr().String() + ">" + base
+	// Key on the jump client identity, not just its remote address: two
+	// teams' bastions can share an address (NAT / same host, different
+	// credentials), and a pooled target session opened through one team's
+	// jump must not be handed to the other.
+	return fmt.Sprintf("%p>", t.Jump) + base
 }
 
 func FingerprintSHA256(key ssh.PublicKey) string {
@@ -501,8 +505,21 @@ func ValidNetworkName(name string) bool {
 	return true
 }
 
+// ReservedNetworkName reports Docker's built-in / infrastructure networks.
+// A destination or proxy network set to one of these would put tenant
+// containers in the host network namespace ("host"), on the default bridge
+// with every other unmanaged container ("bridge"), or on swarm plumbing —
+// EnsureNetwork must refuse them instead of finding they "already exist".
+func ReservedNetworkName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "host", "bridge", "none", "ingress", "docker_gwbridge", "dockfin-build-net":
+		return true
+	}
+	return false
+}
+
 func EnsureNetwork(client *ssh.Client, name string) error {
-	if !ValidNetworkName(name) {
+	if !ValidNetworkName(name) || ReservedNetworkName(name) {
 		return fmt.Errorf("invalid docker network name %q", name)
 	}
 	_, _, err := RunArgs(client, "docker", "network", "inspect", name)

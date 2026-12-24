@@ -218,7 +218,7 @@ func TestJobs(t *testing.T) {
 	if err != nil || claimed == nil || claimed.ID != dead.ID {
 		t.Fatalf("claim work %+v %v", claimed, err)
 	}
-	if err := st.FailJob(ctx, claimed.ID, claimed.MaxAttempts, claimed.MaxAttempts, "dead"); err != nil {
+	if err := st.FailJob(ctx, claimed.ID, claimed.Attempts, claimed.Attempts, "dead"); err != nil { // attempts exhausted
 		t.Fatal(err)
 	}
 	failed, err := st.GetJob(ctx, teamID, dead.ID)
@@ -234,7 +234,7 @@ func TestJobs(t *testing.T) {
 	if err != nil || claimed == nil || claimed.ID != done.ID {
 		t.Fatalf("claim done %+v %v", claimed, err)
 	}
-	if err := st.FinishJob(ctx, claimed.ID, []byte(`{"result":"ok"}`)); err != nil {
+	if err := st.FinishJob(ctx, claimed.ID, claimed.Attempts, []byte(`{"result":"ok"}`)); err != nil {
 		t.Fatal(err)
 	}
 	finished, err := st.GetJob(ctx, teamID, done.ID)

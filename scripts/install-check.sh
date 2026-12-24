@@ -127,9 +127,22 @@ grep -q 'PANEL_UID=10001' deploy/docker/entrypoint.sh || fail "entrypoint.sh pan
 
 # Supply chain: no curl|sh Docker install, pinned image tag, cosign verify,
 # digest-pinned base/compose images, and version references that agree.
-if grep -q 'get\.docker\.com' scripts/install.sh; then
-  fail "install.sh must not pipe get.docker.com into a shell"
+for f in scripts/install.sh scripts/install-dev.sh; do
+  if grep -q 'get\.docker\.com' "$f"; then
+    fail "$f must not pipe get.docker.com into a shell"
+  fi
+  grep -q 'chown 10001:10001 "${DOCKFIN_DIR}"' "$f" \
+    || fail "$f must give uid 10001 write access to the install dir (updater status/compose temp files)"
+  grep -q "grep -qE '\^DOCKFIN_SETUP_TOKEN=.{32,}'" "$f" \
+    || fail "$f must regenerate an empty/short setup token on upgrade"
+done
+if grep -q 'pull_policy: always' scripts/install.sh; then
+  fail "install.sh compose must not re-pull the mutable tag after cosign verification (pull_policy: missing)"
 fi
+grep -q 'pull_policy: missing' scripts/install.sh \
+  || fail "install.sh compose must pin the pulled/verified image with pull_policy: missing"
+grep -q 'is_public_ipv4' scripts/install.sh \
+  || fail "install.sh must not treat a private/CGNAT IP as the https panel address"
 grep -q 'download.docker.com/linux/' scripts/install.sh \
   || fail "install.sh must install Docker from the official apt repo"
 grep -q '9DC858229FC7DD38854AE2D88D81803C0EBFCD88' scripts/install.sh \
@@ -152,7 +165,7 @@ if grep -q 'issued automatically after first register' scripts/install.sh; then
   fail "install.sh still claims HTTPS waits for first register"
 fi
 
-grep -q "certificate-identity-regexp 'https://github.com/foisalislambd/dockfin/" scripts/install.sh \
+grep -qF "workflows/(release|docker-publish)" scripts/install.sh \
   || fail "install.sh cosign verify must pin the release workflow identity"
 grep -q 'DOCKFIN_SKIP_COSIGN_VERIFY' scripts/install.sh \
   || fail "install.sh must document the cosign opt-out for unsigned old tags"

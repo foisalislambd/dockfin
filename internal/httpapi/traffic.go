@@ -156,7 +156,7 @@ func (a *API) sentinelAuthorized(w http.ResponseWriter, r *http.Request, serverI
 	// sentinel_token is encrypted at rest (legacy plaintext tolerated).
 	// Fail closed if it cannot be decrypted.
 	if err == nil {
-		expected, err = a.Store.DecryptStoredServerToken(expected)
+		expected, err = a.Store.DecryptStoredServerSecret(serverID, "sentinel_token", expected)
 	}
 	if err != nil || expected == "" || token == "" || !secureTokenEqual(expected, token) {
 		writeError(w, http.StatusUnauthorized, "invalid server or token")

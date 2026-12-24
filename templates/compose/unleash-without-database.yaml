@@ -14,8 +14,8 @@ services:
       - DATABASE_URL=${DATABASE_URL}
       - DATABASE_SSL=${DATABASE_SSL:-false}
       - LOG_LEVEL=warn
-      - INIT_FRONTEND_API_TOKENS=default:default:development.unleash-insecure-frontend-api-token
-      - INIT_CLIENT_API_TOKENS=default:development.unleash-insecure-api-token
+      - INIT_FRONTEND_API_TOKENS=default:default:$SERVICE_PASSWORD_32_UNLEASHFRONTEND
+      - INIT_CLIENT_API_TOKENS=default:$SERVICE_PASSWORD_32_UNLEASHCLIENT
     command:
       - node
       - index.js

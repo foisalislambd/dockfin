@@ -104,7 +104,13 @@ func (m *Manager) SetEnabledPersist(ctx context.Context, v bool) error {
 	}
 	m.SetEnabled(v)
 	if !v && m.RemoveRoute != nil {
-		_ = m.RemoveRoute(ctx)
+		if err := m.RemoveRoute(ctx); err != nil {
+			// The HTTPS redirect route is still live while the toggle
+			// says disabled; surface it so the admin can retry instead
+			// of being silently locked behind a broken cert.
+			m.setStatus(func(s *Status) { s.State = "failed"; s.LastError = err.Error() })
+			return err
+		}
 		m.setStatus(func(s *Status) { s.State = "disabled"; s.URL = "" })
 	}
 	return nil
@@ -121,7 +127,8 @@ func (m *Manager) Load() {
 // Private/reserved/loopback addresses cannot get a public certificate.
 func ValidPublicIP(s string) bool {
 	addr, err := netip.ParseAddr(strings.TrimSpace(s))
-	if err != nil {
+	if err != nil || addr.Is4In6() {
+		// ::ffff:1.2.3.4 is not an IP SAN Let's Encrypt will issue for.
 		return false
 	}
 	if !addr.IsGlobalUnicast() || addr.IsPrivate() {

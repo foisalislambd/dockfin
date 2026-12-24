@@ -331,14 +331,26 @@ func (s *Store) CountActiveDeployments(ctx context.Context, serverID uuid.UUID) 
 }
 
 func (s *Store) DeleteServer(ctx context.Context, teamID, id uuid.UUID) error {
-	tag, err := s.Pool.Exec(ctx, `DELETE FROM servers WHERE id=$1 AND team_id=$2`, id, teamID)
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	// Server-scoped shared env vars hold encrypted secrets; do not orphan.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM shared_environment_variables
+		WHERE team_id=$1 AND scope_type='server' AND scope_id=$2
+	`, teamID, id); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM servers WHERE id=$1 AND team_id=$2`, id, teamID)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (s *Store) ListDestinations(ctx context.Context, teamID uuid.UUID, serverID *uuid.UUID) ([]Destination, error) {

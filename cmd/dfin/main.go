@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -72,6 +73,11 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer, ca
 		return 0
 	}
 	base := envOr(getenv, "DOCKFIN_URL", "http://localhost:8000")
+	if u, err := url.Parse(base); err == nil && u.Scheme == "http" && u.Hostname() != "localhost" {
+		if ip := net.ParseIP(u.Hostname()); (ip == nil || !ip.IsLoopback()) && getenv("DOCKFIN_TOKEN") != "" {
+			fmt.Fprintln(stderr, "dfin: WARNING DOCKFIN_URL is plaintext http to a non-loopback host; DOCKFIN_TOKEN will cross the network unencrypted - use https")
+		}
+	}
 	token := envOr(getenv, "DOCKFIN_TOKEN", "")
 	team := envOr(getenv, "DOCKFIN_TEAM", "")
 	cmd := args[0]
@@ -287,7 +293,11 @@ func splitFlags(args []string) (positional string, flags map[string]string) {
 			i++
 			continue
 		}
-		flags[name] = "true"
+		// A value flag with no value (end of args, or another flag
+		// follows) is empty, not the literal string "true": otherwise
+		// `dfin env set --key K --value` silently stores "true" and
+		// `dfin services create --name` creates a service named true.
+		flags[name] = ""
 	}
 	return strings.Join(pos, " "), flags
 }
@@ -381,6 +391,7 @@ Usage:
   dfin [--json] bundle import [--passphrase TEXT] --file path
 
 Deletes that the API confirms by name take --confirm <name> and, when required, --password.
+--password, env --value and files --content are visible in ps output and shell history.
 Commands exit 0 on HTTP 2xx/3xx and 1 otherwise. --json prints the response body.
 
 Env:
@@ -396,6 +407,13 @@ Env:
 // string (already encoded by callers that build one) is left untouched.
 func escapePath(p string) string {
 	pathPart, query, hasQuery := strings.Cut(p, "?")
+	if hasQuery && strings.Contains(query, "/") {
+		// Callers append a real query string last (no raw "/" in it:
+		// values are QueryEscape-d). A "?" whose remainder contains
+		// "/" came from an id segment, so escape it as path data
+		// instead of letting it rewrite the endpoint.
+		pathPart, query, hasQuery = p, "", false
+	}
 	segs := strings.Split(pathPart, "/")
 	for i, s := range segs {
 		if s == "." || s == ".." {

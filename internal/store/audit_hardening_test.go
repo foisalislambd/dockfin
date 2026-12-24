@@ -70,14 +70,15 @@ func TestStoredSecretRoundTripAndLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Store{Box: box}
-	enc, err := s.encryptStoredSecret("sentinel-plain")
+	serverID := uuid.New()
+	enc, err := s.encryptStoredSecret(serverID, "sentinel_token", "sentinel-plain")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(enc, storedSecretPrefix) || strings.Contains(enc, "sentinel-plain") {
 		t.Fatalf("not encrypted at rest: %q", enc)
 	}
-	plain, err := s.DecryptStoredServerToken(enc)
+	plain, err := s.DecryptStoredServerSecret(serverID, "sentinel_token", enc)
 	if err != nil || plain != "sentinel-plain" {
 		t.Fatalf("round trip: %q %v", plain, err)
 	}
@@ -90,15 +91,15 @@ func TestStoredSecretRoundTripAndLegacy(t *testing.T) {
 		t.Fatal("tampered ciphertext accepted")
 	}
 	// Empty stays empty.
-	if enc, err := s.encryptStoredSecret(""); err != nil || enc != "" {
+	if enc, err := s.encryptStoredSecret(serverID, "sentinel_token", ""); err != nil || enc != "" {
 		t.Fatalf("empty: %q %v", enc, err)
 	}
 	// No box: never fall back to plaintext.
 	noBox := &Store{}
-	if _, err := noBox.encryptStoredSecret("secret"); err == nil {
+	if _, err := noBox.encryptStoredSecret(serverID, "sentinel_token", "secret"); err == nil {
 		t.Fatal("nil box stored plaintext")
 	}
-	if _, err := noBox.DecryptStoredServerToken(enc); err == nil {
+	if _, err := noBox.DecryptStoredServerSecret(serverID, "sentinel_token", enc); err == nil {
 		t.Fatal("nil box decrypted")
 	}
 }
@@ -126,7 +127,9 @@ func TestNormalizeDomainHost(t *testing.T) {
 			t.Errorf("NormalizeDomainHost(%q)=%q want %q", in, got, want)
 		}
 	}
-	for _, bad := range []string{"", "localhost", "a b.com", "-a.com", "a..com", "a_b.com", ".example.com", "exam ple.com"} {
+	for _, bad := range []string{"", "localhost", "a b.com", "-a.com", "a..com", "a_b.com", ".example.com", "exam ple.com",
+		strings.Repeat("a", 64) + ".example.com",
+		strings.Repeat("a.", 130) + "example.com"} {
 		if got := NormalizeDomainHost(bad); got != "" {
 			t.Errorf("NormalizeDomainHost(%q)=%q want empty", bad, got)
 		}

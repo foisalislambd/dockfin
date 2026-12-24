@@ -243,12 +243,12 @@ func (s *Store) GetServiceWebhookSecret(ctx context.Context, serviceID uuid.UUID
 	if enc == "" {
 		return teamID, "", nil
 	}
-	secret, err = s.decryptString(enc)
+	secret, err = s.decryptStringAAD(enc, webhookSecretAAD("service", serviceID))
 	return teamID, secret, err
 }
 
 func (s *Store) SetServiceWebhookSecret(ctx context.Context, teamID, serviceID uuid.UUID, secret string) error {
-	enc, err := s.encryptString(secret)
+	enc, err := s.encryptStringAAD(secret, webhookSecretAAD("service", serviceID))
 	if err != nil {
 		return err
 	}

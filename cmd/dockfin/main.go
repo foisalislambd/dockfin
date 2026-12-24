@@ -218,10 +218,14 @@ func runServe() error {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	cancelWorkers()
+	// Stop accepting HTTP first, then cancel workers/scheduler: the
+	// reverse left the API serving for up to 15s with its deploy
+	// queue and scheduler already stopped.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	err = srv.Shutdown(shutdownCtx)
+	cancelWorkers()
+	return err
 }
 
 // runUpdater runs the dockfin-updater helper service. It deliberately does

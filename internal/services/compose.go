@@ -244,6 +244,52 @@ func resolveTargetService(services map[string]any, proxyService string) string {
 //     shared Traefik (routers/services/middlewares, enable, docker
 //     network). Only tcp/udp router entrypoints survive, on the proxy
 //     service, which is all the shipped mosquitto template uses.
+//
+// composeFileRefs flattens an env_file/label_file value (string, list of
+// strings, or list of {path: ...} mappings) to its file paths.
+func composeFileRefs(v any) []string {
+	switch t := v.(type) {
+	case string:
+		return []string{t}
+	case []any:
+		var out []string
+		for _, item := range t {
+			switch e := item.(type) {
+			case string:
+				out = append(out, e)
+			case map[string]any:
+				if p, _ := e["path"].(string); p != "" {
+					out = append(out, p)
+				}
+			}
+		}
+		return out
+	case map[string]any:
+		if p, _ := t["path"].(string); p != "" {
+			return []string{p}
+		}
+	}
+	return nil
+}
+
+// stackRelativePath reports whether p stays inside the stack directory:
+// not absolute, no drive/UNC prefix, and no parent-directory segment.
+func stackRelativePath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") || strings.HasPrefix(p, "~") {
+		return false
+	}
+	if len(p) >= 2 && p[1] == ':' {
+		return false
+	}
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 	delete(doc, "name")
 	if _, ok := doc["include"]; ok {
@@ -273,6 +319,35 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 				return fmt.Errorf("compose service %q extends a file, which is not supported", name)
 			}
 		}
+		if err := sanitizeServicePaths(name, svc); err != nil {
+			return err
+		}
+		// env_file / label_file are read by compose on the deploy host:
+		// an absolute or parent-escaping path reads host files (another
+		// tenant's .env, /data/dockfin/.env) into this container. Relative
+		// paths inside the stack directory stay allowed.
+		for _, key := range []string{"env_file", "label_file"} {
+			for _, f := range composeFileRefs(svc[key]) {
+				if !stackRelativePath(f) {
+					return fmt.Errorf("compose service %q %s %q must be a relative path inside the stack directory", name, key, f)
+				}
+			}
+		}
+		// volumes_from / links / external_links can reference containers
+		// by host-global name: volumes_from: [container:victim] mounts
+		// another tenant's volumes, external_links joins their container.
+		// Same-stack service references stay allowed (espocrm, forgejo).
+		if _, ok := svc["external_links"]; ok {
+			return fmt.Errorf("compose service %q external_links is not supported", name)
+		}
+		for _, key := range []string{"volumes_from", "links"} {
+			for _, ref := range composeFileRefs(svc[key]) {
+				refName := strings.SplitN(ref, ":", 2)[0]
+				if _, ok := services[refName]; !ok {
+					return fmt.Errorf("compose service %q %s %q must reference a service in the same stack", name, key, ref)
+				}
+			}
+		}
 		stripTraefikLabels(svc, name == target)
 		services[name] = svc
 	}
@@ -285,6 +360,18 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 			}
 			delete(entry, "external")
 			delete(entry, "name")
+			if section != "volumes" {
+				// configs/secrets file: mounts a host file into the
+				// container; environment: copies a host env var.
+				// Either reads control-plane/other-tenant material
+				// (e.g. /data/dockfin/.env) without privileged mode.
+				if f, _ := entry["file"].(string); f != "" && !safeComposeRelPath(f) {
+					return fmt.Errorf("compose %s %q file %q must stay inside the stack directory", section, key, f)
+				}
+				if _, ok := entry["environment"]; ok {
+					return fmt.Errorf("compose %s %q environment source is not supported", section, key)
+				}
+			}
 			entries[key] = entry
 		}
 	}
@@ -315,6 +402,141 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 	return nil
 }
 
+// safeComposeRelPath reports whether a compose file reference stays
+// inside the stack directory: relative, no .. segment, no ~, and no
+// $ interpolation (which would expand from the host compose process
+// environment / env file at deploy time).
+func safeComposeRelPath(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.HasPrefix(v, "/") || strings.HasPrefix(v, "~") ||
+		strings.ContainsAny(v, "$\n\r\x00") {
+		return false
+	}
+	for _, seg := range strings.Split(v, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+var reservedNetworkAliases = map[string]bool{
+	"dockfin": true, "dockfin-proxy": true, "dockfin-maintenance": true,
+	"dockfin-updater": true, "dockfin-postgres": true, "traefik": true,
+	"caddy": true, "localhost": true,
+}
+
+// sanitizeServicePaths rejects compose features that read host files or
+// claim managed network identities without needing privileged mode:
+// env_file/label_file/build contexts and config files outside the stack
+// directory, build ssh (host agent), and per-network aliases/IP/MAC
+// claims on the shared/environment networks.
+func sanitizeServicePaths(name string, svc map[string]any) error {
+	if _, ok := svc["label_file"]; ok {
+		// Labels from a file never pass stripTraefikLabels.
+		return fmt.Errorf("compose service %q label_file is not supported", name)
+	}
+	switch ef := svc["env_file"].(type) {
+	case string:
+		if !safeComposeRelPath(ef) {
+			return fmt.Errorf("compose service %q env_file %q must stay inside the stack directory", name, ef)
+		}
+	case []any:
+		for _, item := range ef {
+			path := ""
+			switch it := item.(type) {
+			case string:
+				path = it
+			case map[string]any:
+				path, _ = it["path"].(string)
+			}
+			if path == "" || !safeComposeRelPath(path) {
+				return fmt.Errorf("compose service %q env_file %q must stay inside the stack directory", name, path)
+			}
+		}
+	}
+	if build, ok := svc["build"].(map[string]any); ok {
+		for _, field := range []string{"context", "dockerfile"} {
+			if v, _ := build[field].(string); v != "" && !safeComposeRelPath(v) {
+				// A remote git context is a URL, not a host path.
+				if field == "context" && (strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "git://")) {
+					continue
+				}
+				return fmt.Errorf("compose service %q build %s %q must stay inside the stack directory", name, field, v)
+			}
+		}
+		if _, ok := build["ssh"]; ok {
+			return fmt.Errorf("compose service %q build ssh is not supported", name)
+		}
+		if netMode, _ := build["network"].(string); netMode != "" {
+			m := strings.ToLower(strings.TrimSpace(netMode))
+			if m != "default" && m != "none" && !strings.HasPrefix(m, "service:") {
+				return fmt.Errorf("compose service %q build network %q is not supported", name, netMode)
+			}
+		}
+		if ac, ok := build["additional_contexts"].(map[string]any); ok {
+			for k, v := range ac {
+				if vs, _ := v.(string); vs != "" && !safeComposeRelPath(vs) &&
+					!strings.HasPrefix(vs, "docker-image://") {
+					return fmt.Errorf("compose service %q build additional_contexts %q must stay inside the stack directory", name, k)
+				}
+			}
+		}
+		if secrets, ok := build["secrets"].([]any); ok {
+			for _, item := range secrets {
+				if m, ok := item.(map[string]any); ok {
+					if f, _ := m["file"].(string); f != "" && !safeComposeRelPath(f) {
+						return fmt.Errorf("compose service %q build secret file %q must stay inside the stack directory", name, f)
+					}
+					if _, ok := m["env"]; ok {
+						return fmt.Errorf("compose service %q build secret env source is not supported", name)
+					}
+				}
+			}
+		}
+	}
+	if nets, ok := svc["networks"].(map[string]any); ok {
+		for netName, cfgAny := range nets {
+			cfg, ok := cfgAny.(map[string]any)
+			if !ok {
+				continue
+			}
+			// Fixed IP/MAC on a shared network can claim the proxy's
+			// or panel's address; aliases can claim their DNS names.
+			delete(cfg, "ipv4_address")
+			delete(cfg, "ipv6_address")
+			delete(cfg, "mac_address")
+			if aliases, ok := cfg["aliases"].([]any); ok {
+				kept := aliases[:0]
+				for _, a := range aliases {
+					if as, ok := a.(string); ok && reservedNetworkAliases[strings.ToLower(strings.TrimSpace(as))] {
+						continue
+					}
+					kept = append(kept, a)
+				}
+				cfg["aliases"] = kept
+			}
+			nets[netName] = cfg
+		}
+		svc["networks"] = nets
+	}
+	delete(svc, "mac_address")
+	if hosts, ok := svc["extra_hosts"].([]any); ok {
+		kept := hosts[:0]
+		for _, h := range hosts {
+			if hs, ok := h.(string); ok {
+				host, _, _ := strings.Cut(hs, ":")
+				if reservedNetworkAliases[strings.ToLower(strings.TrimSpace(host))] {
+					continue
+				}
+			}
+			kept = append(kept, h)
+		}
+		svc["extra_hosts"] = kept
+	}
+	return nil
+}
+
 var reTraefikEntrypointsLabel = regexp.MustCompile(`^traefik\.(tcp|udp)\.routers\.[^.]+\.entrypoints$`)
 
 // stripTraefikLabels drops user-supplied traefik.* labels from a service
@@ -322,10 +544,20 @@ var reTraefikEntrypointsLabel = regexp.MustCompile(`^traefik\.(tcp|udp)\.routers
 // entrypoints labels are preserved for templates like mosquitto.
 func stripTraefikLabels(svc map[string]any, isTarget bool) {
 	keep := func(key string) bool {
-		if !strings.HasPrefix(key, "traefik.") {
+		k := strings.ToLower(strings.TrimSpace(key))
+		// Caddy site labels (incl. indexed caddy_0 groups) claim
+		// hostnames on a Caddy proxy exactly like traefik routers do;
+		// dockfin./compose ownership labels claim another resource's
+		// identity for logs/terminal/prune scoping.
+		if k == "caddy" || strings.HasPrefix(k, "caddy.") || strings.HasPrefix(k, "caddy_") ||
+			strings.HasPrefix(k, "dockfin.") || strings.HasPrefix(k, "com.docker.compose.") ||
+			strings.HasPrefix(k, "coolify.") {
+			return false
+		}
+		if !strings.HasPrefix(k, "traefik.") {
 			return true
 		}
-		return isTarget && reTraefikEntrypointsLabel.MatchString(key)
+		return isTarget && reTraefikEntrypointsLabel.MatchString(k)
 	}
 	filter := func(labels any) any {
 		switch cur := labels.(type) {
@@ -935,7 +1167,15 @@ func substituteMagic(s string, magic map[string]string) string {
 			name = strings.TrimSpace(name)
 			v, isMagic := magic[name]
 			if !isMagic || !reMagicKey.MatchString(name) || reMagicKey.FindString(name) != name {
-				b.WriteString(s[i:end])
+				// Non-magic variable: leave it for Compose/.env, but still
+				// expand magic references nested in its default/alternate
+				// (${PASSWORD:-$SERVICE_PASSWORD_X}), which Compose would
+				// otherwise resolve from the shell env, not the magic env.
+				if hasOp {
+					b.WriteString("${" + name + op + substituteMagic(def, magic) + "}")
+				} else {
+					b.WriteString(s[i:end])
+				}
 				i = end
 				continue
 			}
@@ -1792,9 +2032,16 @@ func pickProxyService(services map[string]any) string {
 // traefik.enable / docker.network, or redefine Dockfin's own generated
 // middlewares (redirect, basicauth, www, noindex) for this router.
 func extraLabelAllowed(key, router string) bool {
-	if !strings.HasPrefix(key, "traefik.") {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "caddy" || strings.HasPrefix(k, "caddy.") || strings.HasPrefix(k, "caddy_") ||
+		strings.HasPrefix(k, "dockfin.") || strings.HasPrefix(k, "com.docker.compose.") ||
+		strings.HasPrefix(k, "coolify.") {
+		return false
+	}
+	if !strings.HasPrefix(k, "traefik.") {
 		return true
 	}
+	key = k
 	if strings.HasPrefix(key, "traefik.http.middlewares.") {
 		rest := strings.TrimPrefix(key, "traefik.http.middlewares.")
 		name := rest

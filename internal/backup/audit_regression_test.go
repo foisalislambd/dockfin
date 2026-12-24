@@ -205,3 +205,34 @@ func TestDefaultFilenamesSafeAndUnique(t *testing.T) {
 		t.Fatal("app/service filename unsafe")
 	}
 }
+
+func TestRestoreCommandsRejectLinkEntries(t *testing.T) {
+	// Symlink/hardlink/device/fifo entries must be rejected before
+	// extraction: name checks alone allow a -> /etc then a/passwd.
+	for name, cmd := range map[string]string{
+		"host": untarHostPathsCmd("/data/dockfin/backups/x.tar.gz"),
+	} {
+		if !strings.Contains(cmd, "tar tzvf") || !strings.Contains(cmd, "'^[lhcbp]'") {
+			t.Fatalf("%s untar does not reject link entries: %s", name, cmd)
+		}
+	}
+	cmd, err := restoreContainerDirCmd("dockfin-db-1", "/data/dockfin/backups/x.tar.gz", "/data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cmd, "tar tzvf") || !strings.Contains(cmd, "'^[lhcbp]'") {
+		t.Fatalf("container-dir restore does not reject link entries: %s", cmd)
+	}
+}
+
+func TestRedisDumpWaitsForBgsave(t *testing.T) {
+	cmd := dumpRedisCmd("c", "p", "/data/dockfin/backups/x.rdb")
+	for _, want := range []string{"BGSAVE", "rdb_bgsave_in_progress:0", "rdb_last_bgsave_status:ok"} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("redis dump missing %q: %s", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "sleep 1;") && !strings.Contains(cmd, "INFO persistence") {
+		t.Fatalf("redis dump still sleeps instead of polling: %s", cmd)
+	}
+}

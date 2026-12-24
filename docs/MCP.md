@@ -39,8 +39,11 @@ Scopes:
 | `destructive` | Delete/restore tools (also implies write) | Team admin/owner |
 | `admin` | Instance-level tools (implies all) | Instance admin only |
 
-`admin` is re-checked on every request: if the user stops being an
-instance admin, the scope is stripped. Destructive tools additionally
+Scopes are re-checked against the caller's current role on every
+request: if the user stops being an instance admin, `admin` is stripped,
+and a team admin demoted to member keeps only `read` on dedicated MCP
+tokens. On the legacy `/api/v1/mcp` path a plain member's REST
+`root`/`write` API token never gains `destructive`/`admin`. Destructive tools additionally
 require `"confirm": true` in the arguments. `tools/list` only returns
 tools the token may call, each annotated with `scope`, `group` and
 `destructive`.
@@ -51,7 +54,8 @@ REST API-token abilities map to scopes on `/api/v1/mcp`: `read` → read,
 read+write+deploy, plus destructive for team admins/owners and admin for
 instance admins. Project ACLs apply inside tools exactly as in the API.
 
-Limits and audit: 120 tool calls/minute per token; failed token auth is
+Limits and audit: 120 tool calls/minute per token (protocol methods are
+bounded separately); tool results are capped at 256 KiB; failed token auth is
 rate-limited per IP. Every `tools/call` is written to the audit log
 (category `mcp`) with tool name, scopes, outcome and the target resource
 UUID — never argument values. Team admins can review it at

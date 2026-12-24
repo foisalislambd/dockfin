@@ -1183,6 +1183,12 @@ func (a *API) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	account := user.(waUser)
+	if cred != nil && cred.Authenticator.CloneWarning {
+		// Signature counter regressed: possible cloned authenticator.
+		throttle.fail(r.Context(), ip)
+		writeError(w, http.StatusUnauthorized, "passkey was rejected")
+		return
+	}
 	if cred != nil {
 		if row, err := a.Store.PasskeyByCredentialID(r.Context(), cred.ID); err == nil {
 			blob, _ := json.Marshal(cred)

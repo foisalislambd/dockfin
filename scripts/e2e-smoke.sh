@@ -23,6 +23,17 @@ export DOCKFIN_ENV=development
 export DOCKFIN_DATABASE_URL="${DOCKFIN_DATABASE_URL:-postgres://dockfin:dockfin@127.0.0.1:5432/dockfin?sslmode=disable}"
 export DOCKFIN_MASTER_KEY="${DOCKFIN_MASTER_KEY:-e2e-smoke-master-key-must-be-32b!!}"
 export DOCKFIN_HTTP_ADDR="${DOCKFIN_HTTP_ADDR:-127.0.0.1:18000}"
+# Known e2e master/setup/metrics secrets below: never expose this
+# instance beyond loopback unless the operator explicitly opts in.
+case "${DOCKFIN_HTTP_ADDR}" in
+  127.0.0.1:*|localhost:*|'[::1]:'*) ;;
+  *)
+    if [[ "${DOCKFIN_E2E_ALLOW_PUBLIC:-}" != "1" ]]; then
+      echo "Refusing non-loopback DOCKFIN_HTTP_ADDR=${DOCKFIN_HTTP_ADDR} with known e2e secrets (set DOCKFIN_E2E_ALLOW_PUBLIC=1 to override)" >&2
+      exit 1
+    fi
+    ;;
+esac
 export DOCKFIN_PUBLIC_URL="http://${DOCKFIN_HTTP_ADDR}"
 export DOCKFIN_COOKIE_SECURE=0
 export DOCKFIN_BOOTSTRAP_SELF=0
@@ -35,7 +46,8 @@ go run ./cmd/dockfin migrate
 
 log="$(mktemp)"
 cookies="$(mktemp)"
-bin="$(mktemp -d)/dockfin"
+bindir="$(mktemp -d)"
+bin="${bindir}/dockfin"
 go build -o "$bin" ./cmd/dockfin
 "$bin" serve >"$log" 2>&1 &
 pid=$!
@@ -43,6 +55,7 @@ cleanup() {
   kill "$pid" >/dev/null 2>&1 || true
   wait "$pid" >/dev/null 2>&1 || true
   rm -f "$log" "$cookies" "$bin"
+  rmdir "$bindir" 2>/dev/null || true
 }
 trap cleanup EXIT
 

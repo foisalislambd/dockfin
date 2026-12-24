@@ -43,8 +43,8 @@ func TestMCPToolsAppsRegistry(t *testing.T) {
 		"deploy_application": scopeDeploy, "redeploy_application": scopeDeploy,
 		"start_application": scopeDeploy, "stop_application": scopeDeploy,
 		"restart_application": scopeDeploy, "application_logs": scopeRead,
-		"list_env_vars": scopeRead, "set_env_var": scopeWrite, "delete_env_var": scopeWrite,
-		"list_domains": scopeRead, "add_domain": scopeWrite, "remove_domain": scopeWrite,
+		"list_env_vars": scopeRead, "set_env_var": scopeWrite, "delete_env_var": scopeDestructive,
+		"list_domains": scopeRead, "add_domain": scopeWrite, "remove_domain": scopeDestructive,
 		"delete_application": scopeDestructive,
 	}
 	seen := map[string]bool{}

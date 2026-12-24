@@ -29,6 +29,17 @@ func (s *Store) MarkDeleting(ctx context.Context, teamID uuid.UUID, kind string,
 	if len(payload) == 0 {
 		payload = []byte("{}")
 	}
+	// The job payload must name the same resource being tombstoned;
+	// otherwise a caller bug tombstones one resource while the worker
+	// deletes another.
+	var probe struct {
+		ResourceType string `json:"resource_type"`
+		ResourceID   string `json:"resource_id"`
+	}
+	if err := json.Unmarshal(payload, &probe); err != nil ||
+		probe.ResourceType != kind || probe.ResourceID != id.String() {
+		return nil, fmt.Errorf("deletion payload does not match resource")
+	}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err

@@ -21,7 +21,7 @@ services:
       - "EMAIL_HOST=${EMAIL_HOST:-my-smtp-server-here.com}"
       - "EMAIL_PORT=${EMAIL_PORT:-465}"
       - "EMAIL_HOST_USER=${EMAIL_HOST_USER:-my_username}"
-      - "EMAIL_HOST_PASSWORD=${EMAIL_HOST_PASSWORD:-mypassword}"
+      - "EMAIL_HOST_PASSWORD=${EMAIL_HOST_PASSWORD:-}"
       - "EMAIL_USE_SSL=${EMAIL_USE_SSL:-True}"
       - "EMAIL_USE_TLS=${EMAIL_USE_TLS:-False}"
     volumes:

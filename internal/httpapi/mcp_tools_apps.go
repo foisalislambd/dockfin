@@ -109,7 +109,10 @@ func (b *mcpBackend) mcpAppsRole(ctx context.Context) string {
 }
 
 func (b *mcpBackend) mcpAppsIsTeamAdmin(ctx context.Context) bool {
-	if b.instanceAdmin || b.userID == uuid.Nil {
+	if b.userID == uuid.Nil {
+		return false
+	}
+	if b.instanceAdmin {
 		return true
 	}
 	role := b.mcpAppsRole(ctx)
@@ -558,12 +561,13 @@ func mcpToolsApps() []mcpTool {
 				"is_build_secret": propBool("Pass as build secret"), "comment": propStr("Comment"),
 			}, "id", "key", "value"),
 			Handler: mcpAppsSetEnvVar},
-		{Name: "delete_env_var", Group: "applications", Scope: scopeWrite,
-			Description: "Delete an application environment variable by var_id, or by application id + key (manage grant required).",
+		{Name: "delete_env_var", Group: "applications", Scope: scopeDestructive, Destructive: true,
+			Description: "Delete an application environment variable by var_id, or by application id + key (manage grant required). Requires confirm=true.",
 			InputSchema: schemaObj(map[string]any{
 				"var_id": propStr("Environment variable UUID"), "id": propStr("Application UUID (with key)"),
 				"key": propStr("Variable name (with id)"), "is_preview": propBool("Preview variable"),
-			}),
+				"confirm": mcpAppsConfirmProp(),
+			}, "confirm"),
 			Handler: mcpAppsDeleteEnvVar},
 		{Name: "list_domains", Group: "applications", Scope: scopeRead,
 			Description: "List domains assigned to an application.",
@@ -575,11 +579,12 @@ func mcpToolsApps() []mcpTool {
 				"id": idProp("Application"), "domain": propStr("Domain, e.g. app.example.com"),
 			}, "id", "domain"),
 			Handler: mcpAppsAddDomain},
-		{Name: "remove_domain", Group: "applications", Scope: scopeWrite,
-			Description: "Remove a domain from an application.",
+		{Name: "remove_domain", Group: "applications", Scope: scopeDestructive, Destructive: true,
+			Description: "Remove a domain from an application. Requires confirm=true.",
 			InputSchema: schemaObj(map[string]any{
 				"id": idProp("Application"), "domain": propStr("Domain to remove"),
-			}, "id", "domain"),
+				"confirm": mcpAppsConfirmProp(),
+			}, "id", "domain", "confirm"),
 			Handler: mcpAppsRemoveDomain},
 		{Name: "delete_application", Group: "applications", Scope: scopeDestructive, Destructive: true,
 			Description: "Delete an application and clean up its containers (queued). Options default to true.",
@@ -640,6 +645,9 @@ func mcpAppsAddServer(ctx context.Context, b *mcpBackend, args map[string]any) (
 		return nil, fmt.Errorf("password auth is not supported for servers; use private_key_id or private_key")
 	}
 	name := strings.TrimSpace(argStr(args, "name"))
+	if len(name) > 255 || len(argStr(args, "description")) > 2000 || len(argStr(args, "private_key")) > 64<<10 {
+		return nil, fmt.Errorf("name, description or private_key too large")
+	}
 	host := strings.TrimSpace(argStr(args, "ip"))
 	if host == "" {
 		host = strings.TrimSpace(argStr(args, "host"))
@@ -892,8 +900,8 @@ func mcpAppsCreateProject(ctx context.Context, b *mcpBackend, args map[string]an
 		return nil, store.ErrNotFound
 	}
 	name := strings.TrimSpace(argStr(args, "name"))
-	if name == "" {
-		return nil, fmt.Errorf("name required")
+	if name == "" || len(name) > 255 || len(argStr(args, "description")) > 2000 {
+		return nil, fmt.Errorf("name required (max 255 chars)")
 	}
 	p, env, err := b.api.Store.CreateProject(ctx, b.teamID, name, argStr(args, "description"))
 	if err != nil {
@@ -1116,7 +1124,13 @@ func mcpAppsParseEnvSeed(args map[string]any) (map[string]store.UpsertEnvVarInpu
 			if !envvars.ValidEnvKey(key) {
 				return nil, fmt.Errorf("invalid environment variable key %q", key)
 			}
-			val, _ := v.(string)
+			val, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("env_vars values must be strings")
+			}
+			if len(val) > 32<<10 {
+				return nil, fmt.Errorf("environment variable value too large")
+			}
 			seed[key] = store.UpsertEnvVarInput{Key: key, Value: val, Runtime: true, Buildtime: true}
 		}
 	}
@@ -1134,6 +1148,9 @@ func mcpAppsParseEnvSeed(args map[string]any) (map[string]store.UpsertEnvVarInpu
 			if !envvars.ValidEnvKey(key) {
 				return nil, fmt.Errorf("invalid environment variable key %q", key)
 			}
+			if len(mcpAppsRawStr(obj, "value")) > 32<<10 {
+				return nil, fmt.Errorf("environment variable value too large")
+			}
 			seed[key] = store.UpsertEnvVarInput{
 				Key: key, Value: mcpAppsRawStr(obj, "value"),
 				Runtime:   mcpAppsBoolDefault(obj, "is_runtime", true),
@@ -1144,6 +1161,9 @@ func mcpAppsParseEnvSeed(args map[string]any) (map[string]store.UpsertEnvVarInpu
 				IsPreview: argBool(obj, "is_preview"),
 			}
 		}
+	}
+	if len(seed) > 100 {
+		return nil, fmt.Errorf("too many environment variables (max 100)")
 	}
 	return seed, nil
 }
@@ -1157,8 +1177,11 @@ func mcpAppsCreateApplication(ctx context.Context, b *mcpBackend, args map[strin
 		return nil, err
 	}
 	name := strings.TrimSpace(argStr(args, "name"))
-	if name == "" {
-		return nil, fmt.Errorf("environment_id and name required")
+	if name == "" || len(name) > 255 || len(argStr(args, "description")) > 2000 {
+		return nil, fmt.Errorf("environment_id and name (max 255 chars) required")
+	}
+	if len(argStr(args, "dockerfile")) > 256<<10 || len(argStr(args, "docker_compose_raw")) > 256<<10 {
+		return nil, fmt.Errorf("inline dockerfile/compose too large")
 	}
 	buildPack, err := mcpAppsNormalizeBuildPack(argStr(args, "build_pack"))
 	if err != nil {
@@ -1233,13 +1256,16 @@ func mcpAppsCreateApplication(ctx context.Context, b *mcpBackend, args map[strin
 		return nil, fmt.Errorf("invalid fqdn")
 	}
 	fqdn = proxy.NormalizeDomains(fqdn)
-	if err := b.api.assertDomainAvailable(mcpAppsRequest(ctx), fqdn, "application", uuid.Nil); err != nil {
-		return nil, err
-	}
+	// Authorise the target environment before the instance-wide domain
+	// claim check, so an unauthorised caller cannot use this tool as an
+	// oracle for domains claimed by other teams.
 	if _, err := b.api.Store.GetEnvironment(ctx, b.teamID, envID); err != nil {
 		return nil, err
 	}
 	if err := b.mcpAppsAllow(ctx, "environment", envID, store.ActionWrite); err != nil {
+		return nil, err
+	}
+	if err := b.api.assertDomainAvailable(mcpAppsRequest(ctx), fqdn, "application", uuid.Nil); err != nil {
 		return nil, err
 	}
 	envSeed, err := mcpAppsParseEnvSeed(args)
@@ -1434,8 +1460,24 @@ func mcpAppsUpdateApplication(ctx context.Context, b *mcpBackend, args map[strin
 		app.PortsExposes = ports
 		changed = true
 	}
-	setStr("docker_registry_image_name", &app.DockerRegistryImageName)
-	setStr("docker_registry_image_tag", &app.DockerRegistryImageTag)
+	if mcpAppsHas(args, "docker_registry_image_name") {
+		img := strings.TrimSpace(argStr(args, "docker_registry_image_name"))
+		if len(img) > 255 || strings.HasPrefix(img, "-") ||
+			strings.ContainsAny(img, " \t\r\n;|&$`'\"<>") {
+			return nil, fmt.Errorf("invalid docker_registry_image_name")
+		}
+		app.DockerRegistryImageName = img
+		changed = true
+	}
+	if mcpAppsHas(args, "docker_registry_image_tag") {
+		tag := strings.TrimSpace(argStr(args, "docker_registry_image_tag"))
+		if len(tag) > 128 || strings.HasPrefix(tag, "-") ||
+			strings.ContainsAny(tag, " \t\r\n;|&$`'\"<>") {
+			return nil, fmt.Errorf("invalid docker_registry_image_tag")
+		}
+		app.DockerRegistryImageTag = tag
+		changed = true
+	}
 	if !changed {
 		return nil, fmt.Errorf("no updatable fields provided")
 	}
@@ -1616,6 +1658,12 @@ func mcpAppsSetEnvVar(ctx context.Context, b *mcpBackend, args map[string]any) (
 	}
 	if !mcpAppsHas(args, "value") {
 		return nil, fmt.Errorf("value required")
+	}
+	if _, ok := args["value"].(string); !ok {
+		return nil, fmt.Errorf("value must be a string")
+	}
+	if len(mcpAppsRawStr(args, "value")) > 64<<10 || len(argStr(args, "comment")) > 1000 {
+		return nil, fmt.Errorf("value or comment too large")
 	}
 	literal := argBool(args, "is_literal") || argBool(args, "is_multiline")
 	v, err := b.api.Store.UpsertEnvVar(ctx, b.teamID, "application", app.ID, store.UpsertEnvVarInput{

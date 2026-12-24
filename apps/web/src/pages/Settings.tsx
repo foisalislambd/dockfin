@@ -31,6 +31,7 @@ import { Header } from '../components/ui/Header'
 import { DangerConfirmModal } from '../components/DangerConfirmModal'
 import { StepUpPrompt } from '../components/StepUpPrompt'
 import { UpdaterStatusPanel } from '../components/UpdaterStatusPanel'
+import { MaskedSecret } from '../components/SecretValue'
 import { PanelHTTPSPanel } from '../components/PanelHTTPSPanel'
 
 type TopTab = 'configuration' | 'backup' | 'email' | 'oauth' | 'scheduled' | 'profile'
@@ -95,12 +96,14 @@ function SecretField({
   value,
   onChange,
   placeholder,
+  disabled,
 }: {
   label: string
   helper?: string
   value: string
   onChange: (v: string) => void
   placeholder?: string
+  disabled?: boolean
 }) {
   const [show, setShow] = useState(false)
   return (
@@ -110,6 +113,7 @@ function SecretField({
         <input
           type={show ? 'text' : 'password'}
           autoComplete="new-password"
+          disabled={disabled}
           value={value}
           placeholder={placeholder}
           onChange={(e) => onChange(e.target.value)}
@@ -117,6 +121,7 @@ function SecretField({
         />
         <button
           type="button"
+          disabled={disabled}
           onClick={() => setShow((s) => !s)}
           className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
           aria-label={show ? 'Hide' : 'Show'}
@@ -669,6 +674,7 @@ export function SettingsPage() {
                 <div className="grid gap-3 md:grid-cols-2">
                   <SecretField
                     label="Public IPv4"
+                    disabled={!canEdit}
                     helper="Used for DNS checks and magic domains."
                     value={form.public_ipv4}
                     onChange={(v) => set('public_ipv4', v)}
@@ -676,6 +682,7 @@ export function SettingsPage() {
                   />
                   <SecretField
                     label="Public IPv6"
+                    disabled={!canEdit}
                     helper="Optional IPv6 override."
                     value={form.public_ipv6}
                     onChange={(v) => set('public_ipv6', v)}
@@ -1007,6 +1014,7 @@ export function SettingsPage() {
               />
               <SecretField
                 label="Password"
+                disabled={!canEdit}
                 value={smtpPassword}
                 onChange={setSmtpPassword}
                 placeholder={form.smtp_password_set ? '•••••••• (unchanged)' : ''}
@@ -1029,6 +1037,7 @@ export function SettingsPage() {
             </div>
             <SecretField
               label="API Key"
+              disabled={!canEdit}
               value={resendKey}
               onChange={setResendKey}
               placeholder={form.resend_api_key_set ? '•••••••• (unchanged)' : 're_…'}
@@ -1145,6 +1154,7 @@ export function SettingsPage() {
                   <TextField label="User" value={backups.data.backup.db_user} onChange={() => {}} disabled />
                   <SecretField
                     label="Password"
+                    disabled
                     value="••••••••"
                     onChange={() => {}}
                     placeholder="from DOCKFIN_DATABASE_URL"
@@ -1481,9 +1491,9 @@ function TotpSecurityCard() {
           <p className="text-gray-500 dark:text-gray-400">
             Add this secret in your authenticator app, then enter a code to enable.
           </p>
-          <code className="block break-all rounded bg-gray-100 p-2 text-xs dark:bg-gray-950">
-            {setup.secret}
-          </code>
+          <div className="rounded bg-gray-100 p-2 dark:bg-gray-950">
+            <MaskedSecret value={setup.secret} label="authenticator secret" className="w-full" />
+          </div>
           <input
             value={code}
             onChange={(e) => setCode(e.target.value)}
@@ -1500,11 +1510,16 @@ function TotpSecurityCard() {
           <p className="text-sm font-medium text-gray-900 dark:text-white">
             Save these recovery codes now — they are shown once.
           </p>
-          <ul className="font-mono text-xs text-gray-600 dark:text-gray-300">
+          <ul className="space-y-1 text-gray-600 dark:text-gray-300">
             {recoveryCodes.map((c) => (
-              <li key={c}>{c}</li>
+              <li key={c}>
+                <MaskedSecret value={c} label="recovery code" />
+              </li>
             ))}
           </ul>
+          <Btn type="button" onClick={() => setRecoveryCodes(null)}>
+            I saved them — hide
+          </Btn>
         </div>
       )}
       {status.data?.enabled && (
@@ -1594,6 +1609,7 @@ function OauthCard({
       <TextField label="Client ID" value={clientId} onChange={setClientId} required={false} />
       <SecretField
         label="Client Secret"
+        disabled={!canEdit}
         value={secret}
         onChange={setSecret}
         placeholder={row.client_secret_set ? '•••••••• (unchanged)' : ''}

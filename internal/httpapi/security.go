@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 
 	chimw "github.com/go-chi/chi/v5/middleware"
@@ -36,6 +37,58 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Content-Security-Policy", contentSecurityPolicy())
+		// HSTS only on HTTPS responses (direct TLS or a proxy that
+		// terminated it); browsers ignore the header over plain HTTP, so
+		// a spoofed X-Forwarded-Proto cannot pin a domain to HTTPS.
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// csrfOriginCheck blocks cross-origin mutations that carry the session
+// cookie. SameSite=Lax withholds the cookie on cross-site POSTs, but a
+// same-site attacker (a tenant app on a sibling subdomain of the panel
+// domain) still gets it sent, and decodeJSON accepts an empty
+// Content-Type, so a simple fetch with a typeless Blob body reached
+// handlers. Bearer/webhook callers (no cookie) and safe methods pass;
+// non-browser clients send no Origin and no Sec-Fetch-Site and pass.
+// Configured CORS origins (e.g. the Vite dev server) and the instance
+// public URL pass via corsAllowOrigin.
+func (a *API) csrfOriginCheck(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			next.ServeHTTP(w, r)
+			return
+		}
+		c, err := r.Cookie("dockfin_session")
+		if err != nil || c.Value == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" {
+			if u, err := url.Parse(origin); err == nil && u.Host != "" &&
+				strings.EqualFold(u.Host, r.Host) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if a.corsAllowOrigin(r, origin) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			writeError(w, http.StatusForbidden, "cross-origin request blocked")
+			return
+		}
+		// No Origin: browsers still send Sec-Fetch-Site on fetch/form
+		// posts. same-site here means a sibling subdomain, not the panel.
+		switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
+		case "cross-site", "same-site":
+			writeError(w, http.StatusForbidden, "cross-origin request blocked")
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }

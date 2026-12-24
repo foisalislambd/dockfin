@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, type PanelHTTPSInfo } from '../lib/api'
 import { Btn } from './ui/Button'
+import { safeExternalHref } from '../lib/url'
 
 const STATE_LABEL: Record<string, string> = {
   active: 'Active',
@@ -44,10 +45,10 @@ export function PanelHTTPSView({
           </span>
         )}
       </div>
-      {info?.url && state === 'active' && (
+      {info?.url && state === 'active' && safeExternalHref(info.url)?.startsWith('https://') && (
         <p className="mt-1 text-xs text-gray-500">
           Secure panel:{' '}
-          <a className="underline" href={info.url}>
+          <a className="underline" href={safeExternalHref(info.url)}>
             {info.url}
           </a>
           {info.issuer ? ` · issued by ${info.issuer}` : ''}

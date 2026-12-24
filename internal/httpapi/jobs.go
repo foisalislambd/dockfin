@@ -48,6 +48,20 @@ func (a *API) jobLoop(ctx context.Context) {
 func (a *API) executeJob(ctx context.Context, job *store.BackgroundJob) {
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	// Heartbeat the lease while running so a slow-but-alive worker is not
+	// reclaimed; Finish/Fail are attempt-fenced in the store regardless.
+	go func() {
+		tick := time.NewTicker(4 * time.Minute)
+		defer tick.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-tick.C:
+				_ = a.Store.ExtendJobLease(context.Background(), job.ID, job.Attempts)
+			}
+		}
+	}()
 	var result []byte
 	var err error
 	switch job.Kind {
@@ -76,7 +90,7 @@ func (a *API) executeJob(ctx context.Context, job *store.BackgroundJob) {
 		}
 		return
 	}
-	_ = a.Store.FinishJob(context.Background(), job.ID, result)
+	_ = a.Store.FinishJob(context.Background(), job.ID, job.Attempts, result)
 }
 
 func (a *API) jobImageScan(ctx context.Context, job *store.BackgroundJob) ([]byte, error) {

@@ -82,6 +82,7 @@ func (a *API) Router() http.Handler {
 		AllowCredentials: true,
 		MaxAge:           300,
 	}))
+	r.Use(a.csrfOriginCheck)
 
 	// MCP Streamable HTTP endpoint (dedicated dfmcp_ token auth, gated by
 	// the IsMCPServerEnabled instance setting). Stateless: POST only.

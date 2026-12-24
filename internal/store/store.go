@@ -121,8 +121,8 @@ type rowQuerier interface {
 // ownedTables is the fixed allowlist of team-owned tables verifyOwned may
 // query. Table names never come from request input.
 var ownedTables = map[string]string{
-	"applications":          "",
-	"databases":             "",
+	"applications":          " AND deleted_at IS NULL",
+	"databases":             " AND deleted_at IS NULL",
 	"services":              " AND deleted_at IS NULL",
 	"environments":          "",
 	"projects":              "",

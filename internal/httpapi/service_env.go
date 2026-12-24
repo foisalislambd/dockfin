@@ -4,10 +4,10 @@ import (
 	"context"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/dockfin/dockfin/internal/proxy"
 	"github.com/dockfin/dockfin/internal/services"
 	"github.com/dockfin/dockfin/internal/store"
+	"github.com/google/uuid"
 )
 
 // syncResourceCoolifyEnv mirrors Coolify: after prepare/load, push generated SERVICE_*

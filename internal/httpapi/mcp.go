@@ -70,8 +70,10 @@ func (b *mcpBackend) ListServers(ctx context.Context) (any, error) {
 }
 
 func (b *mcpBackend) scope(ctx context.Context) (store.AccessScope, error) {
-	if b.userID == uuid.Nil {
-		return store.AccessScope{Unrestricted: true}, nil
+	if b.userID == uuid.Nil || b.teamID == uuid.Nil {
+		// Fail closed: no authenticated identity, no access. (Internal
+		// ACL helpers treat nil users as unrestricted; MCP must not.)
+		return store.AccessScope{}, fmt.Errorf("unauthenticated")
 	}
 	return b.api.Store.MemberAccess(ctx, b.teamID, b.userID, "")
 }

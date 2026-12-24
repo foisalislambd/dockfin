@@ -48,6 +48,11 @@ test('cleanLogLine strips ANSI and control spoofing characters', () => {
   assert.equal(cleanLogLine('\u001b[31merror\u001b[0m ok'), 'error ok')
   assert.equal(cleanLogLine('real\rspoofed'), 'realspoofed')
   assert.equal(cleanLogLine('a\tb'), 'a\tb')
+  // Bidi override + zero-width spoofing chars are stripped.
+  assert.equal(cleanLogLine('safe\u202eevil\u2066x\u200by'), 'safeevilxy')
+  const long = cleanLogLine('x'.repeat(9000))
+  assert.equal(long.length < 9000, true)
+  assert.equal(long.endsWith('[truncated]'), true)
 })
 
 test('appendLogLines caps retained lines', () => {

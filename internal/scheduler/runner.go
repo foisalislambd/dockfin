@@ -35,6 +35,25 @@ type Runner struct {
 	healthMu    sync.Mutex
 	repairMu    sync.Mutex
 	reconcileMu sync.Mutex
+	// Bounds concurrent scheduled task/backup executions so one tenant
+	// with many every-minute jobs cannot fan out unbounded SSH/docker
+	// work and starve the panel and other tenants.
+	semOnce sync.Once
+	sem     chan struct{}
+}
+
+const maxConcurrentScheduled = 8
+
+func (r *Runner) runBounded(ctx context.Context, fn func()) {
+	r.semOnce.Do(func() { r.sem = make(chan struct{}, maxConcurrentScheduled) })
+	go func() {
+		select {
+		case r.sem <- struct{}{}:
+			defer func() { <-r.sem }()
+			fn()
+		case <-ctx.Done():
+		}
+	}()
 }
 
 func New(st *store.Store, pool *sshx.Pool, logger *slog.Logger, dataDir, databaseURL string) *Runner {
@@ -156,21 +175,18 @@ func (r *Runner) runTasks(ctx context.Context, minute time.Time) {
 		if !Matches(t.Frequency, minute) {
 			continue
 		}
-		ran, err := r.Store.TaskRanThisMinute(ctx, t.ID, minute)
+		// Atomic claim: advisory-locked check+insert, so concurrent
+		// ticks/replicas cannot double-run the same minute.
+		execID, claimed, err := r.Store.ClaimTaskExecution(ctx, t.TeamID, t.ID, minute)
 		if err != nil {
-			r.Logger.Error("task ran check", "task", t.ID, "err", err)
+			r.Logger.Error("claim task execution", "task", t.ID, "err", err)
 			continue
 		}
-		if ran {
+		if !claimed {
 			continue
 		}
-		// Claim the minute synchronously so concurrent ticks cannot double-run.
-		execID, err := r.Store.CreateTaskExecution(ctx, t.TeamID, t.ID)
-		if err != nil {
-			r.Logger.Error("create task execution", "task", t.ID, "err", err)
-			continue
-		}
-		go r.executeTask(ctx, t, execID)
+		task := t
+		r.runBounded(ctx, func() { r.executeTask(ctx, task, execID) })
 	}
 }
 
@@ -255,14 +271,6 @@ func (r *Runner) runInstanceBackup(ctx context.Context, minute time.Time) {
 	if !Matches(cfg.Frequency, minute) {
 		return
 	}
-	ran, err := r.Store.InstanceBackupRanThisMinute(ctx, minute)
-	if err != nil {
-		r.Logger.Error("instance backup ran check", "err", err)
-		return
-	}
-	if ran {
-		return
-	}
 	teamID, err := r.Store.FirstTeamID(ctx)
 	if err != nil {
 		r.Logger.Error("instance backup team", "err", err)
@@ -285,9 +293,12 @@ func (r *Runner) runInstanceBackup(ctx context.Context, minute time.Time) {
 		return
 	}
 	filename := backup.InstanceDumpFilename()
-	execRow, err := r.Store.CreateInstanceBackupExecution(ctx, teamID, filename)
+	execRow, claimed, err := r.Store.ClaimInstanceBackupExecution(ctx, teamID, filename, minute)
 	if err != nil {
 		r.Logger.Error("instance backup execution", "err", err)
+		return
+	}
+	if !claimed {
 		return
 	}
 	// The execution row claims this minute; dump off-tick so a slow
@@ -318,6 +329,21 @@ func (r *Runner) runInstanceBackup(ctx context.Context, minute time.Time) {
 	}()
 }
 
+// claimBackup atomically claims this backup's minute; a nil execution
+// with nil error means another replica/tick already owns it.
+func (r *Runner) claimBackup(ctx context.Context, teamID, sid uuid.UUID, minute time.Time, resourceType string, resourceID uuid.UUID, filename string) (*store.BackupExecution, error) {
+	exec, claimed, err := r.Store.ClaimBackupExecutionScheduled(ctx, teamID, sid, resourceType, resourceID, filename, minute)
+	if err != nil || !claimed {
+		if err == nil {
+			err = errMinuteClaimed
+		}
+		return nil, err
+	}
+	return exec, nil
+}
+
+var errMinuteClaimed = fmt.Errorf("minute already claimed")
+
 func (r *Runner) runBackups(ctx context.Context, minute time.Time) {
 	list, err := r.Store.ListEnabledScheduledBackups(ctx)
 	if err != nil {
@@ -328,37 +354,31 @@ func (r *Runner) runBackups(ctx context.Context, minute time.Time) {
 		if !Matches(b.Frequency, minute) {
 			continue
 		}
-		ran, err := r.Store.BackupRanThisMinute(ctx, b.ID, minute)
-		if err != nil {
-			r.Logger.Error("backup ran check", "backup", b.ID, "err", err)
-			continue
-		}
-		if ran {
-			continue
-		}
 		sid := b.ID
 		if b.ResourceType == "service" {
 			filename := backup.DefaultServiceBackupFilename(b.ResourceID.String())
-			exec, err := r.Store.CreateBackupExecutionScheduled(ctx, b.TeamID, &sid, "service", b.ResourceID, filename)
+			exec, err := r.claimBackup(ctx, b.TeamID, sid, minute, "service", b.ResourceID, filename)
 			if err != nil {
 				r.Logger.Error("create service backup execution", "err", err)
 				continue
 			}
-			go r.executeServiceBackup(ctx, b, exec.ID, filename)
+			row := b
+			r.runBounded(ctx, func() { r.executeServiceBackup(ctx, row, exec.ID, filename) })
 			continue
 		}
 		if b.ResourceType == "application" {
 			filename := backup.DefaultAppBackupFilename(b.ResourceID.String())
-			exec, err := r.Store.CreateBackupExecutionScheduled(ctx, b.TeamID, &sid, "application", b.ResourceID, filename)
+			exec, err := r.claimBackup(ctx, b.TeamID, sid, minute, "application", b.ResourceID, filename)
 			if err != nil {
 				r.Logger.Error("create app backup execution", "err", err)
 				continue
 			}
-			go r.executeApplicationBackup(ctx, b, exec.ID, filename)
+			row := b
+			r.runBounded(ctx, func() { r.executeApplicationBackup(ctx, row, exec.ID, filename) })
 			continue
 		}
 		if b.ResourceType != "database" {
-			exec, err := r.Store.CreateBackupExecutionScheduled(ctx, b.TeamID, &sid, b.ResourceType, b.ResourceID, "skipped")
+			exec, err := r.claimBackup(ctx, b.TeamID, sid, minute, b.ResourceType, b.ResourceID, "skipped")
 			if err == nil {
 				r.finishBackup(ctx, exec.ID, "failed", 0, "unsupported resource_type")
 			}
@@ -366,26 +386,27 @@ func (r *Runner) runBackups(ctx context.Context, minute time.Time) {
 		}
 		db, err := r.Store.GetDatabase(ctx, b.TeamID, b.ResourceID)
 		if err != nil {
-			exec, cerr := r.Store.CreateBackupExecutionScheduled(ctx, b.TeamID, &sid, "database", b.ResourceID, "skipped")
+			exec, cerr := r.claimBackup(ctx, b.TeamID, sid, minute, "database", b.ResourceID, "skipped")
 			if cerr == nil {
 				r.finishBackup(ctx, exec.ID, "failed", 0, err.Error())
 			}
 			continue
 		}
 		if !backup.DumpSupported(db.Engine) {
-			exec, err := r.Store.CreateBackupExecutionScheduled(ctx, b.TeamID, &sid, "database", db.ID, "skipped")
+			exec, err := r.claimBackup(ctx, b.TeamID, sid, minute, "database", db.ID, "skipped")
 			if err == nil {
 				r.finishBackup(ctx, exec.ID, "failed", 0, fmt.Sprintf("scheduled backup does not support engine %q", db.Engine))
 			}
 			continue
 		}
 		filename := backup.DefaultFilename(db.Engine, db.ID.String())
-		exec, err := r.Store.CreateBackupExecutionScheduled(ctx, b.TeamID, &sid, "database", db.ID, filename)
+		exec, err := r.claimBackup(ctx, b.TeamID, sid, minute, "database", db.ID, filename)
 		if err != nil {
 			r.Logger.Error("create backup execution", "err", err)
 			continue
 		}
-		go r.executeBackup(ctx, db, exec.ID, filename, store.DestinationIDs(b.S3StorageID, b.S3StorageIDs), b.Retention)
+		dests, retention := store.DestinationIDs(b.S3StorageID, b.S3StorageIDs), b.Retention
+		r.runBounded(ctx, func() { r.executeBackup(ctx, db, exec.ID, filename, dests, retention) })
 	}
 }
 
@@ -892,22 +913,16 @@ func (r *Runner) runDockerCleanups(ctx context.Context, minute time.Time) {
 		if !Matches(s.Frequency, minute) {
 			continue
 		}
-		// Skip if already started this minute.
-		recent, err := r.Store.ListDockerCleanupExecutions(ctx, s.TeamID, s.ServerID, 1)
-		if err != nil {
-			r.Logger.Error("docker cleanup ran check", "server", s.ServerID, "err", err)
-			continue
-		}
-		if len(recent) > 0 && recent[0].StartedAt.Truncate(time.Minute).Equal(minute) {
-			continue
-		}
 		ops, err := r.Store.GetServerOpsSettings(ctx, s.TeamID, s.ServerID)
 		if err != nil {
 			continue
 		}
-		exec, err := r.Store.CreateDockerCleanupExecution(ctx, s.TeamID, s.ServerID)
+		exec, claimed, err := r.Store.ClaimDockerCleanupExecution(ctx, s.TeamID, s.ServerID, minute)
 		if err != nil {
-			r.Logger.Error("create docker cleanup execution", "server", s.ServerID, "err", err)
+			r.Logger.Error("claim docker cleanup execution", "server", s.ServerID, "err", err)
+			continue
+		}
+		if !claimed {
 			continue
 		}
 		go func(teamID, serverID, execID uuid.UUID, force bool, threshold int) {

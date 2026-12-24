@@ -209,14 +209,13 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 
 	if p.Dest != nil && p.Dest.Network != "" {
 		emit("network", fmt.Sprintf("Ensuring Docker network %q…", p.Dest.Network))
-		if _, _, err := sshx.RunArgs(p.Client, "docker", "network", "inspect", p.Dest.Network); err != nil {
-			err = sshx.RunArgsStreaming(p.Client, func(line string) { emit("network", line) }, "docker", "network", "create", p.Dest.Network)
-			if err != nil {
-				_ = p.Store.UpdateServiceStatus(ctx, id, "exited")
-				return fmt.Errorf("create network: %w", err)
-			}
-		} else {
-			emit("network", "Network already exists")
+		if !proxy.ValidDestinationNetwork(p.Dest.Network) {
+			_ = p.Store.UpdateServiceStatus(ctx, id, "exited")
+			return fmt.Errorf("invalid destination network %q", p.Dest.Network)
+		}
+		if err := sshx.EnsureNetwork(p.Client, p.Dest.Network); err != nil {
+			_ = p.Store.UpdateServiceStatus(ctx, id, "exited")
+			return fmt.Errorf("create network: %w", err)
 		}
 	}
 
@@ -242,7 +241,7 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 
 	composePath := remoteDir + "/docker-compose.yml"
 	emit("setup", "Writing docker-compose.yml…")
-	if err := sshx.WriteFile(p.Client, composePath, []byte(composeYAML)); err != nil {
+	if err := sshx.WriteFilePrivate(p.Client, composePath, []byte(composeYAML)); err != nil {
 		_ = p.Store.UpdateServiceStatus(ctx, id, "exited")
 		return fmt.Errorf("write compose: %w", err)
 	}
@@ -423,6 +422,13 @@ func looksLikeUnpreparedCompose(raw, prepared string) bool {
 	if regexp.MustCompile(`(?m)^\s*-\s+SERVICE_(URL|FQDN|PASSWORD|USER)_[A-Z0-9_]+\s*$`).MatchString(prepared) {
 		return true
 	}
+	// Stored compose from before the network_mode / host-file guards:
+	// joining another container's netns or reading a host env/config file
+	// must be re-prepared (and then rejected) instead of deployed as-is.
+	if regexp.MustCompile(`(?m)^\s*network_mode\s*:\s*['"]?(container|ns):`).MatchString(prepared) ||
+		regexp.MustCompile(`(?m)^\s*(env_file|label_file)\s*:\s*['"]?/`).MatchString(prepared) {
+		return true
+	}
 	return hasNamedVolumeMounts(raw) && !hasTopLevelVolumes(prepared)
 }
 
@@ -555,7 +561,7 @@ func writeServiceEnvFile(ctx context.Context, p DeployParams, remoteDir string) 
 	if m == nil {
 		m = map[string]string{}
 	}
-	if err := sshx.WriteFile(p.Client, remoteDir+"/.env", []byte(FormatEnvFile(m))); err != nil {
+	if err := sshx.WriteFilePrivate(p.Client, remoteDir+"/.env", []byte(FormatEnvFile(m))); err != nil {
 		return fmt.Errorf("write service env: %w", err)
 	}
 	return nil

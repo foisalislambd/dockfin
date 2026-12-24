@@ -229,15 +229,30 @@ func (s *Store) noteExpiredJob(ctx context.Context, teamID uuid.UUID, kind strin
 	}
 }
 
-func (s *Store) FinishJob(ctx context.Context, id uuid.UUID, result []byte) error {
+// ExtendJobLease heartbeats a running job's lease. Fenced by attempt: a
+// worker whose lease expired and whose job was reclaimed cannot extend (or
+// finish/fail) the new attempt.
+func (s *Store) ExtendJobLease(ctx context.Context, id uuid.UUID, attempts int) error {
+	_, err := s.Pool.Exec(ctx, `
+		UPDATE background_jobs
+		SET locked_until=NOW() + INTERVAL '12 minutes', updated_at=NOW()
+		WHERE id=$1 AND status='running' AND attempts=$2
+	`, id, attempts)
+	return err
+}
+
+// FinishJob marks a job succeeded, fenced by the claiming attempt so a
+// stale worker (lease expired, job reclaimed) cannot overwrite the new
+// attempt's state.
+func (s *Store) FinishJob(ctx context.Context, id uuid.UUID, attempts int, result []byte) error {
 	if len(result) == 0 || len(result) > 64<<10 || !json.Valid(result) {
 		result = []byte("{}")
 	}
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE background_jobs
 		SET status='succeeded', result=$2, error='', locked_until=NULL, updated_at=NOW()
-		WHERE id=$1 AND status='running'
-	`, id, result)
+		WHERE id=$1 AND status='running' AND attempts=$3
+	`, id, result, attempts)
 	return err
 }
 
@@ -247,15 +262,15 @@ func (s *Store) FailJob(ctx context.Context, id uuid.UUID, attempts, maxAttempts
 		_, err := s.Pool.Exec(ctx, `
 			UPDATE background_jobs
 			SET status='queued', error=$2, run_after=$3, locked_until=NULL, updated_at=NOW()
-			WHERE id=$1 AND status='running'
-		`, id, redactTruncate(message, 4000), time.Now().UTC().Add(backoff))
+			WHERE id=$1 AND status='running' AND attempts=$4
+		`, id, redactTruncate(message, 4000), time.Now().UTC().Add(backoff), attempts)
 		return err
 	}
 	_, err := s.Pool.Exec(ctx, `
 		UPDATE background_jobs
 		SET status='failed', error=$2, locked_until=NULL, updated_at=NOW()
-		WHERE id=$1 AND status='running'
-	`, id, redactTruncate(message, 4000))
+		WHERE id=$1 AND status='running' AND attempts=$3
+	`, id, redactTruncate(message, 4000), attempts)
 	return err
 }
 

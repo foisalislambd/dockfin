@@ -112,6 +112,9 @@ type SecretVar struct {
 	IsBuildtime bool   `json:"is_buildtime"`
 	IsLiteral   bool   `json:"is_literal"`
 	IsLocked    bool   `json:"is_locked"`
+	// IsPreview keeps preview-slot vars out of production on import.
+	// Absent in older bundles, where it correctly defaults to false.
+	IsPreview bool `json:"is_preview,omitempty"`
 }
 
 type SecretShared struct {
@@ -244,7 +247,7 @@ func (s *Store) secretDocument(ctx context.Context, teamID, serverID uuid.UUID) 
 			return nil, err
 		}
 		if hook != "" {
-			plain, err := s.decryptString(hook)
+			plain, err := s.decryptStringAAD(hook, webhookSecretAAD("application", app.ID))
 			if err != nil {
 				return nil, err
 			}
@@ -356,7 +359,7 @@ func secretVars(in []EnvVar) []SecretVar {
 	out := make([]SecretVar, 0, len(in))
 	for _, v := range in {
 		out = append(out, SecretVar{
-			Key: v.Key, Value: v.Value, IsRuntime: v.IsRuntime, IsBuildtime: v.IsBuildtime, IsLiteral: v.IsLiteral, IsLocked: v.IsLocked,
+			Key: v.Key, Value: v.Value, IsRuntime: v.IsRuntime, IsBuildtime: v.IsBuildtime, IsLiteral: v.IsLiteral, IsLocked: v.IsLocked, IsPreview: v.IsPreview,
 		})
 	}
 	return out
@@ -503,6 +506,10 @@ func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passph
 				}
 				// Imported FQDN must not steal another resource's domain.
 				if err := s.ClaimFQDN(ctx, teamID, "application", createdApp.ID, app.FQDN); err != nil {
+					// Never leave the created row carrying an FQDN it
+					// failed to claim: handler domain checks scan FQDN
+					// columns, so it would block/steal the victim domain.
+					_ = s.DeleteApplication(ctx, teamID, createdApp.ID)
 					return nil, err
 				}
 				if app.HTTPBasicAuthPassword != "" {
@@ -515,11 +522,7 @@ func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passph
 					}
 				}
 				if app.WebhookSecret != "" {
-					wenc, err := s.encryptString(app.WebhookSecret)
-					if err != nil {
-						return nil, err
-					}
-					if _, err := s.Pool.Exec(ctx, `UPDATE applications SET webhook_secret_enc=$2 WHERE id=$1 AND team_id=$3`, createdApp.ID, wenc, teamID); err != nil {
+					if err := s.SetWebhookSecret(ctx, teamID, createdApp.ID, app.WebhookSecret); err != nil {
 						return nil, err
 					}
 				}
@@ -570,6 +573,7 @@ func (s *Store) ImportSecretBundle(ctx context.Context, teamID uuid.UUID, passph
 					return nil, err
 				}
 				if err := s.ClaimFQDN(ctx, teamID, "service", createdSvc.ID, svc.FQDN); err != nil {
+					_ = s.DeleteService(ctx, teamID, createdSvc.ID)
 					return nil, err
 				}
 				if err := s.importVars(ctx, teamID, "service", createdSvc.ID, svc.Env); err != nil {
@@ -603,7 +607,7 @@ func (s *Store) importVars(ctx context.Context, teamID uuid.UUID, kind string, i
 			continue
 		}
 		if _, err := s.UpsertEnvVar(ctx, teamID, kind, id, UpsertEnvVarInput{
-			Key: v.Key, Value: v.Value, Runtime: v.IsRuntime, Buildtime: v.IsBuildtime, Literal: v.IsLiteral, Locked: v.IsLocked,
+			Key: v.Key, Value: v.Value, Runtime: v.IsRuntime, Buildtime: v.IsBuildtime, Literal: v.IsLiteral, Locked: v.IsLocked, IsPreview: v.IsPreview,
 		}); err != nil {
 			return err
 		}

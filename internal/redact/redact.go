@@ -28,6 +28,8 @@ var (
 	jwt       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 	privKey   = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
 	cookieHdr = regexp.MustCompile(`(?i)((?:set-)?cookie:\s*)(\S.*)`)
+	// Dockfin's own credentials: MCP tokens and REST API tokens.
+	dockfinTok = regexp.MustCompile(`\bdf(?:mcp|in)_[A-Za-z0-9_-]{16,}\b`)
 )
 
 // Secrets strips credentials commonly leaked in git/HTTP error text and logs.
@@ -50,6 +52,7 @@ func Secrets(s string) string {
 	out = stripeKey.ReplaceAllString(out, "***")
 	out = openAIKey.ReplaceAllString(out, "***")
 	out = jwt.ReplaceAllString(out, "***")
+	out = dockfinTok.ReplaceAllString(out, "***")
 	return out
 }
 

@@ -174,7 +174,7 @@ carries a `warnings` array.
 - [x] Scheduler auto-update tick (`is_auto_update_enabled` + `auto_update_frequency` cron)
 - [x] Channel → tag mapping (stable→`latest`, next→`next`, nightly→`nightly`) on `ghcr.io/foisalislambd/dockfin`, honouring `docker_registry_url`. Note: only `latest`/`X.Y.Z`/`X.Y` are published by the release workflow today, so `next`/`nightly` channels have no image to pull yet
 - [x] Rewrites the install compose image tag, then runs `docker compose pull` + `up -d` in `DOCKFIN_DIR`
-- [x] Requires a mounted `/var/run/docker.sock` (or `DOCKFIN_AUTO_UPDATE=1`); install scripts now mount the socket and the install dir at `/host/dockfin`
+- [x] Panel holds no docker.sock: the internal `dockfin-updater` helper alone mounts the socket + install dir (`/host/dockfin`), token-authenticated, strict Dockfin-image allowlist (see PRODUCTION.md trust boundary). Legacy installs keep the old socket path until the installer is re-run
 - [x] Last run status persisted (`auto_update_last_at/status/message`, returned by `GET /settings`)
 
 ## Service logs, compose editor & DB metrics (wave 4)

@@ -508,6 +508,7 @@ export function RegisterPage() {
               <Lock className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-gray-400" aria-hidden />
               <input
                 id="register-setup-token"
+                type="password"
                 required
                 autoComplete="off"
                 spellCheck={false}
@@ -618,13 +619,26 @@ export function ForgotPasswordPage() {
 
 export function ResetPasswordPage() {
   const nav = useNavigate()
-  const token = (() => {
+  const [token] = useState(() => {
     try {
       return new URLSearchParams(window.location.search).get('token') || ''
     } catch {
       return ''
     }
-  })()
+  })
+  useEffect(() => {
+    // Keep the reset token out of browser history / referrers after reading
+    // it (same as invite/setup tokens).
+    try {
+      const url = new URL(window.location.href)
+      if (url.searchParams.has('token')) {
+        url.searchParams.delete('token')
+        window.history.replaceState(null, '', url)
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [])
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)

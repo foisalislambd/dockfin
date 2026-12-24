@@ -71,6 +71,25 @@ func IsManagedNetworkName(name string) bool {
 		strings.HasPrefix(n, "dockfin-maintenance")
 }
 
+// ValidDestinationNetwork reports whether name may be used as a shared
+// destination/proxy (ingress) network. Docker built-ins (host = host
+// network namespace, bridge, none, swarm plumbing), per-environment
+// internal networks and compose stack project networks are refused: a
+// destination pointing at one would place tenant containers inside
+// another tenant's isolation boundary (or the host's).
+func ValidDestinationNetwork(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if !validDockerNetworkName(n) || sshx.ReservedNetworkName(n) {
+		return false
+	}
+	if IsEnvironmentNetwork(n) || strings.HasPrefix(n, "dockfin-env-") ||
+		strings.HasPrefix(n, "dockfin-svc-") || strings.HasPrefix(n, "dockfin-proxy") ||
+		strings.HasPrefix(n, "dockfin-maintenance") {
+		return false
+	}
+	return true
+}
+
 // EnsureEnvironmentNetwork creates the environment's internal network on
 // the target host if missing. Swarm destinations need an overlay
 // attachable network so `docker service create --network` and compose

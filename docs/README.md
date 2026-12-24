@@ -2,15 +2,15 @@
 
 ## Install (production)
 
-Pulls **`ghcr.io/foisalislambd/dockfin:latest`** from GitHub Packages, then starts the stack:
+Pulls the pinned **`ghcr.io/foisalislambd/dockfin:2.6.1`** image from GitHub Packages (not `latest`), then starts the stack:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.0/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.1/scripts/install.sh | sudo bash
 ```
 
-Then open `http://YOUR_SERVER_IP:8000/` and register **immediately** — the first account becomes the admin, and the panel is reachable by anyone who finds the IP until you do. Put it behind a domain with HTTPS (Settings → Domain) as soon as you are in.
+The installer prints a one-time setup link (`https://YOUR_SERVER_IP/register?setup=…`, Let's Encrypt IP certificate; plain `http://YOUR_SERVER_IP:8000/` is the fallback while issuance is pending). The first registration must present that setup token, so a scanner that reaches the panel first cannot claim the instance. Register promptly anyway; a panel domain (Settings → Domain) is optional.
 
-Pin a version: `sudo DOCKFIN_VERSION=1.0.9 bash -c 'curl -fsSL …/install.sh | bash'`
+Pin a different version by running that release's installer (image tag and installer must match): `curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/vX.Y.Z/scripts/install.sh | sudo bash`
 
 Full user guide: [README](../README.md)
 
@@ -18,6 +18,8 @@ Full user guide: [README](../README.md)
 
 | Doc | Description |
 |-----|-------------|
+| [PRODUCTION.md](PRODUCTION.md) | Trust boundary, HTTPS, backups, upgrade |
+| [MCP.md](MCP.md) | MCP server, scoped tokens, stdio bridge |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Control plane design |
 | [FEATURES.md](FEATURES.md) | Feature parity checklist |
 | [VPS-SMOKE-TEST.md](VPS-SMOKE-TEST.md) | One-click VPS smoke test |
@@ -45,7 +47,7 @@ cp .env.example .env
 docker compose -f deploy/compose/docker-compose.dev.yml up -d postgres
 go run ./cmd/dockfin migrate
 go run ./cmd/dockfin serve
-cd apps/web && npm install && npm run dev
+cd apps/web && npm ci && npm run dev
 ```
 
 | Script | Environment |

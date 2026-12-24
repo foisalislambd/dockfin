@@ -532,7 +532,7 @@ function DatabaseContainerMetrics({ dbId, active }: { dbId: string; active: bool
 }
 
 function DatabaseLiveLogs({ dbId }: { dbId: string }) {
-  const streamUrl = `/api/v1/databases/${dbId}/logs/stream?${new URLSearchParams({ tail: '200' })}`
+  const streamUrl = `/api/v1/databases/${encodeURIComponent(dbId)}/logs/stream?${new URLSearchParams({ tail: '200' })}`
   const { lines, status, error, reconnect } = useLogStream(streamUrl)
 
   const downloadLogs = () => {
@@ -598,6 +598,15 @@ export function DatabaseDetailPage() {
   const [enableSSL, setEnableSSL] = useState(false)
   const [caPem, setCaPem] = useState('')
   const [caError, setCaError] = useState('')
+  useEffect(() => {
+    // Previous database's CA must never be shown/downloaded as this one's.
+    setCaPem('')
+    setCaError('')
+    setDeleteOpen(false)
+    setIsPublic(false)
+    setPublicPort('')
+    setEnableSSL(false)
+  }, [dbId])
   const syncedDbRef = useRef('')
   useEffect(() => {
     if (!db.data || syncedDbRef.current === dbId) return
@@ -1463,10 +1472,32 @@ export function ServerDetailPage() {
   const [proxyCfgValue, setProxyCfgValue] = useState('')
   const [freshToken, setFreshToken] = useState('')
   useEffect(() => {
+    // Nothing typed for one server (bundle password, proxy config that may
+    // hold secrets, transfer target/confirmation, catchall) may carry over
+    // and be submitted against the next server.
     setDestName('')
     setDestKind('standalone')
     setDestNetwork('dockfin')
     setFreshToken('')
+    setWildcardDomain('')
+    setMagicDomain('sslip.io')
+    setPublicIP('')
+    setJumpHostId('')
+    setCleanupFreq('0 0 * * *')
+    setCleanupThreshold('80')
+    setForceCleanup(false)
+    setDiskNotify('80')
+    setCatchallOn(false)
+    setCatchallURL('')
+    setCatchallPermanent(false)
+    setTransferTeam('')
+    setTransferConfirm('')
+    setTransferError('')
+    setTransferMsg('')
+    setBundlePass('')
+    setBundleError('')
+    setProxyCfgName('custom.yml')
+    setProxyCfgValue('')
   }, [serverId])
 
   const server = useQuery({ queryKey: ['server', serverId], queryFn: () => api.getServer(serverId) })
@@ -1723,7 +1754,7 @@ export function ServerDetailPage() {
               <div className="panel-card p-4">
                 <div className="text-xs text-gray-500 dark:text-gray-400">Token</div>
                 <div className="mt-1">
-                  <SecretValue value={freshToken || ops.data?.sentinel_token || ''} secret />
+                  <SecretValue identityKey={serverId} value={freshToken || ops.data?.sentinel_token || ''} secret />
                 </div>
               </div>
             </div>

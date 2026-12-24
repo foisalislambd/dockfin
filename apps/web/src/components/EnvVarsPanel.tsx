@@ -244,6 +244,7 @@ export function EnvVarsPanel({
       {editing ? (
         <Modal title="Edit environment variable" onClose={() => setEditing(null)} wide>
           <EnvVarCard
+            key={editing.id}
             variable={editing}
             resourceType={resourceType}
             resourceId={resourceId}

@@ -57,12 +57,22 @@ function logoBasename(src: string): string {
 /** Coolify `svgs/n8n.png` → public `/svgs/n8n.png`. */
 export function catalogLogoUrl(logo?: string | null): string | undefined {
   const s = (logo || '').trim()
-  if (!s) return undefined
+  if (!s || s.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(s)) return undefined
   // Same-origin catalog assets only. An absolute or protocol-relative logo URL
   // from template metadata would make every admin's browser phone home to a
   // third party (IP + panel referrer) just for opening the catalog.
   const rel = s.replace(/^\/+/, '').replace(/^(?:svgs|svg)\//, '')
-  if (!rel || rel.includes('..') || rel.includes('\\') || /^[a-z][a-z0-9+.-]*:/i.test(rel)) return undefined
+  // Reject %-encoding too: %2e%2e is a dot segment to the URL parser, so
+  // svgs/%2e%2e/api/... would resolve outside /svgs/ (authenticated GET).
+  if (
+    !rel ||
+    rel.includes('..') ||
+    rel.includes('\\') ||
+    /[%?#\s\u0000-\u001f\u007f]/.test(rel) ||
+    /^[a-z][a-z0-9+.-]*:/i.test(rel)
+  ) {
+    return undefined
+  }
   return `/svgs/${rel}`
 }
 
@@ -83,7 +93,9 @@ export function logoForServiceType(
 export function logoSrcCandidates(src?: string | null): string[] {
   const s = (src || '').trim()
   if (!s) return []
-  if (/^(?:https?:)?\/\//i.test(s)) return []
+  // Same-origin bundled assets only: no data:/javascript:/relative escapes
+  // and no %-encoded dot segments pointing the <img> at API paths.
+  if (!/^\/(?:svgs|brand)\/[A-Za-z0-9._/-]+$/.test(s) || s.includes('..')) return []
   const path = s.split('?')[0] || s
   const m = path.match(/^(.*)\.(svg|png|webp|jpg|jpeg|gif)$/i)
   if (!m) return [s]

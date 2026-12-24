@@ -526,6 +526,10 @@ func parityCmd(asJSON bool, stdout, stderr io.Writer, call caller, base, token, 
 				fmt.Fprintln(stderr, "usage: dfin bundle import --file path (set DOCKFIN_BUNDLE_PASSPHRASE, or --passphrase TEXT)")
 				return 1
 			}
+			if st, err := os.Stat(path); err == nil && st.Size() > 64<<20 {
+				fmt.Fprintln(stderr, "bundle file is larger than 64 MiB; refusing to read it")
+				return 1
+			}
 			raw, err := os.ReadFile(path)
 			if err != nil {
 				fmt.Fprintln(stderr, err)

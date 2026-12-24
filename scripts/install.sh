@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Dockfin — production install (Ubuntu/Debian)
 #
-#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.0/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.1/scripts/install.sh | sudo bash
 #
 # Pulls the published image from GitHub Container Registry (GHCR), then starts
 # Postgres + Dockfin via Docker Compose. No manual .env editing.
@@ -12,7 +12,7 @@ set -euo pipefail
 # first. If cosign is present, the image signature is verified before start.
 #
 # Optional:
-#   DOCKFIN_VERSION=2.6.0          # image tag (default: this release, pinned)
+#   DOCKFIN_VERSION=2.6.1          # image tag (default: this release, pinned)
 #   DOCKFIN_IMAGE=ghcr.io/...:...  # full override
 #   DOCKFIN_DIR=/data/dockfin      # install directory
 #   DOCKFIN_SKIP_COSIGN_VERIFY=1   # skip signature check (unsigned old tags)
@@ -23,17 +23,29 @@ ENV_FILE="${DOCKFIN_DIR}/.env"
 
 # Production default: GitHub Packages (GHCR)
 GHCR_IMAGE="ghcr.io/foisalislambd/dockfin"
-VERSION="${DOCKFIN_VERSION:-2.6.0}"
+VERSION="${DOCKFIN_VERSION:-2.6.1}"
 IMAGE="${DOCKFIN_IMAGE:-${GHCR_IMAGE}:${VERSION}}"
 
 # Reject values that would break out of the generated .env / compose YAML.
+# Normalize trailing slashes so the compose working_dir label, volume
+# mount and paths below all agree ("/data/dockfin/" must be the same
+# install as "/data/dockfin" on upgrade).
+while [[ "${DOCKFIN_DIR}" != "/" && "${DOCKFIN_DIR}" == */ ]]; do
+  DOCKFIN_DIR="${DOCKFIN_DIR%/}"
+done
+# The dir is interpolated into generated compose YAML and bind-mounted
+# read-write into dockfin-updater, so keep it to a plain path alphabet
+# and refuse system directories: mounting e.g. / or /etc into the
+# updater (and chowning it below) would hand it far more than Dockfin.
+if ! [[ "${DOCKFIN_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "${DOCKFIN_DIR}" == *"/../"* || "${DOCKFIN_DIR}" == */.. || "${DOCKFIN_DIR}" == *"//"* ]]; then
+  echo "DOCKFIN_DIR must be a plain absolute path (letters, digits, '.', '_', '-', '/'; no '..')" >&2; exit 1
+fi
 case "${DOCKFIN_DIR}" in
-  /*) ;;
-  *) echo "DOCKFIN_DIR must be an absolute path" >&2; exit 1 ;;
+  /|/root|/etc|/usr|/bin|/sbin|/proc|/sys|/dev|/boot|/home)
+    echo "DOCKFIN_DIR must not be a system directory: ${DOCKFIN_DIR}" >&2; exit 1 ;;
 esac
-case "${DOCKFIN_DIR}" in
-  *[[:space:]:]*) echo "DOCKFIN_DIR must not contain whitespace or ':'" >&2; exit 1 ;;
-esac
+COMPOSE_FILE="${DOCKFIN_DIR}/docker-compose.yml"
+ENV_FILE="${DOCKFIN_DIR}/.env"
 if ! [[ "${IMAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; then
   echo "Invalid image reference: ${IMAGE}" >&2; exit 1
 fi
@@ -45,7 +57,7 @@ echo "    Registry:    GitHub Container Registry (ghcr.io)"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Please run as root:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.0/scripts/install.sh | sudo bash"
+  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.1/scripts/install.sh | sudo bash"
   exit 1
 fi
 
@@ -72,8 +84,11 @@ if ! command -v docker >/dev/null 2>&1; then
   curl -fsSL "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc
   chmod a+r /etc/apt/keyrings/docker.asc
   # Docker's release signing key fingerprint; fail closed on mismatch.
+  # apt trusts EVERY key in the signed-by file, so require exactly one
+  # key and pin its fingerprint (a second appended key must not pass).
+  DOCKER_KEY_COUNT="$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc 2>/dev/null | grep -c '^pub:' || true)"
   DOCKER_KEY_FP="$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc 2>/dev/null | awk -F: '/^fpr:/{print $10; exit}')"
-  if [[ "${DOCKER_KEY_FP}" != "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" ]]; then
+  if [[ "${DOCKER_KEY_COUNT}" != "1" || "${DOCKER_KEY_FP}" != "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" ]]; then
     echo "Docker GPG key fingerprint mismatch: ${DOCKER_KEY_FP:-none}; refusing to install Docker." >&2
     exit 1
   fi
@@ -130,6 +145,12 @@ if [[ "${DOCKFIN_SKIP_PORT_CHECK:-}" != "1" ]]; then
 fi
 
 mkdir -p "${DOCKFIN_DIR}"
+# dockfin-updater runs as uid 10001 and must create its status file and
+# compose-rewrite temp files IN this directory (atomic rename), so it
+# needs write access to the directory itself, not just compose/.env.
+# 0750 also keeps other local users from traversing to .env/proxy keys.
+chown 10001:10001 "${DOCKFIN_DIR}" 2>/dev/null || true
+chmod 750 "${DOCKFIN_DIR}"
 cd "${DOCKFIN_DIR}"
 
 PUBLIC_IP="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null \
@@ -138,19 +159,72 @@ PUBLIC_IP="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null \
 PUBLIC_IP="$(echo "${PUBLIC_IP}" | tr -d '[:space:]')"
 if ! [[ "${PUBLIC_IP}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
   PUBLIC_IP="127.0.0.1"
+else
+  # Reject impossible octets (999.x) the regex above allows.
+  IFS=. read -r _o1 _o2 _o3 _o4 <<< "${PUBLIC_IP}"
+  if (( 10#${_o1} > 255 || 10#${_o2} > 255 || 10#${_o3} > 255 || 10#${_o4} > 255 )); then
+    PUBLIC_IP="127.0.0.1"
+  fi
+fi
+# Globally routable IPv4 only: a private/CGNAT/documentation address
+# (hostname -I fallback on a NAT VPS) cannot get a Let's Encrypt IP
+# certificate and must not become the https PUBLIC_URL/register link.
+is_public_ipv4() {
+  local a b c d
+  IFS=. read -r a b c d <<< "$1"
+  case "${a}" in 0|10|127) return 1 ;; esac
+  if (( a >= 224 )); then return 1; fi
+  if (( a == 169 && b == 254 )); then return 1; fi
+  if (( a == 172 && b >= 16 && b <= 31 )); then return 1; fi
+  if (( a == 192 && b == 168 )); then return 1; fi
+  if (( a == 100 && b >= 64 && b <= 127 )); then return 1; fi
+  if (( a == 192 && b == 0 && (c == 0 || c == 2) )); then return 1; fi
+  if (( a == 198 && b == 51 && c == 100 )); then return 1; fi
+  if (( a == 203 && b == 0 && c == 113 )); then return 1; fi
+  if (( a == 198 && (b == 18 || b == 19) )); then return 1; fi
+  return 0
+}
+
+# True only for a globally routable IPv4 (Let's Encrypt will not issue an
+# IP certificate for private/CGNAT/reserved/documentation addresses, and
+# https PUBLIC_URL + Secure cookies on such an address locks the panel
+# behind a cert that can never arrive).
+is_public_ipv4() {
+  local ip="$1" a b c d
+  IFS=. read -r a b c d <<<"${ip}"
+  for o in "${a}" "${b}" "${c}" "${d}"; do
+    [[ "${o}" =~ ^[0-9]+$ ]] && (( o <= 255 )) || return 1
+  done
+  (( a == 0 || a == 10 || a == 127 || a >= 224 )) && return 1
+  (( a == 100 && b >= 64 && b <= 127 )) && return 1
+  (( a == 169 && b == 254 )) && return 1
+  (( a == 172 && b >= 16 && b <= 31 )) && return 1
+  (( a == 192 && b == 168 )) && return 1
+  (( a == 192 && b == 0 )) && return 1
+  (( a == 198 && (b == 18 || b == 19 || b == 51) )) && return 1
+  (( a == 203 && b == 0 && c == 113 )) && return 1
+  return 0
+}
+# Octets >255 pass the regex above; treat as undetected.
+if [[ "${PUBLIC_IP}" != "127.0.0.1" ]] && ! is_public_ipv4 "${PUBLIC_IP}"; then
+  case "${PUBLIC_IP}" in
+    10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.*) : ;; # LAN/CGNAT: keep for http URL, HTTPS gate below refuses
+    *) PUBLIC_IP="127.0.0.1" ;;
+  esac
 fi
 
 # Production panel HTTPS is on unless the operator disables it. When it
 # is on, PUBLIC_URL must be the https origin so session cookies and
 # generated links match how the dashboard is actually opened.
 panel_https_wanted() {
-  case "${DOCKFIN_HTTPS_ENABLED:-}" in
-    0|false|no|FALSE|NO) return 1 ;;
+  # Match config.parseBool: 0/false/no/off, any case.
+  case "$(echo "${DOCKFIN_HTTPS_ENABLED:-}" | tr '[:upper:]' '[:lower:]')" in
+    0|false|no|off) return 1 ;;
   esac
-  if [[ -f "${ENV_FILE}" ]] && grep -qE '^DOCKFIN_HTTPS_ENABLED=(0|false|no)$' "${ENV_FILE}"; then
+  if [[ -f "${ENV_FILE}" ]] && grep -qiE '^DOCKFIN_HTTPS_ENABLED=(0|false|no|off)[[:space:]]*$' "${ENV_FILE}"; then
     return 1
   fi
-  [[ "${PUBLIC_IP}" != "127.0.0.1" ]]
+  is_public_ipv4 "${PUBLIC_IP}"
 }
 
 SETUP_TOKEN=""
@@ -190,7 +264,12 @@ EOF
   chmod 600 "${ENV_FILE}"
   echo "==> Generated secure secrets"
 else
-  if ! grep -q '^POSTGRES_PASSWORD=' "${ENV_FILE}"; then
+  # Tighten + back up BEFORE appending fresh secrets below: a
+  # pre-existing world-readable .env must not briefly (or, on a
+  # mid-script failure, permanently) expose the new tokens.
+  chmod 600 \"${ENV_FILE}\"
+  cp -a \"${ENV_FILE}\" \"${ENV_FILE}.bak\" 2>/dev/null && chmod 600 \"${ENV_FILE}.bak\" || true
+  if ! grep -qE '^POSTGRES_PASSWORD=.+' "${ENV_FILE}"; then
     DBURL=$(grep '^DOCKFIN_DATABASE_URL=' "${ENV_FILE}" | cut -d= -f2-)
     DBPASS=$(echo "$DBURL" | sed -n 's#.*dockfin:\([^@]*\)@.*#\1#p')
     if [[ -n "${DBPASS}" ]]; then
@@ -207,9 +286,15 @@ else
   else
     echo "DOCKFIN_ENV=production" >> "${ENV_FILE}"
   fi
-  if ! grep -q '^DOCKFIN_SETUP_TOKEN=' "${ENV_FILE}"; then
+  # An empty/short setup token must not count as present: it gates
+  # the first (instance-admin) registration.
+  if ! grep -qE '^DOCKFIN_SETUP_TOKEN=.{32,}' "${ENV_FILE}"; then
     SETUP_TOKEN=$(openssl rand -hex 32)
+    if grep -q '^DOCKFIN_SETUP_TOKEN=' "${ENV_FILE}"; then
+    sed -i "s/^DOCKFIN_SETUP_TOKEN=.*/DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}/" "${ENV_FILE}"
+    else
     echo "DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}" >> "${ENV_FILE}"
+    fi
     SETUP_TOKEN_GENERATED=1
   fi
   if ! grep -q '^DOCKFIN_AUTHORIZED_KEYS_FILE=' "${ENV_FILE}"; then
@@ -310,7 +395,11 @@ services:
   # only). The updater is the host-root trust boundary, not the panel.
   dockfin:
     image: ${IMAGE}
-    pull_policy: always
+    # missing, not always: the installer pulls + cosign-verifies this
+    # exact image first; "always" would re-pull the mutable tag during
+    # "compose up" and could run a different, unverified digest.
+    # Self-update pulls explicitly before up, so it is unaffected.
+    pull_policy: missing
     env_file: .env
     environment:
       DOCKFIN_HTTP_ADDR: ":8000"
@@ -359,7 +448,7 @@ services:
   # file; Compose fails closed if it is unset.
   dockfin-updater:
     image: ${IMAGE}
-    pull_policy: always
+    pull_policy: missing
     command: ["updater"]
     environment:
       DOCKFIN_UPDATER_TOKEN: "\${DOCKFIN_UPDATER_TOKEN:?DOCKFIN_UPDATER_TOKEN is required in .env}"
@@ -432,7 +521,7 @@ elif command -v cosign >/dev/null 2>&1; then
     ghcr.io/foisalislambd/dockfin:*|ghcr.io/foisalislambd/dockfin@*|foisalislambd/dockfin:*|foisalislambd/dockfin@*|docker.io/foisalislambd/dockfin:*|docker.io/foisalislambd/dockfin@*)
       echo "==> Verifying image signature (cosign)…"
       if ! cosign verify "${IMAGE}" \
-          --certificate-identity-regexp 'https://github.com/foisalislambd/dockfin/.*' \
+          --certificate-identity-regexp 'https://github.com/foisalislambd/dockfin/\.github/workflows/(release|docker-publish)\.yml@refs/(heads/main|tags/v.*)' \
           --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null; then
         echo "cosign verification FAILED for ${IMAGE}; refusing to start it." >&2
         echo "Releases from before image signing are unsigned; set DOCKFIN_SKIP_COSIGN_VERIFY=1 only if you accept that." >&2
@@ -461,8 +550,23 @@ seed_bootstrap_key() {
     chmod 600 "${key}"
     chmod 644 "${key}.pub"
   fi
+  if [[ ! -f "${key}.pub" ]]; then
+    # Private key survived but .pub was lost: re-derive it instead of
+    # aborting the install (or worse, authorizing a mismatched key).
+    docker run --rm --entrypoint ssh-keygen \
+      -v "${DOCKFIN_DIR}/ssh:/keys" "${IMAGE}" \
+      -y -f /keys/id_ed25519 > "${key}.pub"
+    chmod 644 "${key}.pub"
+  fi
   local pub material
   pub="$(cat "${key}.pub")"
+  # The .pub content is appended verbatim to host root authorized_keys:
+  # require exactly one plain ed25519 line so a planted multi-line or
+  # options-prefixed (command=, from=) file cannot inject extra keys.
+  if [[ "$(grep -c '' "${key}.pub")" -ne 1 ]] || ! [[ "${pub}" =~ ^ssh-ed25519[[:space:]][A-Za-z0-9+/=]+([[:space:]][^[:space:]]+)?$ ]]; then
+    echo "Refusing to authorize malformed bootstrap public key: ${key}.pub" >&2
+    exit 1
+  fi
   material="$(awk '{print $1" "$2}' "${key}.pub")"
   if ! awk '{print $1" "$2}' "${SSH_USER_HOME}/.ssh/authorized_keys" | grep -qxF "${material}"; then
     echo "${pub}" >> "${SSH_USER_HOME}/.ssh/authorized_keys"
@@ -506,6 +610,9 @@ for i in $(seq 1 60); do
 done
 
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+# Prefer the public IP for printed URLs: hostname -I is often the
+# private NAT address, which the operator cannot open from outside.
+if is_public_ipv4 "${PUBLIC_IP}"; then IP="${PUBLIC_IP}"; fi
 IP="${IP:-$PUBLIC_IP}"
 
 # Panel HTTPS comes up during install (proxy + Let's Encrypt IP
@@ -514,7 +621,7 @@ IP="${IP:-$PUBLIC_IP}"
 # issuance is still pending (e.g. port 80 blocked), fall back to the
 # plain HTTP link with a clear note — never block the install on it.
 HTTPS_READY=0
-if [[ "${ok}" -eq 1 && "${PUBLIC_IP}" != "127.0.0.1" ]] && ! grep -qE '^DOCKFIN_HTTPS_ENABLED=(0|false|no)$' "${ENV_FILE}"; then
+if [[ "${ok}" -eq 1 ]] && is_public_ipv4 "${PUBLIC_IP}" && ! grep -qiE '^DOCKFIN_HTTPS_ENABLED=(0|false|no|off)[[:space:]]*$' "${ENV_FILE}"; then
   echo "==> Waiting for panel HTTPS certificate (https://${PUBLIC_IP}/)…"
   for i in $(seq 1 60); do
     if curl -fsS --max-time 5 "https://${PUBLIC_IP}/health" >/dev/null 2>&1; then

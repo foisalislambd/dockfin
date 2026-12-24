@@ -24,10 +24,12 @@ effect, and you can remove it from `.env` or rotate it freely. Existing
 installs upgrading in place do not need one.
 
 Panel HTTPS (`https://<server-ip>/`, Let's Encrypt IP certificate) is
-live from the install moment, before first register, and the installer
-prints the https setup link. Register promptly anyway; a panel domain
-(Settings → Domain) is optional. Plain HTTP :8000 remains only as a
-fallback if certificate issuance is blocked (ports 80/443).
+requested during install, before first register, and the installer
+waits for issuance and prints the https setup link. If issuance is
+still pending (ports 80/443 blocked, or the public IP is not globally
+routable), it prints the plain HTTP :8000 link instead and HTTPS comes
+up later; :8000 stays reachable as a fallback either way, so register
+promptly. A panel domain (Settings → Domain) is optional.
 
 ## Trust boundary
 
@@ -69,8 +71,8 @@ residual-risk list in [SECURITY_AUDIT.md](../SECURITY_AUDIT.md) before
 hosting other people's data.
 
 **Upgrading an existing install:** re-run the installer once from the
-v2.6.0 tag
-(`curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.0/scripts/install.sh | sudo bash`,
+v2.6.1 tag
+(`curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.1/scripts/install.sh | sudo bash`,
 or `scripts/install-dev.sh` for a local build). It rewrites the compose
 file without the socket and install-dir mounts on the panel, adds the
 `dockfin-updater` service, generates `DOCKFIN_UPDATER_TOKEN` in `.env`
@@ -144,7 +146,7 @@ Restore into a fresh install (stop the panel first so nothing writes during the 
 
 ```bash
 cd /data/dockfin
-sudo docker compose stop dockfin
+sudo docker compose stop dockfin dockfin-updater
 sudo docker compose exec -T postgres psql -U dockfin -d dockfin < dockfin-backup.sql
 sudo docker compose up -d
 ```

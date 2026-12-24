@@ -302,6 +302,15 @@ func (s *Store) RemoveTeamMember(ctx context.Context, teamID, userID uuid.UUID) 
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
+	// Bearer credentials minted for this team must die with the
+	// membership: auth checks membership, so they are inert while
+	// removed, but they would silently revive if the user rejoins.
+	if _, err := tx.Exec(ctx, `DELETE FROM api_tokens WHERE team_id=$1 AND user_id=$2`, teamID, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM mcp_tokens WHERE team_id=$1 AND user_id=$2`, teamID, userID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 

@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -214,6 +215,9 @@ func (p *Pipeline) dialServer(ctx context.Context, srv *store.Server, privKey []
 }
 
 func (p *Pipeline) ensureDestinationNetwork(client *ssh.Client, dest *store.Destination) error {
+	if !proxy.ValidDestinationNetwork(dest.Network) {
+		return fmt.Errorf("invalid destination network %q", dest.Network)
+	}
 	if dest.Kind == "swarm" {
 		_, _, err := sshx.RunArgs(client, "docker", "network", "inspect", dest.Network)
 		if err == nil {
@@ -339,12 +343,18 @@ func (p *Pipeline) envScopeIDs(ctx context.Context, req Request) (projectID, env
 	return projectID, envID, serverID
 }
 
-func (p *Pipeline) runtimeEnvArgs(ctx context.Context, req Request) ([]string, error) {
+// runtimeEnvArgs returns name-only -e flags plus the values as shell
+// exports. Values must never ride in docker argv: the remote shell's and
+// docker client's command lines are visible to every user on the host
+// via ps. Callers run the docker command through runWithEnv, which
+// exports the values from a 0600 script; docker then reads them from
+// its own environment for the name-only -e flags.
+func (p *Pipeline) runtimeEnvArgs(ctx context.Context, req Request) ([]string, map[string]string, error) {
 	if p.Store == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if req.App == nil {
-		return nil, fmt.Errorf("application is required")
+		return nil, nil, fmt.Errorf("application is required")
 	}
 	var projectID, envID, serverID *uuid.UUID
 	envID = &req.App.EnvironmentID
@@ -362,24 +372,65 @@ func (p *Pipeline) runtimeEnvArgs(ctx context.Context, req Request) ([]string, e
 		m, err = p.Store.ResolvedEnvMap(ctx, req.TeamID, "application", req.App.ID, projectID, envID, serverID)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(m) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		if !validEnvKey(k) {
-			return nil, fmt.Errorf("invalid environment variable name %q", k)
+			return nil, nil, fmt.Errorf("invalid environment variable name %q", k)
 		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	args := make([]string, 0, len(m)*2)
+	exports := map[string]string{}
 	for _, k := range keys {
-		args = append(args, "-e", k+"="+m[k])
+		if strings.Contains(k, ".") {
+			// Not a shell identifier, cannot be exported; keep the
+			// inline form for these rare dotted names.
+			args = append(args, "-e", k+"="+m[k])
+			continue
+		}
+		args = append(args, "-e", k)
+		exports[k] = m[k]
 	}
-	return args, nil
+	return args, exports, nil
+}
+
+// runWithEnv runs a remote command with extra environment values exported
+// from a private (0600, unpredictable name) script file, so secret values
+// appear neither in the SSH command string nor in the child argv (ps).
+func runWithEnv(client *ssh.Client, exports map[string]string, argv ...string) (string, string, error) {
+	if len(exports) == 0 {
+		return sshx.RunArgs(client, argv...)
+	}
+	keys := make([]string, 0, len(exports))
+	for k := range exports {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&b, "export %s=%s\n", k, shellSingleQuote(exports[k]))
+	}
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = shellSingleQuote(a)
+	}
+	b.WriteString("exec " + strings.Join(quoted, " ") + "\n")
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return "", "", err
+	}
+	scriptPath := "/tmp/dockfin-run-" + hex.EncodeToString(suffix[:]) + ".sh"
+	if err := sshx.WriteFilePrivate(client, scriptPath, []byte(b.String())); err != nil {
+		return "", "", err
+	}
+	defer func() { _, _, _ = sshx.RunArgs(client, "rm", "-f", scriptPath) }()
+	return sshx.RunArgs(client, "sh", scriptPath)
 }
 
 var (
@@ -1025,13 +1076,24 @@ func (p *Pipeline) deployDockerfile(ctx context.Context, buildClient, deployClie
 	builder := p.ensureBuildkitBuilder(buildClient, req)
 	buildArgs := append(dockerBuildPrefix(builder), "-t", imageTag, "--label", "dockfin.app="+req.App.ID.String(), "-f", dockerfilePath)
 	if target := strings.TrimSpace(req.App.DockerfileTargetBuild); target != "" {
-		buildArgs = append(buildArgs, "--target", target)
+		if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`).MatchString(target) {
+			return fmt.Errorf("invalid dockerfile target %q", target)
+		}
+		buildArgs = append(buildArgs, "--target="+target)
 	}
 	if req.ForceRebuild || (req.App != nil && req.App.IsDisableBuildCache) {
 		buildArgs = append(buildArgs, "--no-cache")
 	}
+	// Name-only --build-arg: docker reads the value from its environment,
+	// so build-time secrets stay out of argv (ps) — see runWithEnv below.
+	buildExports := map[string]string{}
 	for _, k := range buildKeys {
-		buildArgs = append(buildArgs, "--build-arg", k+"="+buildVals[k])
+		if strings.Contains(k, ".") {
+			buildArgs = append(buildArgs, "--build-arg", k+"="+buildVals[k])
+			continue
+		}
+		buildArgs = append(buildArgs, "--build-arg", k)
+		buildExports[k] = buildVals[k]
 	}
 	if req.App.IncludeSourceCommitInBuild {
 		if commit := deployCommit(req); commit != "" {
@@ -1046,19 +1108,27 @@ func (p *Pipeline) deployDockerfile(ctx context.Context, buildClient, deployClie
 		buildArgs = append(buildArgs, secretFlags...)
 	}
 	buildArgs = append(buildArgs, workdir+"/src")
-	if len(secretExports) > 0 {
+	if len(secretExports) > 0 || len(buildExports) > 0 {
 		var quoted []string
 		for _, a := range buildArgs[1:] {
 			quoted = append(quoted, shellSingleQuote(a))
 		}
-		buildCmd := strings.Join(secretExports, "\n") + "\nexport DOCKER_BUILDKIT=1\ndocker " + strings.Join(quoted, " ") + "\n"
+		exports := append([]string{}, secretExports...)
+		keys := make([]string, 0, len(buildExports))
+		for k := range buildExports {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			exports = append(exports, "export "+k+"="+shellSingleQuote(buildExports[k]))
+		}
+		buildCmd := strings.Join(exports, "\n") + "\nexport DOCKER_BUILDKIT=1\ndocker " + strings.Join(quoted, " ") + "\n"
 		// Run from a 0600 script file, not a shell -c string: secret exports
 		// in argv are visible to every user on the host via ps.
 		scriptPath := workdir + "/.dockfin-build.sh"
-		if werr := sshx.WriteFile(buildClient, scriptPath, []byte(buildCmd)); werr != nil {
+		if werr := sshx.WriteFilePrivate(buildClient, scriptPath, []byte(buildCmd)); werr != nil {
 			return fmt.Errorf("write build script: %w", werr)
 		}
-		_, _, _ = sshx.RunArgs(buildClient, "chmod", "600", scriptPath)
 		_, errOut, err = sshx.RunArgs(buildClient, "sh", scriptPath)
 		_, _, _ = sshx.RunArgs(buildClient, "rm", "-f", scriptPath)
 	} else {
@@ -1175,7 +1245,7 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 	// candidate also stays off the shared ingress network (environment
 	// network only, via dockerRunBaseArgs); only the labelled cutover
 	// container joins shared, and only when the app is proxy-exposed.
-	baseArgs, err := p.dockerRunBaseArgs(ctx, client, req)
+	baseArgs, baseExports, err := p.dockerRunBaseArgs(ctx, client, req)
 	if err != nil {
 		return err
 	}
@@ -1186,7 +1256,7 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 	args = append(args, baseArgs...)
 	args = append(args, image)
 
-	_, errOut, err := sshx.RunArgs(client, args...)
+	_, errOut, err := runWithEnv(client, baseExports, args...)
 	if err != nil {
 		return fmt.Errorf("docker run: %v %s", err, errOut)
 	}
@@ -1215,7 +1285,7 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 	p.log("run", "Candidate healthy — cutting over with proxy labels")
 	// Production needs Traefik labels; rename cannot add them, so recreate under
 	// the final name then drop the unlabeled candidate.
-	finalBase, err := p.dockerRunBaseArgs(ctx, client, req)
+	finalBase, finalExports, err := p.dockerRunBaseArgs(ctx, client, req)
 	if err != nil {
 		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
 		return err
@@ -1234,7 +1304,7 @@ func (p *Pipeline) runWithHealthCutover(ctx context.Context, client *ssh.Client,
 	finalArgs = append(finalArgs, image)
 
 	_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", name+"-cutover")
-	_, errOut, err = sshx.RunArgs(client, finalArgs...)
+	_, errOut, err = runWithEnv(client, finalExports, finalArgs...)
 	if err != nil {
 		_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", candidate)
 		return fmt.Errorf("docker run (cutover): %v %s", err, errOut)
@@ -1646,7 +1716,14 @@ railpack build . --name %s%s%s
 		standalone, shellSingleQuote(buildkitHost),
 		shellSingleQuote(srcDir), shellSingleQuote(imageTag), noCache, envFlags,
 	)
-	_, errOut, err = sshx.Run(buildClient, buildCmd)
+	// The build command embeds --env secret values; run it from a 0600
+	// script so they never appear in the remote shell argv (ps).
+	scriptPath := workdir + "/.dockfin-railpack.sh"
+	if werr := sshx.WriteFilePrivate(buildClient, scriptPath, []byte(buildCmd)); werr != nil {
+		return fmt.Errorf("write railpack script: %w", werr)
+	}
+	_, errOut, err = sshx.RunArgs(buildClient, "sh", scriptPath)
+	_, _, _ = sshx.RunArgs(buildClient, "rm", "-f", scriptPath)
 	if err != nil {
 		return fmt.Errorf("railpack build failed: %v %s", err, errOut)
 	}
@@ -1707,7 +1784,7 @@ func (p *Pipeline) deployCompose(ctx context.Context, client *ssh.Client, req Re
 	} else if rawCompose != "" {
 		p.log("prepare", "Using pasted docker_compose_raw (no Git)")
 		composeFile := workdir + "/src/docker-compose.yaml"
-		if err := sshx.WriteFile(client, composeFile, []byte(rawCompose+"\n")); err != nil {
+		if err := sshx.WriteFilePrivate(client, composeFile, []byte(rawCompose+"\n")); err != nil {
 			return fmt.Errorf("write compose: %w", err)
 		}
 		req.App.DockerComposeLocation = "/docker-compose.yaml"
@@ -1901,15 +1978,24 @@ func (p *Pipeline) resolveComposePath(client *ssh.Client, req Request, srcDir st
 // a repo (or a previous deploy) must not point the compose deploy at another
 // tenant's stack or a host config file.
 func ensureRemoteUnderDir(client *ssh.Client, dir, file string) error {
+	// Fail closed: this check is the only thing stopping a symlinked
+	// compose file in the repo from pointing at another tenant's stack
+	// (or /data/dockfin). If the path cannot be resolved, refuse.
 	out, _, err := sshx.RunArgs(client, "readlink", "-f", file)
 	if err != nil {
-		return nil // readlink unavailable; lexical check already applied
+		out, _, err = sshx.RunArgs(client, "realpath", file)
+		if err != nil {
+			return fmt.Errorf("cannot resolve compose path %s", file)
+		}
 	}
 	real := strings.TrimSpace(out)
 	dirOut, _, derr := sshx.RunArgs(client, "readlink", "-f", dir)
+	if derr != nil {
+		dirOut, _, derr = sshx.RunArgs(client, "realpath", dir)
+	}
 	realDir := strings.TrimSpace(dirOut)
 	if derr != nil || real == "" || realDir == "" {
-		return nil
+		return fmt.Errorf("cannot resolve compose path %s", file)
 	}
 	if real != realDir && !strings.HasPrefix(real, realDir+"/") {
 		return fmt.Errorf("compose path %s resolves outside the repository", file)
@@ -2044,7 +2130,7 @@ func (p *Pipeline) adaptComposeForDockfin(ctx context.Context, client *ssh.Clien
 		dir = composePath[:i]
 	}
 	preparedPath := dir + "/docker-compose.dockfin.yml"
-	if err := sshx.WriteFile(client, preparedPath, []byte(prepared)); err != nil {
+	if err := sshx.WriteFilePrivate(client, preparedPath, []byte(prepared)); err != nil {
 		return "", fmt.Errorf("write prepared compose: %w", err)
 	}
 	// Prepared compose embeds magic passwords / basic-auth hashes.
@@ -2101,7 +2187,7 @@ func (p *Pipeline) writeComposeEnvFile(ctx context.Context, client *ssh.Client, 
 	}
 	envPath := dir + "/.env.dockfin"
 	body := services.FormatEnvFile(envMap)
-	if err := sshx.WriteFile(client, envPath, []byte(body)); err != nil {
+	if err := sshx.WriteFilePrivate(client, envPath, []byte(body)); err != nil {
 		return "", err
 	}
 	_, _, _ = sshx.RunArgs(client, "chmod", "600", envPath)
@@ -2185,7 +2271,15 @@ func containerNameFor(req Request) string {
 			// maintenance container, or another application's
 			// dockfin-<uuid> container (cutover does docker rm -f <name>).
 			if name == "dockfin-proxy" || name == "dockfin-maintenance" ||
-				name == "dockfin-buildkit" || isDockfinUUIDName(name) ||
+				name == "dockfin-buildkit" || name == "dockfin-dockfin" ||
+				name == "dockfin-updater" || name == "dockfin-postgres" ||
+				name == "dockfin-redis" || name == "dockfin-sentinel" ||
+				name == "dockfin-cloudflared" || isDockfinUUIDName(name) ||
+				strings.HasPrefix(name, "dockfin-db-") ||
+				strings.HasPrefix(name, "dockfin-svc-") ||
+				strings.HasPrefix(name, "dockfin-env-") ||
+				strings.HasPrefix(name, "dockfin-bk-") ||
+				(len(name) > 16 && name[16] == '-' && isHex8(name[8:16])) ||
 				strings.HasSuffix(name, "-new") || strings.HasSuffix(name, "-cutover") {
 				// fall through to the uuid name
 			} else {
@@ -2199,6 +2293,18 @@ func containerNameFor(req Request) string {
 var dockfinUUIDNameRe = regexp.MustCompile(`^dockfin-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(-pr-[0-9]+)?$`)
 
 func isDockfinUUIDName(name string) bool { return dockfinUUIDNameRe.MatchString(name) }
+
+func isHex8(s string) bool {
+	if len(s) != 8 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 func firstHost(fqdn string) string {
 	return proxy.PrimaryHost(fqdn)
@@ -2320,40 +2426,183 @@ func (p *Pipeline) customDockerRunArgs(app *store.Application) ([]string, error)
 	return opts, nil
 }
 
-// validateCustomDockerRunOptions blocks options that escape the container to
-// the host or claim another tenant's resources. Custom options are a power
-// feature, but --privileged / host namespaces / arbitrary host mounts turn
-// any app deployer into host root on a shared production server.
+// validateCustomDockerRunOptions is an ALLOWLIST, not a blocklist. The old
+// blocklist missed host-escaping / limit-bypassing spellings that docker
+// accepts happily: a bare positional token replaces the image (the real
+// image becomes its command), -m/-c override the managed memory/CPU
+// limits, -h sets the hostname, --link joins another tenant's container,
+// --cidfile writes to an arbitrary host path, --group-add/--sysctl/
+// --cgroup-parent/--ip/--mac-address/--log-driver/--device-read-bps and
+// friends all reach host or neighbour resources. Only options that stay
+// inside the container and cannot override Dockfin-managed settings pass.
 func validateCustomDockerRunOptions(opts []string) error {
-	blocked := map[string]bool{
-		"--privileged": true, "--pid": true, "--ipc": true, "--uts": true,
-		"--userns": true, "--cgroupns": true, "--device": true,
-		"--device-cgroup-rule": true, "--security-opt": true,
-		"--cap-add": true, "--runtime": true, "--gpus": true,
-		"-v": true, "--volume": true, "--mount": true, "--volumes-from": true,
-		"--network": true, "--net": true, "--name": true, "--hostname": true,
-		"--add-host": true, "--dns": true, "--entrypoint": true,
-		"--restart": true, "-p": true, "--publish": true, "--expose": true,
-		"-l": true, "--label": true, "--label-file": true,
-		"-e": true, "--env": true, "--env-file": true,
-		"--memory": true, "--cpus": true, "--network-alias": true,
+	boolFlags := map[string]bool{
+		"--read-only": true, "--init": true, "--tty": true, "--interactive": true,
+		"-t": true, "-i": true, "-it": true, "-ti": true,
 	}
-	for _, opt := range opts {
-		name := opt
-		if i := strings.IndexByte(opt, '='); i >= 0 {
-			name = opt[:i]
+	valueFlags := map[string]func(string) bool{
+		"--cap-drop":            validCapDrop,
+		"--user":                validRunUser,
+		"-u":                    validRunUser,
+		"--workdir":             validRunWorkdir,
+		"-w":                    validRunWorkdir,
+		"--stop-signal":         validStopSignal,
+		"--tmpfs":               validTmpfs,
+		"--shm-size":            func(v string) bool { return validByteSize(v, 2<<30) },
+		"--pids-limit":          validPidsLimit,
+		"--ulimit":              validUlimit,
+		"--security-opt":        func(v string) bool { return v == "no-new-privileges" || v == "no-new-privileges:true" },
+		"--health-cmd":          func(v string) bool { return v != "" && len(v) <= 512 },
+		"--health-interval":     validHealthDuration,
+		"--health-timeout":      validHealthDuration,
+		"--health-start-period": validHealthDuration,
+		"--health-retries":      validPidsLimit,
+		"--log-opt":             validLogOpt,
+	}
+	for i := 0; i < len(opts); i++ {
+		opt := opts[i]
+		name, value, hasValue := opt, "", false
+		if j := strings.IndexByte(opt, '='); j >= 0 && strings.HasPrefix(opt, "--") {
+			name, value, hasValue = opt[:j], opt[j+1:], true
 		}
-		if blocked[name] {
+		if boolFlags[name] && !hasValue {
+			continue
+		}
+		// Attached short values: -u1000, -w/app.
+		if !hasValue && len(name) > 2 && name[0] == '-' && name[1] != '-' {
+			if check, ok := valueFlags[name[:2]]; ok {
+				if !check(name[2:]) {
+					return fmt.Errorf("custom docker run option %s has an invalid value", name[:2])
+				}
+				continue
+			}
+		}
+		check, ok := valueFlags[name]
+		if !ok {
 			return fmt.Errorf("custom docker run option %s is not allowed (managed by Dockfin or host-escaping)", name)
 		}
-		// Combined short forms: -v/host:/host, -p80:80, -eKEY=val
-		if len(opt) > 2 && opt[0] == '-' && opt[1] != '-' {
-			if blocked[opt[:2]] {
-				return fmt.Errorf("custom docker run option %s is not allowed (managed by Dockfin or host-escaping)", opt[:2])
+		if !hasValue {
+			if i+1 >= len(opts) {
+				return fmt.Errorf("custom docker run option %s needs a value", name)
 			}
+			i++
+			value = opts[i]
+		}
+		if !check(value) {
+			return fmt.Errorf("custom docker run option %s has an invalid value", name)
 		}
 	}
 	return nil
+}
+
+func validCapDrop(v string) bool {
+	return regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`).MatchString(v)
+}
+
+func validRunUser(v string) bool {
+	return regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$`).MatchString(v)
+}
+
+func validRunWorkdir(v string) bool {
+	return strings.HasPrefix(v, "/") && !strings.Contains(v, "..") &&
+		!strings.ContainsAny(v, "\n\r\x00")
+}
+
+func validStopSignal(v string) bool {
+	return regexp.MustCompile(`^(SIG[A-Z0-9]+|[0-9]{1,2})$`).MatchString(v)
+}
+
+func validTmpfs(v string) bool {
+	path, opts, _ := strings.Cut(v, ":")
+	if !validRunWorkdir(path) || path == "/" {
+		return false
+	}
+	for _, o := range strings.Split(opts, ",") {
+		if o == "" {
+			continue
+		}
+		switch {
+		case o == "rw" || o == "nosuid" || o == "nodev" || o == "noexec" || o == "exec":
+		case strings.HasPrefix(o, "size="):
+			if !validByteSize(strings.TrimPrefix(o, "size="), 2<<30) {
+				return false
+			}
+		case strings.HasPrefix(o, "mode="):
+			if !regexp.MustCompile(`^mode=[0-7]{3,4}$`).MatchString(o) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validByteSize accepts docker byte sizes (123, 512k, 64m, 2g) up to max.
+func validByteSize(v string, max int64) bool {
+	m := regexp.MustCompile(`^([0-9]+)([bkmgBKMG]?)$`).FindStringSubmatch(strings.TrimSpace(v))
+	if m == nil {
+		return false
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || n <= 0 {
+		return false
+	}
+	switch strings.ToLower(m[2]) {
+	case "k":
+		n <<= 10
+	case "m":
+		n <<= 20
+	case "g":
+		n <<= 30
+	}
+	return n <= max
+}
+
+func validPidsLimit(v string) bool {
+	n, err := strconv.Atoi(v)
+	return err == nil && n >= 1 && n <= 4096
+}
+
+func validUlimit(v string) bool {
+	name, rest, ok := strings.Cut(v, "=")
+	if !ok {
+		return false
+	}
+	switch name {
+	case "nofile", "nproc", "core", "fsize", "memlock", "stack", "cpu", "data", "rss", "as", "locks", "msgqueue", "nice", "rtprio", "sigpending":
+	default:
+		return false
+	}
+	for _, part := range strings.Split(rest, ":") {
+		n, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || n < 0 || n > 1<<20 {
+			return false
+		}
+	}
+	return true
+}
+
+func validHealthDuration(v string) bool {
+	d, err := time.ParseDuration(v)
+	return err == nil && d >= time.Second && d <= time.Hour
+}
+
+func validLogOpt(v string) bool {
+	k, val, ok := strings.Cut(v, "=")
+	if !ok {
+		return false
+	}
+	switch k {
+	case "max-size":
+		return validByteSize(val, 1<<30)
+	case "max-file":
+		n, err := strconv.Atoi(val)
+		return err == nil && n >= 1 && n <= 20
+	case "compress":
+		return val == "true" || val == "false"
+	}
+	return false
 }
 
 func splitDockerRunOptions(raw string) []string {

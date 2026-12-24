@@ -25,6 +25,17 @@ set -eu
 PANEL_UID=10001
 PANEL_GID=10001
 DATA_DIR="${DOCKFIN_DATA_DIR:-/data}"
+# The root phase below chown -R's DATA_DIR: refuse system paths so a
+# stray DOCKFIN_DATA_DIR=/etc (or /) cannot re-own the container/host
+# filesystem to uid 10001 before the drop.
+case "${DATA_DIR}" in
+  /*) ;;
+  *) echo "dockfin-entrypoint: ERROR DOCKFIN_DATA_DIR must be absolute: ${DATA_DIR}" >&2; exit 1 ;;
+esac
+case "${DATA_DIR}" in
+  /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/root|/root/*|/host|/host/*)
+    echo "dockfin-entrypoint: ERROR refusing system DOCKFIN_DATA_DIR: ${DATA_DIR}" >&2; exit 1 ;;
+esac
 
 # Already non-root (compose `user:` or rootless runtime): nothing to fix,
 # ownership is the operator's responsibility in that mode.
@@ -47,7 +58,10 @@ if [ "${data_owner}" != "${PANEL_UID}" ]; then
   chown -R "${PANEL_UID}:${PANEL_GID}" "${DATA_DIR}" 2>/dev/null \
     || echo "dockfin-entrypoint: WARNING could not chown ${DATA_DIR}; panel may fail to write its data dir" >&2
 else
-  chown "${PANEL_UID}:${PANEL_GID}" "${DATA_DIR}/ssh" "${DATA_DIR}/home" 2>/dev/null || true
+  # ssh/home are small; always fix recursively so a root-owned
+  # bootstrap private key inside an otherwise panel-owned volume
+  # (partial migration / restored backup) stays readable by uid 10001.
+  chown -R "${PANEL_UID}:${PANEL_GID}" "${DATA_DIR}/ssh" "${DATA_DIR}/home" 2>/dev/null || true
 fi
 chmod 700 "${DATA_DIR}/ssh" 2>/dev/null || true
 
@@ -80,6 +94,9 @@ if [ -S /var/run/docker.sock ]; then
   case "${sock_gid}" in
     ''|*[!0-9]*) ;;
     "${PANEL_GID}") ;;
+    # Never add the root group: socket access is already host-root
+    # equivalent, gid 0 would also expose root-group files.
+    0) echo "dockfin-entrypoint: WARNING docker.sock group is 0; not adding root group" >&2 ;;
     *) groups="${groups},${sock_gid}" ;;
   esac
 fi

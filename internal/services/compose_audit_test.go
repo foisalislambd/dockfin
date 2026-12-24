@@ -370,3 +370,53 @@ func TestNormalizeLogoPathTraversal(t *testing.T) {
 		t.Fatalf("logo: %q", got)
 	}
 }
+
+func TestPrepareComposeRejectsHostFileRefs(t *testing.T) {
+	bad := []string{
+		"services:\n  app:\n    image: x\n    env_file: /data/dockfin/.env\n",
+		"services:\n  app:\n    image: x\n    env_file:\n      - ../other/.env\n",
+		"services:\n  app:\n    image: x\n    env_file:\n      - path: /etc/passwd\n",
+		"services:\n  app:\n    image: x\n    label_file: /etc/labels\n",
+		"services:\n  app:\n    image: x\n    configs:\n      - cfg\nconfigs:\n  cfg:\n    file: /data/dockfin/.env\n",
+		"services:\n  app:\n    image: x\n    secrets:\n      - sec\nsecrets:\n  sec:\n    file: ../../secret\n",
+	}
+	for _, raw := range bad {
+		if _, _, err := PrepareCompose(raw, PrepareOpts{BaseURL: "http://127.0.0.1"}); err == nil {
+			t.Fatalf("accepted host file ref:\n%s", raw)
+		}
+	}
+	good := "services:\n  app:\n    image: x\n    env_file: .env\n    configs:\n      - cfg\nconfigs:\n  cfg:\n    file: ./config/app.conf\n"
+	if _, _, err := PrepareCompose(good, PrepareOpts{BaseURL: "http://127.0.0.1"}); err != nil {
+		t.Fatalf("relative stack file refs rejected: %v", err)
+	}
+}
+
+func TestPrepareComposeNestedMagicDefault(t *testing.T) {
+	raw := "services:\n  app:\n    image: x\n    environment:\n      - 'PASSWORD=${PASSWORD:-$SERVICE_PASSWORD_TERRARIA}'\n"
+	out, env := mustPrepare(t, raw, PrepareOpts{BaseURL: "http://127.0.0.1"})
+	secret := env["SERVICE_PASSWORD_TERRARIA"]
+	if secret == "" || !strings.Contains(out, "PASSWORD=${PASSWORD:-"+secret+"}") {
+		t.Fatalf("nested magic default not substituted: env=%#v\n%s", env, out)
+	}
+	if strings.Contains(out, "$SERVICE_PASSWORD_TERRARIA") {
+		t.Fatalf("magic placeholder left in output:\n%s", out)
+	}
+}
+
+func TestPrepareComposeRejectsForeignContainerRefs(t *testing.T) {
+	bad := []string{
+		"services:\n  app:\n    image: x\n    volumes_from:\n      - container:victim\n",
+		"services:\n  app:\n    image: x\n    volumes_from:\n      - otherstack-db:ro\n",
+		"services:\n  app:\n    image: x\n    external_links:\n      - victim:db\n",
+		"services:\n  app:\n    image: x\n    links:\n      - victim:db\n",
+	}
+	for _, raw := range bad {
+		if _, _, err := PrepareCompose(raw, PrepareOpts{BaseURL: "http://127.0.0.1"}); err == nil {
+			t.Fatalf("accepted foreign container ref:\n%s", raw)
+		}
+	}
+	good := "services:\n  app:\n    image: x\n    volumes_from:\n      - db:ro\n    links:\n      - db:database\n  db:\n    image: y\n"
+	if _, _, err := PrepareCompose(good, PrepareOpts{BaseURL: "http://127.0.0.1"}); err != nil {
+		t.Fatalf("same-stack refs rejected: %v", err)
+	}
+}

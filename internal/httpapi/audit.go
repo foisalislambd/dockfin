@@ -85,6 +85,14 @@ func (a *API) recordAuth(r *http.Request, user *store.User, email, action, summa
 	if a == nil || a.Store == nil || r == nil {
 		return
 	}
+	// Email/user-agent are attacker-controlled on failed logins; bound
+	// what lands in the audit table.
+	trunc := func(s string, n int) string {
+		if len(s) > n {
+			return s[:n]
+		}
+		return s
+	}
 	row := store.AuditLog{
 		Method:       r.Method,
 		Path:         r.URL.Path,
@@ -92,10 +100,10 @@ func (a *API) recordAuth(r *http.Request, user *store.User, email, action, summa
 		Category:     "auth",
 		Summary:      summary,
 		ResourceType: "auth",
-		ActorEmail:   strings.TrimSpace(email),
+		ActorEmail:   trunc(strings.TrimSpace(email), 254),
 		StatusCode:   status,
 		IP:           a.rateLimitIP(r),
-		UserAgent:    r.UserAgent(),
+		UserAgent:    trunc(r.UserAgent(), 512),
 	}
 	if user != nil {
 		id := user.ID

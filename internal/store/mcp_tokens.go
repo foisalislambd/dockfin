@@ -133,6 +133,18 @@ func (s *Store) CreateMCPToken(ctx context.Context, teamID, userID uuid.UUID, na
 	if _, err := s.UserRoleOnTeam(ctx, userID, teamID); err != nil {
 		return nil, err
 	}
+	// Bound credential sprawl / DB spam from a session that passes
+	// step-up: at most 100 live tokens per user+team.
+	var live int
+	if err := s.Pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM mcp_tokens
+		WHERE team_id=$1 AND user_id=$2 AND revoked_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > NOW())`, teamID, userID).Scan(&live); err != nil {
+		return nil, err
+	}
+	if live >= 100 {
+		return nil, errors.New("too many active MCP tokens (max 100); revoke one first")
+	}
 	return scanMCPToken(s.Pool.QueryRow(ctx, `
 		INSERT INTO mcp_tokens (team_id, user_id, name, token_hash, scopes, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6)
@@ -150,6 +162,32 @@ func (s *Store) ListMCPTokens(ctx context.Context, teamID, userID uuid.UUID) ([]
 		ORDER BY created_at DESC
 		LIMIT 200
 	`, teamID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MCPToken{}
+	for rows.Next() {
+		t, err := scanMCPToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+// ListMCPTokensForTeam returns every token on a team (metadata only;
+// hashes never serialise). Callers must verify team-admin first — this
+// is the incident-response listing behind RevokeMCPTokenForTeam.
+func (s *Store) ListMCPTokensForTeam(ctx context.Context, teamID uuid.UUID) ([]MCPToken, error) {
+	rows, err := s.Pool.Query(ctx, `
+		SELECT `+mcpTokenColumns+`
+		FROM mcp_tokens
+		WHERE team_id=$1
+		ORDER BY created_at DESC
+		LIMIT 500
+	`, teamID)
 	if err != nil {
 		return nil, err
 	}

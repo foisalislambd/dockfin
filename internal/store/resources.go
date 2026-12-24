@@ -511,47 +511,47 @@ func (s *Store) CreateEnvironment(ctx context.Context, teamID, projectID uuid.UU
 
 // ProjectIsEmpty mirrors Coolify Project::isEmpty — no apps/dbs/services in any env.
 func (s *Store) ProjectIsEmpty(ctx context.Context, teamID, projectID uuid.UUID) (bool, error) {
-	return s.projectIsEmptyTx(ctx, s.Pool, teamID, projectID)
+	return s.projectIsEmptyTx(ctx, s.Pool, projectID)
 }
 
 type queryRower interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-func (s *Store) projectIsEmptyTx(ctx context.Context, q queryRower, teamID, projectID uuid.UUID) (bool, error) {
+func (s *Store) projectIsEmptyTx(ctx context.Context, q queryRower, projectID uuid.UUID) (bool, error) {
 	var n int
 	err := q.QueryRow(ctx, `
 		SELECT
 			(SELECT COUNT(*) FROM applications a
 			 JOIN environments e ON e.id = a.environment_id
-			 WHERE e.project_id=$1 AND a.team_id=$2)
+			 WHERE e.project_id=$1)
 			+
 			(SELECT COUNT(*) FROM databases d
 			 JOIN environments e ON e.id = d.environment_id
-			 WHERE e.project_id=$1 AND d.team_id=$2)
+			 WHERE e.project_id=$1)
 			+
 			(SELECT COUNT(*) FROM services svc
 			 JOIN environments e ON e.id = svc.environment_id
-			 WHERE e.project_id=$1 AND svc.team_id=$2)
-	`, projectID, teamID).Scan(&n)
+			 WHERE e.project_id=$1)
+	`, projectID).Scan(&n)
 	return n == 0, err
 }
 
 // EnvironmentIsEmpty is true when the environment has no apps/dbs/services.
 func (s *Store) EnvironmentIsEmpty(ctx context.Context, teamID, envID uuid.UUID) (bool, error) {
-	return s.environmentIsEmptyTx(ctx, s.Pool, teamID, envID)
+	return s.environmentIsEmptyTx(ctx, s.Pool, envID)
 }
 
-func (s *Store) environmentIsEmptyTx(ctx context.Context, q queryRower, teamID, envID uuid.UUID) (bool, error) {
+func (s *Store) environmentIsEmptyTx(ctx context.Context, q queryRower, envID uuid.UUID) (bool, error) {
 	var n int
 	err := q.QueryRow(ctx, `
 		SELECT
-			(SELECT COUNT(*) FROM applications WHERE environment_id=$1 AND team_id=$2)
+			(SELECT COUNT(*) FROM applications WHERE environment_id=$1)
 			+
-			(SELECT COUNT(*) FROM databases WHERE environment_id=$1 AND team_id=$2)
+			(SELECT COUNT(*) FROM databases WHERE environment_id=$1)
 			+
-			(SELECT COUNT(*) FROM services WHERE environment_id=$1 AND team_id=$2)
-	`, envID, teamID).Scan(&n)
+			(SELECT COUNT(*) FROM services WHERE environment_id=$1)
+	`, envID).Scan(&n)
 	return n == 0, err
 }
 
@@ -579,6 +579,38 @@ func (s *Store) UpdateProject(ctx context.Context, teamID, id uuid.UUID, name, d
 	return &p, nil
 }
 
+// deletePolymorphicTx removes rows keyed by (resource_type, resource_id)
+// that have no FK to the resource table, so a store-level delete cannot
+// leave orphaned domain claims (blocking the domain forever), DNS refs,
+// maintenance controls, tag links, secret-manager links, or queued jobs
+// pointing at a resource that no longer exists. History tables
+// (image_scans, audit logs, backup executions for app/service) are kept.
+func deletePolymorphicTx(ctx context.Context, tx pgx.Tx, teamID uuid.UUID, resourceType string, id uuid.UUID) error {
+	dnsType := resourceType
+	if resourceType == "preview" {
+		dnsType = "application_preview"
+	}
+	stmts := []struct {
+		q    string
+		args []any
+	}{
+		{`DELETE FROM domain_claims WHERE team_id=$1 AND resource_type=$2 AND resource_id=$3`, []any{teamID, resourceType, id}},
+		{`DELETE FROM managed_dns_refs WHERE resource_type=$1 AND resource_id=$2`, []any{dnsType, id}},
+		{`DELETE FROM resource_controls WHERE team_id=$1 AND resource_type=$2 AND resource_id=$3`, []any{teamID, resourceType, id}},
+		{`DELETE FROM taggables WHERE resource_type=$1 AND resource_id=$2
+		  AND tag_id IN (SELECT id FROM tags WHERE team_id=$3)`, []any{resourceType, id, teamID}},
+		{`DELETE FROM secret_manager_links WHERE team_id=$1 AND resource_type=$2 AND resource_id=$3`, []any{teamID, resourceType, id}},
+		{`UPDATE background_jobs SET status='cancelled', updated_at=NOW()
+		  WHERE team_id=$1 AND status='queued' AND payload->>'resource_id'=$2`, []any{teamID, id.String()}},
+	}
+	for _, st := range stmts {
+		if _, err := tx.Exec(ctx, st.q, st.args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) DeleteProject(ctx context.Context, teamID, id uuid.UUID) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -596,12 +628,21 @@ func (s *Store) DeleteProject(ctx context.Context, teamID, id uuid.UUID) error {
 	if err != nil {
 		return err
 	}
-	empty, err := s.projectIsEmptyTx(ctx, tx, teamID, id)
+	empty, err := s.projectIsEmptyTx(ctx, tx, id)
 	if err != nil {
 		return err
 	}
 	if !empty {
 		return ErrNotEmpty
+	}
+	// Shared env vars scoped to this project or its environments hold
+	// encrypted secrets; do not orphan them.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM shared_environment_variables
+		WHERE team_id=$1 AND ((scope_type='project' AND scope_id=$2)
+		   OR (scope_type='environment' AND scope_id IN (SELECT id FROM environments WHERE project_id=$2)))
+	`, teamID, id); err != nil {
+		return err
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM projects WHERE id=$1 AND team_id=$2`, id, teamID)
 	if err != nil {
@@ -653,12 +694,18 @@ func (s *Store) DeleteEnvironment(ctx context.Context, teamID, projectID, envID 
 	if err != nil {
 		return err
 	}
-	empty, err := s.environmentIsEmptyTx(ctx, tx, teamID, envID)
+	empty, err := s.environmentIsEmptyTx(ctx, tx, envID)
 	if err != nil {
 		return err
 	}
 	if !empty {
 		return ErrNotEmpty
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM shared_environment_variables
+		WHERE team_id=$1 AND scope_type='environment' AND scope_id=$2
+	`, teamID, envID); err != nil {
+		return err
 	}
 	tag, err := tx.Exec(ctx, `
 		DELETE FROM environments WHERE id=$1 AND project_id=$2 AND team_id=$3
@@ -833,6 +880,22 @@ func (s *Store) DeleteApplication(ctx context.Context, teamID, id uuid.UUID) err
 	if _, err := tx.Exec(ctx, `DELETE FROM scheduled_backups WHERE team_id=$1 AND resource_type='application' AND resource_id=$2`, teamID, id); err != nil {
 		return err
 	}
+	// Preview rows cascade with the app; their claims/DNS refs do not.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM domain_claims WHERE team_id=$1 AND resource_type='preview'
+		  AND resource_id IN (SELECT id FROM application_previews WHERE application_id=$2)
+	`, teamID, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM managed_dns_refs WHERE resource_type='application_preview'
+		  AND resource_id IN (SELECT id FROM application_previews WHERE application_id=$1)
+	`, id); err != nil {
+		return err
+	}
+	if err := deletePolymorphicTx(ctx, tx, teamID, "application", id); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM applications WHERE id=$1 AND team_id=$2`, id, teamID); err != nil {
 		return err
 	}
@@ -854,7 +917,7 @@ func (s *Store) UpdateApplicationComposePreview(ctx context.Context, teamID, id 
 }
 
 func (s *Store) UpdateApplicationStatus(ctx context.Context, id uuid.UUID, status string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE applications SET status=$2, updated_at=NOW() WHERE id=$1`, id, status)
+	_, err := s.Pool.Exec(ctx, `UPDATE applications SET status=$2, updated_at=NOW() WHERE id=$1 AND deleted_at IS NULL`, id, status)
 	return err
 }
 
@@ -864,7 +927,7 @@ func (s *Store) UpdateApplicationGitCommitSHA(ctx context.Context, id uuid.UUID,
 	if sha == "" || strings.EqualFold(sha, "HEAD") {
 		return nil
 	}
-	_, err := s.Pool.Exec(ctx, `UPDATE applications SET git_commit_sha=$2, updated_at=NOW() WHERE id=$1`, id, sha)
+	_, err := s.Pool.Exec(ctx, `UPDATE applications SET git_commit_sha=$2, updated_at=NOW() WHERE id=$1 AND deleted_at IS NULL`, id, sha)
 	return err
 }
 
@@ -1253,13 +1316,19 @@ func (s *Store) CloneApplication(ctx context.Context, teamID, appID uuid.UUID, n
 	setters := []func() error{
 		func() error { return s.SetApplicationAdvancedSettings(ctx, teamID, created.ID, adv) },
 		func() error { return s.SetApplicationPreviewEnabled(ctx, teamID, created.ID, src.IsPreviewEnabled) },
-		func() error { return s.SetApplicationAutoDeployEnabled(ctx, teamID, created.ID, src.IsAutoDeployEnabled) },
-		func() error { return s.SetApplicationGitSubmodulesEnabled(ctx, teamID, created.ID, src.IsGitSubmodulesEnabled) },
+		func() error {
+			return s.SetApplicationAutoDeployEnabled(ctx, teamID, created.ID, src.IsAutoDeployEnabled)
+		},
+		func() error {
+			return s.SetApplicationGitSubmodulesEnabled(ctx, teamID, created.ID, src.IsGitSubmodulesEnabled)
+		},
 		func() error {
 			return s.SetApplicationPreserveRepositoryEnabled(ctx, teamID, created.ID, src.IsPreserveRepositoryEnabled)
 		},
 		func() error { return s.SetApplicationWatchPaths(ctx, teamID, created.ID, src.WatchPaths) },
-		func() error { return s.SetApplicationBuildServerEnabled(ctx, teamID, created.ID, src.IsBuildServerEnabled) },
+		func() error {
+			return s.SetApplicationBuildServerEnabled(ctx, teamID, created.ID, src.IsBuildServerEnabled)
+		},
 		func() error { return s.SetApplicationForceHTTPS(ctx, teamID, created.ID, src.IsForceHTTPS) },
 	}
 	for _, set := range setters {
@@ -1474,7 +1543,7 @@ func (s *Store) AppendDeploymentLog(ctx context.Context, id uuid.UUID, stage, li
 		    END,
 		    current_stage = $3,
 		    updated_at = NOW()
-		WHERE id = $1
+		WHERE id = $1 AND status IN ('queued','in_progress')
 	`, id, entry, stage)
 	return err
 }
@@ -1500,7 +1569,11 @@ func (s *Store) SetDeploymentStatus(ctx context.Context, id uuid.UUID, status, e
 		return errors.New("invalid deployment status")
 	}
 	errMsg = redactTruncate(errMsg, 4000)
-	// Never overwrite a cancelled deployment with finished/failed/in_progress.
+	// State machine: queued -> in_progress/finished/failed/cancelled;
+	// in_progress -> queued (reclaim)/finished/failed/cancelled; terminal
+	// states (finished/failed/cancelled) are immutable except idempotent
+	// same-state writes, so a stale/duplicated worker cannot flip a
+	// finished deployment to failed or resurrect it to queued.
 	tag, err := s.Pool.Exec(ctx, `
 		UPDATE deployments SET
 			status=$2,
@@ -1509,7 +1582,9 @@ func (s *Store) SetDeploymentStatus(ctx context.Context, id uuid.UUID, status, e
 			finished_at = CASE WHEN $2 IN ('finished','failed','cancelled') THEN NOW() ELSE finished_at END,
 			updated_at=NOW()
 		WHERE id=$1
-		  AND NOT (status='cancelled' AND $2 IN ('queued','in_progress','finished','failed'))
+		  AND (status = $2
+		       OR (status='queued' AND $2 IN ('in_progress','finished','failed','cancelled'))
+		       OR (status='in_progress' AND $2 IN ('queued','finished','failed','cancelled')))
 	`, id, status, errMsg)
 	if err != nil {
 		return err
@@ -1523,12 +1598,31 @@ func (s *Store) SetDeploymentStatus(ctx context.Context, id uuid.UUID, status, e
 		if err != nil {
 			return err
 		}
-		if cur == "cancelled" {
+		if cur == "cancelled" || cur == "finished" || cur == "failed" {
+			// Terminal state already reached by another worker; the
+			// requested transition is stale, not an error.
 			return nil
 		}
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ReclaimStaleDeployment re-queues an in_progress deployment only when
+// it has been untouched for 30 minutes (log appends refresh updated_at).
+// Startup reclaim must not steal a deployment another replica is
+// actively running just because this process restarted.
+func (s *Store) ReclaimStaleDeployment(ctx context.Context, id uuid.UUID) (bool, error) {
+	tag, err := s.Pool.Exec(ctx, `
+		UPDATE deployments
+		SET status='queued', error_message='reclaimed after restart', updated_at=NOW()
+		WHERE id=$1 AND status='in_progress'
+		  AND updated_at < NOW() - INTERVAL '30 minutes'
+	`, id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 func (s *Store) IsDeploymentCancelled(ctx context.Context, id uuid.UUID) (bool, error) {
@@ -1544,7 +1638,7 @@ func (s *Store) GetPreviewByPR(ctx context.Context, teamID, appID uuid.UUID, prI
 	var p ApplicationPreview
 	err := s.Pool.QueryRow(ctx, `
 		SELECT id, team_id, application_id, pull_request_id, pull_request_title, git_branch, fqdn, status, created_at
-		FROM application_previews WHERE team_id=$1 AND application_id=$2 AND pull_request_id=$3
+		FROM application_previews WHERE team_id=$1 AND application_id=$2 AND pull_request_id=$3 AND deleted_at IS NULL
 	`, teamID, appID, prID).Scan(
 		&p.ID, &p.TeamID, &p.ApplicationID, &p.PullRequestID, &p.PullRequestTitle, &p.GitBranch, &p.FQDN, &p.Status, &p.CreatedAt,
 	)
@@ -1688,6 +1782,9 @@ func (s *Store) DeleteDatabase(ctx context.Context, teamID, id uuid.UUID) error 
 	if _, err := tx.Exec(ctx, `DELETE FROM ssl_certificates WHERE team_id=$1 AND resource_type='database' AND resource_id=$2`, teamID, id); err != nil {
 		return err
 	}
+	if err := deletePolymorphicTx(ctx, tx, teamID, "database", id); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM databases WHERE id=$1 AND team_id=$2`, id, teamID); err != nil {
 		return err
 	}
@@ -1695,7 +1792,7 @@ func (s *Store) DeleteDatabase(ctx context.Context, teamID, id uuid.UUID) error 
 }
 
 func (s *Store) UpdateDatabaseStatus(ctx context.Context, id uuid.UUID, status string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE databases SET status=$2, updated_at=NOW() WHERE id=$1`, id, status)
+	_, err := s.Pool.Exec(ctx, `UPDATE databases SET status=$2, updated_at=NOW() WHERE id=$1 AND deleted_at IS NULL`, id, status)
 	return err
 }
 
@@ -1866,7 +1963,7 @@ func (s *Store) GetService(ctx context.Context, teamID, id uuid.UUID) (*Service,
 }
 
 func (s *Store) UpdateServiceCompose(ctx context.Context, id uuid.UUID, prepared string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE services SET docker_compose=$2, updated_at=NOW() WHERE id=$1`, id, prepared)
+	_, err := s.Pool.Exec(ctx, `UPDATE services SET docker_compose=$2, updated_at=NOW() WHERE id=$1 AND deleted_at IS NULL`, id, prepared)
 	return err
 }
 
@@ -1901,7 +1998,7 @@ func (s *Store) UpdateServiceMeta(ctx context.Context, teamID, id uuid.UUID, nam
 }
 
 func (s *Store) UpdateServiceFQDN(ctx context.Context, id uuid.UUID, fqdn string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE services SET fqdn=$2, updated_at=NOW() WHERE id=$1`, id, fqdn)
+	_, err := s.Pool.Exec(ctx, `UPDATE services SET fqdn=$2, updated_at=NOW() WHERE id=$1 AND deleted_at IS NULL`, id, fqdn)
 	return err
 }
 
@@ -1944,7 +2041,7 @@ func (s *Store) ListQueuedDeployments(ctx context.Context, limit int) ([]Deploym
 }
 
 func (s *Store) UpdateServiceStatus(ctx context.Context, id uuid.UUID, status string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE services SET status=$2, updated_at=NOW() WHERE id=$1`, id, status)
+	_, err := s.Pool.Exec(ctx, `UPDATE services SET status=$2, updated_at=NOW() WHERE id=$1 AND deleted_at IS NULL`, id, status)
 	return err
 }
 
@@ -1976,6 +2073,16 @@ func (s *Store) DeleteService(ctx context.Context, teamID, id uuid.UUID) error {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM service_components WHERE service_id=$1 AND team_id=$2`, id, teamID); err != nil {
+		return err
+	}
+	// service_domains cascade with the service; their claims do not.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM domain_claims WHERE team_id=$1 AND resource_type='service_domain'
+		  AND resource_id IN (SELECT id FROM service_domains WHERE service_id=$2)
+	`, teamID, id); err != nil {
+		return err
+	}
+	if err := deletePolymorphicTx(ctx, tx, teamID, "service", id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM services WHERE id=$1 AND team_id=$2`, id, teamID); err != nil {
@@ -2087,22 +2194,35 @@ func (s *Store) ListPreviews(ctx context.Context, teamID, appID uuid.UUID) ([]Ap
 }
 
 func (s *Store) DeletePreview(ctx context.Context, teamID, appID uuid.UUID, prID int) error {
-	tag, err := s.Pool.Exec(ctx, `
-		DELETE FROM application_previews WHERE team_id=$1 AND application_id=$2 AND pull_request_id=$3
-	`, teamID, appID, prID)
+	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	defer tx.Rollback(ctx)
+	var previewID uuid.UUID
+	err = tx.QueryRow(ctx, `
+		SELECT id FROM application_previews
+		WHERE team_id=$1 AND application_id=$2 AND pull_request_id=$3 FOR UPDATE
+	`, teamID, appID, prID).Scan(&previewID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if err := deletePolymorphicTx(ctx, tx, teamID, "preview", previewID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM application_previews WHERE id=$1 AND team_id=$2`, previewID, teamID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) UpdatePreviewStatus(ctx context.Context, teamID, appID uuid.UUID, prID int, status string) error {
 	tag, err := s.Pool.Exec(ctx, `
 		UPDATE application_previews SET status=$4, updated_at=NOW()
-		WHERE team_id=$1 AND application_id=$2 AND pull_request_id=$3
+		WHERE team_id=$1 AND application_id=$2 AND pull_request_id=$3 AND deleted_at IS NULL
 	`, teamID, appID, prID, truncate(status, 32))
 	if err != nil {
 		return err

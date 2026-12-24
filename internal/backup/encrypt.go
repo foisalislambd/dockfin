@@ -109,8 +109,11 @@ func streamRemoteThrough(client *ssh.Client, srcPath, dstPath string,
 	}
 	var writeErr bytes.Buffer
 	writeSess.Stderr = &writeErr
-	writeCmd := fmt.Sprintf("umask 077 && cat > %s && chmod 600 %s",
-		shellQuote(dstPath), shellQuote(dstPath))
+	// Remove any pre-planted file/symlink, then create with noclobber
+	// (O_EXCL): a symlink planted at the predictable temp path must not
+	// redirect decrypted/plaintext backup bytes to another file.
+	writeCmd := fmt.Sprintf("rm -f %s && (set -C; umask 077; cat > %s) && chmod 600 %s",
+		shellQuote(dstPath), shellQuote(dstPath), shellQuote(dstPath))
 	if err := writeSess.Start(writeCmd); err != nil {
 		return err
 	}
@@ -238,7 +241,8 @@ func encryptLocalInPlace(path, aad string) (int64, error) {
 		return fi.Size(), nil
 	}
 	tmp := path + ".enc-tmp"
-	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	_ = os.Remove(tmp) // never follow a planted symlink at the temp path
+	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		_ = src.Close()
 		return 0, err
@@ -289,7 +293,8 @@ func decryptLocalForRestore(path, aad string) (restorePath string, cleanup func(
 		return "", noop, err
 	}
 	tmp := restoreTempPath(path)
-	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	_ = os.Remove(tmp) // never follow a planted symlink at the temp path
+	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		_ = src.Close()
 		return "", noop, err

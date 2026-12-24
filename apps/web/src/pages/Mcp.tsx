@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Copy, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useConfirm } from '../components/ConfirmDialog'
+import { MaskedSecret } from '../components/SecretValue'
 import { StepUpPrompt } from '../components/StepUpPrompt'
 import { useToast } from '../components/Toast'
 import { Btn } from '../components/ui/Button'
@@ -84,7 +85,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
   )
 }
 
-function Snippet({ title, code }: { title: string; code: string }) {
+function Snippet({ title, code, displayCode }: { title: string; code: string; displayCode?: string }) {
   return (
     <div>
       <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -92,7 +93,7 @@ function Snippet({ title, code }: { title: string; code: string }) {
         <CopyButton text={code} label={`Copy ${title} config`} />
       </div>
       <pre className="overflow-x-auto rounded-lg border border-gray-200 bg-gray-50 p-3 font-mono text-xs break-all whitespace-pre-wrap text-gray-800 dark:border-gray-700 dark:bg-gray-950 dark:text-gray-100">
-        {code}
+        {displayCode ?? code}
       </pre>
     </div>
   )
@@ -102,7 +103,8 @@ export function McpPage() {
   const qc = useQueryClient()
   const toast = useToast()
   const confirm = useConfirm()
-  const { isInstanceAdmin } = useAuth()
+  const { isInstanceAdmin, team } = useAuth()
+  const isTeamAdmin = team?.role === 'owner' || team?.role === 'admin'
   const endpoint = `${window.location.origin}/mcp`
 
   const tokens = useQuery({ queryKey: ['mcp-tokens'], queryFn: api.mcpTokens })
@@ -113,12 +115,14 @@ export function McpPage() {
   const [scopes, setScopes] = useState<McpScope[]>(['read'])
   const [expiresDays, setExpiresDays] = useState<number | null>(30)
   const [created, setCreated] = useState<{ name: string; plaintext: string } | null>(null)
+  const [createdRevealed, setCreatedRevealed] = useState(false)
   const [toolFilter, setToolFilter] = useState('')
 
   const create = useMutation({
     mutationFn: () =>
       api.createMcpToken({ name: name.trim(), scopes, expires_days: expiresDays }),
     onSuccess: (data) => {
+      setCreatedRevealed(false)
       setCreated({ name: data.token.name, plaintext: data.plaintext })
       setName('')
       setScopes(['read'])
@@ -224,7 +228,9 @@ export function McpPage() {
             </legend>
             <div className="grid gap-2 sm:grid-cols-2">
               {SCOPES.map((s) => {
-                const disabled = s.id === 'admin' && !isInstanceAdmin
+                const disabled =
+                    (s.id === 'admin' && !isInstanceAdmin) ||
+                    (s.id !== 'read' && s.id !== 'admin' && !isTeamAdmin)
                 return (
                   <label
                     key={s.id}
@@ -243,7 +249,11 @@ export function McpPage() {
                       <span className="font-medium text-gray-900 dark:text-white">{s.label}</span>
                       <span className="block text-xs text-gray-500 dark:text-gray-400">
                         {s.help}
-                        {disabled ? ' Instance admins only.' : ''}
+                        {disabled
+                          ? s.id === 'admin'
+                            ? ' Instance admins only.'
+                            : ' Team admins/owners only.'
+                          : ''}
                       </span>
                     </span>
                   </label>
@@ -290,15 +300,22 @@ export function McpPage() {
               Dismiss
             </button>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <code className="min-w-0 flex-1 rounded-lg border border-amber-200 bg-white px-3 py-2 font-mono text-sm break-all text-gray-900 dark:border-amber-500/30 dark:bg-gray-950 dark:text-gray-100">
-              {created.plaintext}
-            </code>
-            <CopyButton text={created.plaintext} label="Copy MCP token" />
+          <div className="rounded-lg border border-amber-200 bg-white px-3 py-2 text-gray-900 dark:border-amber-500/30 dark:bg-gray-950 dark:text-gray-100">
+            <MaskedSecret value={created.plaintext} label="MCP token" className="w-full" />
           </div>
+          <label className="flex items-center gap-2 text-xs text-amber-800 dark:text-amber-200">
+            <input
+              type="checkbox"
+              className="h-4 w-4 accent-brand-500"
+              checked={createdRevealed}
+              onChange={(e) => setCreatedRevealed(e.target.checked)}
+            />
+            Show the token inside the config snippets below (copying works either way)
+          </label>
           <Snippet
             title="Claude Code"
             code={`claude mcp add --transport http dockfin ${endpoint} --header "Authorization: Bearer ${created.plaintext}"`}
+            displayCode={`claude mcp add --transport http dockfin ${endpoint} --header "Authorization: Bearer ${createdRevealed ? created.plaintext : '<redacted>'}"`}
           />
           <Snippet
             title="Cursor / generic MCP JSON"
@@ -308,6 +325,20 @@ export function McpPage() {
                   dockfin: {
                     url: endpoint,
                     headers: { Authorization: `Bearer ${created.plaintext}` },
+                  },
+                },
+              },
+              null,
+              2,
+            )}
+            displayCode={JSON.stringify(
+              {
+                mcpServers: {
+                  dockfin: {
+                    url: endpoint,
+                    headers: {
+                      Authorization: `Bearer ${createdRevealed ? created.plaintext : '<redacted>'}`,
+                    },
                   },
                 },
               },

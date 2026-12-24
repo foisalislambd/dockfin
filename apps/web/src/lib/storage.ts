@@ -7,6 +7,14 @@ export function storageGet(key: string): string | null {
   }
 }
 
+export function storageRemove(key: string): void {
+  try {
+    window.localStorage.removeItem(key)
+  } catch {
+    /* preference only — ignore */
+  }
+}
+
 export function storageSet(key: string, value: string): void {
   try {
     window.localStorage.setItem(key, value)

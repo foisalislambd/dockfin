@@ -1,3 +1,12 @@
+# Manual/dev compose (builds from source). The production installer
+# generates its own compose in /data/dockfin; do not use this file as
+# a production stack: Postgres below uses the known dev password
+# "dockfin" (loopback-only) and the panel reads ../../.env.
+# The external "dockfin" network must exist first (Traefik/panel-HTTPS
+# routing, same as the installer):  docker network create dockfin
+# Self-update rewrites /data/dockfin/docker-compose.yml, so the
+# updater mount below assumes the install dir really is /data/dockfin
+# and that uid 10001 can write that directory (chown 10001 /data/dockfin).
 services:
   postgres:
     image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
@@ -20,6 +29,7 @@ services:
     ports:
       - "127.0.0.1:6379:6379"
     profiles: ["redis"]
+    restart: unless-stopped
 
   # Single image: API + Vite dashboard.
   # The panel has NO docker.sock and NO host install-dir mount: self-update
@@ -71,6 +81,11 @@ services:
     volumes:
       - dockfin-data:/data
     restart: unless-stopped
+    networks:
+      default:
+        aliases: [dockfin]
+      dockfin:
+        aliases: [dockfin]
 
   # Self-update helper: the ONLY service with docker.sock (host-root-
   # equivalent) and the host install dir. Same image, `dockfin updater`.
@@ -124,6 +139,11 @@ services:
     restart: unless-stopped
     networks:
       - default
+
+networks:
+  dockfin:
+    external: true
+    name: dockfin
 
 volumes:
   dockfin-pg:

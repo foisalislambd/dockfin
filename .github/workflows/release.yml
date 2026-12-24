@@ -110,6 +110,10 @@ jobs:
         with:
           go-version: "1.27.x"
           check-latest: true
+      # Release must not ship an installer/compose regression that CI
+      # would have caught (workflow_dispatch can bypass a main CI run).
+      - name: Install script checks
+        run: bash scripts/install-check.sh
       - run: go test -count=1 ./...
         env:
           DOCKFIN_DATABASE_URL: postgres://dockfin:dockfin@localhost:5432/dockfin?sslmode=disable
@@ -144,6 +148,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
 
       - name: Image names
         id: meta_name
@@ -155,6 +160,10 @@ jobs:
           hub_user="${DOCKERHUB_USERNAME}"
           if [[ -z "${hub_user}" ]]; then
             echo "DOCKERHUB_USERNAME secret is required" >&2
+            exit 1
+          fi
+          if ! [[ "${hub_user}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "DOCKERHUB_USERNAME secret is not a valid Docker Hub username" >&2
             exit 1
           fi
           echo "ghcr=${REGISTRY}/${owner_lc}/dockfin" >> "$GITHUB_OUTPUT"

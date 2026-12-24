@@ -217,6 +217,15 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "provider did not return an email address")
 		return
 	}
+	// Provider-controlled strings land in users/audit rows; bound them.
+	if len(profile.Email) > 254 || !strings.Contains(profile.Email, "@") ||
+		strings.ContainsAny(profile.Email, " \t\r\n") {
+		writeError(w, http.StatusBadGateway, "provider returned an invalid email address")
+		return
+	}
+	if len(profile.Name) > 200 {
+		profile.Name = profile.Name[:200]
+	}
 
 	user, err := a.Store.FindOauthAccountUser(r.Context(), provider, profile.ID)
 	if err != nil && err != store.ErrNotFound {
@@ -264,6 +273,18 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 			// instance with no users yet. Hold registerMu across the
 			// count + create so this cannot race password registration.
 			releaseRegister := a.acquireRegisterLock(r)
+			// Recheck inside the lock: registration may have been disabled
+			// (or locked by the first password registration) between the
+			// check above and acquiring it.
+			if enabledNow, regErr := a.Store.RegistrationEnabled(r.Context()); regErr != nil {
+				releaseRegister()
+				mapStoreErr(w, regErr)
+				return
+			} else if !enabledNow && (provider != "oidc" || !st.OIDCAllowRegister) {
+				releaseRegister()
+				writeError(w, http.StatusForbidden, "registration disabled")
+				return
+			}
 			usersBefore, countErr := a.Store.CountUsers(r.Context())
 			if countErr != nil {
 				releaseRegister()

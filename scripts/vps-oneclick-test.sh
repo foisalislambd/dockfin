@@ -13,7 +13,7 @@
 # (same fields as a manually added remote server — not 127.0.0.1).
 #
 # Usage (as root on the VPS):
-#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.4.0/scripts/vps-oneclick-test.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.1/scripts/vps-oneclick-test.sh | bash
 #
 # Or from a cloned repo:
 #   sudo bash scripts/vps-oneclick-test.sh
@@ -48,7 +48,7 @@ API_URL="http://127.0.0.1:${API_PORT}"
 PUBLIC_IP="$(curl -4 -fsS --max-time 3 ifconfig.me 2>/dev/null || curl -4 -fsS --max-time 3 icanhazip.com 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || true)"
 PUBLIC_IP="$(echo "${PUBLIC_IP}" | tr -d '[:space:]')"
 if ! [[ "${PUBLIC_IP}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then PUBLIC_IP=""; fi
-if ! [[ "${API_PORT}" =~ ^[0-9]+$ ]] || (( API_PORT < 1 || API_PORT > 65535 )); then
+if ! [[ "${API_PORT}" =~ ^(0|[1-9][0-9]*)$ ]] || (( API_PORT < 1 || API_PORT > 65535 )); then
   echo "API_PORT must be 1-65535" >&2; exit 1
 fi
 if [[ -n "${PUBLIC_IP}" ]]; then
@@ -57,7 +57,12 @@ else
   PUBLIC_API_URL="${API_URL}"
 fi
 TEST_EMAIL="smoke-$(date +%s)@dockfin.test"
-TEST_PASS="SmokeTestPass123!"
+# Random per-run credentials: this script leaves a production panel
+# running on a public IP with a bootstrapped root SSH server, so a
+# password printed in the public source would be an admin login for
+# anyone who finds the VPS. The password is printed once at the end.
+TEST_PASS="$(openssl rand -hex 18)"
+SETUP_TOKEN="$(openssl rand -hex 32)"
 TEST_NAME="Smoke Tester"
 WORKDIR="${DOCKFIN_WORKDIR:-/opt/dockfin-smoke}"
 COOKIE_JAR="${WORKDIR}/cookies.txt"
@@ -145,7 +150,7 @@ if [[ "${need_node}" -eq 1 ]]; then
   log "Installing Node.js 22 (NodeSource apt repo, GPG-verified; no curl|bash)..."
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
-    | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+    | gpg --batch --yes --dearmor -o /etc/apt/keyrings/nodesource.gpg
   echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
     > /etc/apt/sources.list.d/nodesource.list
   apt-get update -qq
@@ -183,8 +188,12 @@ if [[ -z "${SRC}" ]]; then
     fail "Source not found. Set DOCKFIN_SRC=/path/to/dockfin or DOCKFIN_GIT_URL=https://github.com/.../dockfin.git"
   fi
   log "Cloning ${GIT_URL}..."
+  case "${GIT_URL}" in
+    https://*|git@*) ;;
+    *) fail "DOCKFIN_GIT_URL must be an https:// or git@ clone URL" ;;
+  esac
   rm -rf /data/dockfin-src
-  git clone --depth 1 "${GIT_URL}" /data/dockfin-src
+  git clone --depth 1 -- "${GIT_URL}" /data/dockfin-src
   SRC=/data/dockfin-src
 fi
 log "Using source: ${SRC}"
@@ -222,10 +231,22 @@ DOCKFIN_COOKIE_SECURE=0
 DOCKFIN_DATA_DIR=${WORKDIR}/data
 DOCKFIN_TEMPLATES_DIR=${SRC}/templates/compose
 DOCKFIN_WEB_DIR=${SRC}/apps/web/dist
+DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}
 EOF
   )
 fi
 chmod 600 .env
+# Existing .env from an older run may lack a setup token; the register
+# call below presents one, and first-register must require it.
+if ! grep -qE '^DOCKFIN_SETUP_TOKEN=.{32,}' .env; then
+  if grep -q '^DOCKFIN_SETUP_TOKEN=' .env; then
+    sed -i "s/^DOCKFIN_SETUP_TOKEN=.*/DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}/" .env
+  else
+    echo "DOCKFIN_SETUP_TOKEN=${SETUP_TOKEN}" >> .env
+  fi
+else
+  SETUP_TOKEN="$(grep '^DOCKFIN_SETUP_TOKEN=' .env | cut -d= -f2-)"
+fi
 
 # Refresh public URL / cookie secure / bootstrap if .env already existed from an older run
 if [[ -f .env ]]; then
@@ -338,7 +359,7 @@ assert_json "${BODY}" '.name=="Dockfin"' "version"
 report "[PASS] version"
 
 BODY=$(api POST /api/v1/auth/register \
-  -d "{\"email\":\"${TEST_EMAIL}\",\"name\":\"${TEST_NAME}\",\"password\":\"${TEST_PASS}\"}")
+  -d "{\"email\":\"${TEST_EMAIL}\",\"name\":\"${TEST_NAME}\",\"password\":\"${TEST_PASS}\",\"setup_token\":\"${SETUP_TOKEN}\"}")
 assert_json "${BODY}" '.user.email!=null and .token!=null' "register"
 TOKEN=$(echo "${BODY}" | jq -r .token)
 TEAM_ID=$(echo "${BODY}" | jq -r .team.id)
@@ -467,7 +488,8 @@ echo "VPS IP:       ${PUBLIC_IP:-unknown}"
 echo "Browser:      ${PUBLIC_API_URL}/  (API + UI when dist is present)"
 echo "Health:       ${PUBLIC_API_URL}/health"
 echo "Version:      ${PUBLIC_API_URL}/api/v1/version"
-echo "Login:        ${TEST_EMAIL} (password not printed; see TEST_PASS in this script)"
+echo "Login:        ${TEST_EMAIL}"
+echo "Password:     ${TEST_PASS}  (random per run; shown once - change it or delete this smoke account)"
 echo "Logs:         ${WORKDIR}/api.log"
 echo "Report:       ${REPORT}"
 echo "Source:       ${SRC}"

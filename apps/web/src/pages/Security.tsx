@@ -17,6 +17,7 @@ import { Btn } from '../components/ui/Button'
 import { Header } from '../components/ui/Header'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
+import { MaskedSecret } from '../components/SecretValue'
 import { SecretManagersPanel } from './SecretManagersPanel'
 import { StepUpPrompt } from '../components/StepUpPrompt'
 
@@ -929,18 +930,7 @@ function ApiTokensPanel() {
             Please copy this token now. For your security, it won&apos;t be shown again.
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-2">
-            <code className="block flex-1 break-all font-mono text-sm">{plain}</code>
-            <Btn
-              type="button"
-              onClick={() => {
-                void navigator.clipboard.writeText(plain).then(
-                  () => toast.success('Token copied'),
-                  () => toast.error('Copy failed — select the token and copy it manually. It will not be shown again.'),
-                )
-              }}
-            >
-              Copy
-            </Btn>
+            <MaskedSecret value={plain} label="API token" className="min-w-0 flex-1" />
             <button
               type="button"
               className="text-xs text-brand-600"

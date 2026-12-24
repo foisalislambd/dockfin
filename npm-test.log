@@ -1,0 +1,105 @@
+
+> web@2.6.1 test
+> node --experimental-strip-types --test src/lib/*.test.ts && vitest run
+
+▶ buildGlobalSearchHits
+  ✔ empty query returns every page and nothing else (2.625971ms)
+  ✔ does not treat "/" as a match for every page (0.619189ms)
+  ✔ finds Sources via git-sources slug, not only the label Sources (0.252529ms)
+  ✔ finds a service by name without dropping it when env list is empty (1.653101ms)
+  ✔ uses nested ids when the environment is known (0.63951ms)
+  ✔ does not list every service when searching a project name (0.349054ms)
+  ✔ matches destinations by host server name (0.469325ms)
+  ✔ caps each group so later groups are not dropped (0.375684ms)
+✔ buildGlobalSearchHits (11.825237ms)
+▶ filterServiceTemplates
+  ✔ searches the full catalog, not a visible page (1.933682ms)
+  ✔ matches name, type, description, and category (0.364497ms)
+  ✔ applies category and search together (AND) (0.773881ms)
+  ✔ is case-insensitive and trims query (0.175093ms)
+  ✔ normalizes comma-list and mixed-case categories (4.227905ms)
+✔ filterServiceTemplates (81.407428ms)
+▶ pageCatalog
+  ✔ slices after filtering so later catalog items stay searchable (0.394242ms)
+  ✔ shows every match when the filtered set is smaller than a page (1.888403ms)
+✔ pageCatalog (2.819872ms)
+▶ catalogMatchesQuery
+  ✔ matches any provided field (0.342784ms)
+✔ catalogMatchesQuery (3.984931ms)
+▶ routeSkeletonKind
+  ✔ never uses list skeleton on application details (5.41734ms)
+  ✔ treats create-application as form, not app detail (1.071619ms)
+  ✔ service details match app-style skeletons (55.423094ms)
+  ✔ env resources is not the project-list skeleton (0.589695ms)
+  ✔ project picker vs projects index (0.483366ms)
+  ✔ deployments are simple, not live-usage overview (0.204287ms)
+  ✔ shared-variables is not mistaken for env resources (0.139099ms)
+✔ routeSkeletonKind (70.566189ms)
+▶ tabFromSearch
+  ✔ reads tanstack object and query string (0.423616ms)
+✔ tabFromSearch (3.115545ms)
+✔ safeExternalHref allows plain http(s) and rejects scheme tricks (1.975324ms)
+✔ safeInternalRedirect only allows same-origin paths (0.389965ms)
+✔ secret env detection covers connection strings and key names (3.586202ms)
+✔ cleanLogLine strips ANSI and control spoofing characters (0.467161ms)
+✔ appendLogLines caps retained lines (1.427742ms)
+ℹ tests 29
+ℹ suites 6
+ℹ pass 29
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1832.826232
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.2 [39m[90m/home/hatch/workspace/dockfin-deep-audit-2/integration/apps/web[39m
+
+ [32m✓[39m src/lib/api-errors.vitest.ts [2m([22m[2m8 tests[22m[2m)[22m[32m 170[2mms[22m[39m
+ [32m✓[39m src/components/ui/chrome.vitest.tsx [2m([22m[2m12 tests[22m[2m)[22m[33m 3482[2mms[22m[39m
+   [32m✓[39m Btn [2m(3)[22m
+     [33m[2m✓[22m[39m runs the click handler[33m 780[2mms[22m[39m
+   [32m✓[39m Input [2m(3)[22m
+     [33m[2m✓[22m[39m shows the typed value in the named field[33m 390[2mms[22m[39m
+     [33m[2m✓[22m[39m keeps markup-like input as a value[33m 689[2mms[22m[39m
+   [32m✓[39m ConfirmProvider [2m(3)[22m
+     [33m[2m✓[22m[39m resolves when the confirm action is chosen[33m 483[2mms[22m[39m
+     [33m[2m✓[22m[39m resolves false from Cancel and from Escape[33m 309[2mms[22m[39m
+ [32m✓[39m src/components/ux-notes.vitest.tsx [2m([22m[2m8 tests[22m[2m)[22m[33m 699[2mms[22m[39m
+ [32m✓[39m src/pages/Mcp.vitest.tsx [2m([22m[2m6 tests[22m[2m)[22m[33m 5007[2mms[22m[39m
+   [32m✓[39m McpPage [2m(6)[22m
+     [33m[2m✓[22m[39m renders endpoint, tokens with scope badges, grouped tools and activity[33m 1398[2mms[22m[39m
+     [33m[2m✓[22m[39m filters tools by search[33m 1214[2mms[22m[39m
+     [33m[2m✓[22m[39m disables the admin scope for non-instance-admins and enables it for admins[33m 482[2mms[22m[39m
+     [33m[2m✓[22m[39m create flow masks the plaintext by default, reveals on demand, then dismiss removes it[33m 1211[2mms[22m[39m
+     [33m[2m✓[22m[39m revokes a token after confirmation[33m 586[2mms[22m[39m
+ [32m✓[39m src/lib/validation.vitest.ts [2m([22m[2m6 tests[22m[2m)[22m[32m 18[2mms[22m[39m
+ [32m✓[39m src/lib/auth.vitest.tsx [2m([22m[2m2 tests[22m[2m)[22m[33m 1015[2mms[22m[39m
+   [32m✓[39m AuthProvider identity changes [2m(2)[22m
+     [33m[2m✓[22m[39m clears the query cache and last-resource keys on team switch and logout[33m 884[2mms[22m[39m
+ [32m✓[39m src/components/ui/forms.vitest.tsx [2m([22m[2m4 tests[22m[2m)[22m[33m 1696[2mms[22m[39m
+   [32m✓[39m Input [2m(1)[22m
+     [33m[2m✓[22m[39m reports the typed value and blur[33m 1298[2mms[22m[39m
+ [32m✓[39m src/components/SecretValue.vitest.tsx [2m([22m[2m3 tests[22m[2m)[22m[33m 1417[2mms[22m[39m
+   [32m✓[39m MaskedSecret [2m(1)[22m
+     [33m[2m✓[22m[39m masks by default, reveals on demand, and re-masks on value change[33m 1013[2mms[22m[39m
+ [32m✓[39m src/lib/api.vitest.ts [2m([22m[2m4 tests[22m[2m)[22m[32m 88[2mms[22m[39m
+ [32m✓[39m src/components/PendingDeletions.vitest.tsx [2m([22m[2m1 test[22m[2m)[22m[33m 990[2mms[22m[39m
+   [32m✓[39m PendingDeletions [2m(1)[22m
+     [33m[2m✓[22m[39m retries a failed cleanup and forgets the record after confirmation[33m 986[2mms[22m[39m
+ [32m✓[39m src/components/PanelHTTPSPanel.vitest.tsx [2m([22m[2m2 tests[22m[2m)[22m[33m 1221[2mms[22m[39m
+   [32m✓[39m PanelHTTPSView [2m(2)[22m
+     [33m[2m✓[22m[39m shows active IP certificate with expiry[33m 1200[2mms[22m[39m
+ [32m✓[39m src/components/ServiceLogo.vitest.ts [2m([22m[2m3 tests[22m[2m)[22m[32m 10[2mms[22m[39m
+ [32m✓[39m src/pages/Auth.vitest.tsx [2m([22m[2m1 test[22m[2m)[22m[33m 723[2mms[22m[39m
+   [32m✓[39m LoginPage [2m(1)[22m
+     [33m[2m✓[22m[39m shows an inline error for a malformed email and keeps the password field[33m 721[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m13 passed[39m[22m[90m (13)[39m
+[2m      Tests [22m [1m[32m60 passed[39m[22m[90m (60)[39m
+[2m   Start at [22m 06:00:45
+[2m   Duration [22m 38.51s[2m (environment 54%, tests 18%, setup 11%, import 10%, transform 7%)[22m
+
+[2mEnvironment [22m [33mjsdom was created 13 times[39m[2m · 50.66s total, 54% of tracked time[22m
+[2m            [22m [2mcreate it once per worker with [22m[33mpool: 'vmThreads'[39m[2m (keeps per-file isolation) or [22m[33misolate: false[39m[2m (shares it across files)[22m
+[2m            [22m [2mlearn more: https://vitest.dev/guide/improving-performance#test-environments[22m
+

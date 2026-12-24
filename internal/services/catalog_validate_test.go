@@ -75,7 +75,7 @@ func TestTemplateCatalogValid(t *testing.T) {
 	// default: compose treats word as the error message and fails the
 	// deploy when VAR is unset. ${VAR:?} (required) stays allowed.
 	badInterpRe := regexp.MustCompile(`\$\{[A-Za-z0-9_]+:\?[^}]`)
-	weakCredRe := regexp.MustCompile(`(?i)(PASSWORD|SECRET|API_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[:=]\s*['"]?(minioadmin|worldofpals|changeme|password123|admin123)\b`)
+	weakCredRe := regexp.MustCompile(`(?i)(PASSWORD|SECRET|TOKEN|API_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[:=][^\n]*?(minioadmin|worldofpals|changeme|password123|admin123|unleash-insecure|mypassword|do-not-use-this-secret)\b|AUTH_PASSWORD=\$\{AUTH_PASSWORD:-test\}|WA_BUSINESS_TOKEN_WEBHOOK=\$\{WA_BUSINESS_TOKEN_WEBHOOK:-evolution\}`)
 
 	seen := map[string]string{}
 	count, unpinned := 0, 0
