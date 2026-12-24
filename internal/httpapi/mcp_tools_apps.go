@@ -235,31 +235,32 @@ func mcpAppsAppView(a *store.Application) map[string]any {
 	return map[string]any{
 		"id": a.ID, "name": a.Name, "description": a.Description,
 		"status": a.Status, "build_pack": a.BuildPack, "fqdn": a.FQDN,
-		"domains":                    proxy.HostsFromDomainList(a.FQDN),
-		"docker_compose_domains":     parseComposeDomains(a.DockerComposeDomains),
-		"environment_id":             a.EnvironmentID,
-		"destination_id":             a.DestinationID,
-		"git_repository":             redact.Secrets(a.GitRepository),
-		"git_branch":                 a.GitBranch,
-		"git_commit_sha":             a.GitCommitSHA,
-		"git_source_id":              a.GitSourceID,
-		"private_key_id":             a.PrivateKeyID,
-		"dockerfile_location":        a.DockerfileLocation,
-		"has_dockerfile":             strings.TrimSpace(a.Dockerfile) != "",
-		"docker_compose_location":    a.DockerComposeLocation,
-		"has_docker_compose_raw":     strings.TrimSpace(a.DockerComposeRaw) != "",
-		"compose_prepare":            a.ComposePrepare,
-		"base_directory":             a.BaseDirectory,
-		"docker_registry_image_name": a.DockerRegistryImageName,
-		"docker_registry_image_tag":  a.DockerRegistryImageTag,
-		"ports_exposes":              a.PortsExposes,
-		"is_force_https":             a.IsForceHTTPS,
-		"is_auto_deploy_enabled":     a.IsAutoDeployEnabled,
-		"is_preview_enabled":         a.IsPreviewEnabled,
-		"has_http_basic_auth":        a.HasHTTPBasicAuth,
-		"health_check_enabled":       a.HealthCheckEnabled,
-		"health_check_path":          a.HealthCheckPath,
-		"created_at":                 a.CreatedAt,
+		"domains":                               proxy.HostsFromDomainList(a.FQDN),
+		"docker_compose_domains":                parseComposeDomains(a.DockerComposeDomains),
+		"environment_id":                        a.EnvironmentID,
+		"destination_id":                        a.DestinationID,
+		"git_repository":                        redact.Secrets(a.GitRepository),
+		"git_branch":                            a.GitBranch,
+		"git_commit_sha":                        a.GitCommitSHA,
+		"git_source_id":                         a.GitSourceID,
+		"private_key_id":                        a.PrivateKeyID,
+		"dockerfile_location":                   a.DockerfileLocation,
+		"has_dockerfile":                        strings.TrimSpace(a.Dockerfile) != "",
+		"docker_compose_location":               a.DockerComposeLocation,
+		"has_docker_compose_raw":                strings.TrimSpace(a.DockerComposeRaw) != "",
+		"compose_prepare":                       a.ComposePrepare,
+		"base_directory":                        a.BaseDirectory,
+		"docker_registry_image_name":            a.DockerRegistryImageName,
+		"docker_registry_image_tag":             a.DockerRegistryImageTag,
+		"ports_exposes":                         a.PortsExposes,
+		"is_force_https":                        a.IsForceHTTPS,
+		"is_auto_deploy_enabled":                a.IsAutoDeployEnabled,
+		"is_preview_enabled":                    a.IsPreviewEnabled,
+		"preview_can_access_production_network": a.PreviewCanAccessProductionNetwork,
+		"has_http_basic_auth":                   a.HasHTTPBasicAuth,
+		"health_check_enabled":                  a.HealthCheckEnabled,
+		"health_check_path":                     a.HealthCheckPath,
+		"created_at":                            a.CreatedAt,
 	}
 }
 
@@ -503,7 +504,7 @@ func mcpToolsApps() []mcpTool {
 			}, "environment_id", "name"),
 			Handler: mcpAppsCreateApplication},
 		{Name: "update_application", Group: "applications", Scope: scopeWrite,
-			Description: "Update safe application fields only (name, description, git repo/branch, build pack, base/compose/dockerfile locations, ports, registry image, per-unit docker_compose_domains for compose apps). Host-impacting fields and destination changes are not available here; plain domains use add_domain/remove_domain.",
+			Description: "Update safe application fields only (name, description, git repo/branch, build pack, base/compose/dockerfile locations, ports, registry image, per-unit docker_compose_domains for compose apps, preview_can_access_production_network). Previews are network-isolated from production by default; enabling preview_can_access_production_network requires team admin/owner and never applies to public (fork) previews. Host-impacting fields and destination changes are not available here; plain domains use add_domain/remove_domain.",
 			InputSchema: schemaObj(map[string]any{
 				"id": idProp("Application"), "name": propStr("Name"), "description": propStr("Description"),
 				"git_repository": propStr("Git repository URL or owner/repo"), "git_branch": propStr("Git branch"),
@@ -511,6 +512,7 @@ func mcpToolsApps() []mcpTool {
 				"base_directory": propStr("Base directory"), "dockerfile_location": propStr("Dockerfile path"),
 				"docker_compose_location": propStr("Compose file path"), "ports_exposes": propStr("Exposed ports"),
 				"docker_registry_image_name": propStr("Image name"), "docker_registry_image_tag": propStr("Image tag"),
+				"preview_can_access_production_network": propBool("Let trusted previews join the production environment network (default false = isolated preview network; enabling requires team admin/owner; public/fork previews never join)"),
 			}, "id"),
 			Handler: mcpAppsUpdateApplication},
 		{Name: "deploy_application", Group: "applications", Scope: scopeDeploy,
@@ -1509,6 +1511,22 @@ func mcpAppsUpdateApplication(ctx context.Context, b *mcpBackend, args map[strin
 		domainsChanged = true
 		changed = true
 	}
+	previewNetChanged := false
+	if mcpAppsHas(args, "preview_can_access_production_network") {
+		want := argBool(args, "preview_can_access_production_network")
+		// Granting preview code a path to production databases/services
+		// is a security decision: team admin/owner only to turn it on.
+		// Turning it off (back to isolation) needs only write access.
+		if want && !app.PreviewCanAccessProductionNetwork {
+			if err := b.mcpAppsRequireTeamAdmin(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if want != app.PreviewCanAccessProductionNetwork {
+			previewNetChanged = true
+		}
+		changed = true
+	}
 	if !changed {
 		return nil, fmt.Errorf("no updatable fields provided")
 	}
@@ -1523,6 +1541,12 @@ func mcpAppsUpdateApplication(ctx context.Context, b *mcpBackend, args map[strin
 		warnings = w
 	} else if err := b.api.Store.UpdateApplication(ctx, app); err != nil {
 		return nil, err
+	}
+	if previewNetChanged {
+		want := argBool(args, "preview_can_access_production_network")
+		if err := b.api.Store.SetApplicationPreviewProdNetworkAccess(ctx, b.teamID, app.ID, want); err != nil {
+			return nil, err
+		}
 	}
 	fresh, err := b.api.Store.GetApplication(ctx, b.teamID, app.ID)
 	if err != nil {

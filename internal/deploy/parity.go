@@ -211,17 +211,52 @@ func validNetworkAlias(alias string) bool {
 // an application, or "" when it has no environment id (legacy / test
 // fixtures): callers then keep the old shared-network-only wiring instead
 // of grouping unrelated apps on a nil-uuid network.
-//
-// Preview deployments deliberately share the production environment
-// network (same isolation unit as the app's databases/services), so a
-// preview can reach the production database by container name. That is a
-// known residual: per-preview networks would need preview-scoped
-// database discovery, which does not exist today.
 func appEnvironmentNetwork(app *store.Application) string {
 	if app == nil || app.EnvironmentID == uuid.Nil {
 		return ""
 	}
 	return proxy.EnvironmentNetworkName(app.EnvironmentID.String())
+}
+
+// previewJoinsProductionNetwork reports whether a preview deploy may join
+// the production environment network. Default is NO: previews run on
+// their own isolated network (dockfin-preview-<app-uuid>-pr-<n>) and
+// cannot reach production databases/services. The per-application
+// opt-in (PreviewCanAccessProductionNetwork) restores the old behaviour
+// for trusted previews only. Public (fork-capable) previews never join,
+// even with the opt-in on: fork detection happens at webhook time and
+// is not carried into the deploy, so — exactly like production secrets
+// (publicPreview) — every preview on a public-preview app is treated as
+// untrusted. Fail closed.
+func previewJoinsProductionNetwork(req Request) bool {
+	return req.PullRequestID > 0 && req.App != nil &&
+		req.App.PreviewCanAccessProductionNetwork && !publicPreview(req)
+}
+
+// previewRequiresComposePrepare reports whether a preview's compose file
+// must go through PrepareCompose network rewriting. An isolated preview
+// (the default) must: the raw compose file comes from the PR branch and
+// could otherwise declare the production environment network (or another
+// preview's) as external and join it, defeating isolation. A trusted
+// preview that opted into the production network keeps the raw-compose
+// behaviour, as does production.
+func previewRequiresComposePrepare(req Request) bool {
+	return req.PullRequestID > 0 && !previewJoinsProductionNetwork(req)
+}
+
+// deployInternalNetwork is the internal (non-ingress) network a deploy's
+// containers are created on: the environment network for production and
+// opted-in trusted previews, the isolated preview network for every
+// other preview, or "" for legacy apps without an environment id
+// (production only — previews always have an app uuid to isolate on).
+func deployInternalNetwork(req Request) string {
+	if req.PullRequestID > 0 && !previewJoinsProductionNetwork(req) {
+		if req.App == nil {
+			return ""
+		}
+		return proxy.PreviewNetworkName(req.App.ID.String(), req.PullRequestID)
+	}
+	return appEnvironmentNetwork(req.App)
 }
 
 // appExposedViaProxy reports whether the deploy gets proxy routing
@@ -252,8 +287,8 @@ func appExposedViaProxy(req Request) bool {
 // docker run accepts one --network at create; exposed apps additionally
 // join the shared network afterwards via sharedNetworkConnectArgs.
 func primaryRunNetwork(req Request) string {
-	if envNet := appEnvironmentNetwork(req.App); envNet != "" {
-		return envNet
+	if internalNet := deployInternalNetwork(req); internalNet != "" {
+		return internalNet
 	}
 	if req.Destination != nil {
 		return req.Destination.Network
@@ -273,15 +308,15 @@ func primaryRunNetwork(req Request) string {
 // be on shared for either proxy. Routing via the environment network
 // instead would depend on the proxy-join reconnect having run first.
 func sharedNetworkConnectArgs(req Request, container string) []string {
-	envNet := appEnvironmentNetwork(req.App)
-	if envNet == "" || container == "" || !appExposedViaProxy(req) {
+	internalNet := deployInternalNetwork(req)
+	if internalNet == "" || container == "" || !appExposedViaProxy(req) {
 		return nil
 	}
 	if req.Destination == nil {
 		return nil
 	}
 	shared := strings.TrimSpace(req.Destination.Network)
-	if shared == "" || shared == envNet {
+	if shared == "" || shared == internalNet {
 		return nil
 	}
 	return []string{"docker", "network", "connect", shared, container}
@@ -308,18 +343,27 @@ func (p *Pipeline) connectSharedNetwork(client *ssh.Client, req Request, contain
 	return nil
 }
 
-// ensureAppEnvironmentNetwork creates the app's environment network on
-// the target host (overlay attachable for swarm destinations) before any
-// container/compose stack references it as external. No-op when the app
-// has no environment id.
-func (p *Pipeline) ensureAppEnvironmentNetwork(client *ssh.Client, app *store.Application, dest *store.Destination) error {
-	envNet := appEnvironmentNetwork(app)
-	if envNet == "" {
+// ensureDeployInternalNetwork creates the deploy's internal network on
+// the target host (environment network, or the isolated preview network
+// for a preview that may not join production) before any
+// container/compose stack references it as external. Overlay attachable
+// for swarm destinations. No-op when there is no internal network
+// (legacy production app without an environment id).
+func (p *Pipeline) ensureDeployInternalNetwork(client *ssh.Client, req Request, dest *store.Destination) error {
+	internalNet := deployInternalNetwork(req)
+	if internalNet == "" {
 		return nil
 	}
 	swarm := dest != nil && strings.EqualFold(strings.TrimSpace(dest.Kind), "swarm")
-	p.log("prepare", fmt.Sprintf("Ensuring environment network %q", envNet))
-	if _, err := proxy.EnsureEnvironmentNetwork(client, app.EnvironmentID.String(), swarm); err != nil {
+	if proxy.IsPreviewNetwork(internalNet) {
+		p.log("prepare", fmt.Sprintf("Ensuring isolated preview network %q (no production network access)", internalNet))
+		if _, err := proxy.EnsurePreviewNetwork(client, req.App.ID.String(), req.PullRequestID, swarm); err != nil {
+			return fmt.Errorf("preview network: %w", err)
+		}
+		return nil
+	}
+	p.log("prepare", fmt.Sprintf("Ensuring environment network %q", internalNet))
+	if _, err := proxy.EnsureEnvironmentNetwork(client, req.App.EnvironmentID.String(), swarm); err != nil {
 		return fmt.Errorf("environment network: %w", err)
 	}
 	return nil
@@ -332,7 +376,7 @@ func (p *Pipeline) ensureAppEnvironmentNetwork(client *ssh.Client, app *store.Ap
 // apps so the proxy can route to them. Without an environment network it
 // falls back to the shared network alone (legacy).
 func swarmNetworkArgs(req Request) []string {
-	envNet := appEnvironmentNetwork(req.App)
+	envNet := deployInternalNetwork(req)
 	shared := ""
 	if req.Destination != nil {
 		shared = strings.TrimSpace(req.Destination.Network)
@@ -606,7 +650,7 @@ func (p *Pipeline) runSwarmService(ctx context.Context, client *ssh.Client, req 
 	}
 	p.log("run", fmt.Sprintf("Deploying swarm service %s (replicas=%d)", name, replicas))
 	// Environment overlay must exist before service create references it.
-	if err := p.ensureAppEnvironmentNetwork(client, req.App, req.Destination); err != nil {
+	if err := p.ensureDeployInternalNetwork(client, req, req.Destination); err != nil {
 		return err
 	}
 	_, _, _ = sshx.RunArgs(client, "docker", "service", "rm", name)

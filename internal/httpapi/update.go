@@ -29,100 +29,101 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 	}
 	origFQDN := app.FQDN
 	var body struct {
-		Name                             *string                         `json:"name"`
-		Description                      *string                         `json:"description"`
-		FQDN                             *string                         `json:"fqdn"`
-		BuildPack                        *string                         `json:"build_pack"`
-		GitRepository                    *string                         `json:"git_repository"`
-		GitBranch                        *string                         `json:"git_branch"`
-		PortsExposes                     *string                         `json:"ports_exposes"`
-		PortsMappings                    *string                         `json:"ports_mappings"`
-		CustomNetworkAliases             *string                         `json:"custom_network_aliases"`
-		InstallCommand                   *string                         `json:"install_command"`
-		BuildCommand                     *string                         `json:"build_command"`
-		StartCommand                     *string                         `json:"start_command"`
-		PublishDirectory                 *string                         `json:"publish_directory"`
-		CustomNginxConfiguration         *string                         `json:"custom_nginx_configuration"`
-		PreviewURLTemplate               *string                         `json:"preview_url_template"`
-		DockerRegistryImageName          *string                         `json:"docker_registry_image_name"`
-		DockerRegistryImageTag           *string                         `json:"docker_registry_image_tag"`
-		DockerfileLocation               *string                         `json:"dockerfile_location"`
-		Dockerfile                       *string                         `json:"dockerfile"`
-		DockerComposeLocation            *string                         `json:"docker_compose_location"`
-		ComposePrepare                   *bool                           `json:"compose_prepare"`
-		BaseDirectory                    *string                         `json:"base_directory"`
-		DockerComposeCustomBuildCommand  *string                         `json:"docker_compose_custom_build_command"`
-		DockerComposeCustomStartCommand  *string                         `json:"docker_compose_custom_start_command"`
-		CustomDockerRunOptions           *string                         `json:"custom_docker_run_options"`
-		DockerfileTargetBuild            *string                         `json:"dockerfile_target_build"`
-		DockerComposeDomains             map[string]composeServiceDomain `json:"docker_compose_domains"`
-		DestinationID                    *string                         `json:"destination_id"`
-		GitSourceID                      *string                         `json:"git_source_id"`
-		PrivateKeyID                     *string                         `json:"private_key_id"`
-		IsBuildServerEnabled             *bool                           `json:"is_build_server_enabled"`
-		IsForceHTTPS                     *bool                           `json:"is_force_https"`
-		RedirectPermanent                *bool                           `json:"redirect_permanent"`
-		IsPreviewEnabled                 *bool                           `json:"is_preview_enabled"`
-		IsAutoDeployEnabled              *bool                           `json:"is_auto_deploy_enabled"`
-		IsGitSubmodulesEnabled           *bool                           `json:"is_git_submodules_enabled"`
-		IsPreserveRepositoryEnabled      *bool                           `json:"is_preserve_repository_enabled"`
-		WatchPaths                       *string                         `json:"watch_paths"`
-		PreDeploymentCommand             *string                         `json:"pre_deployment_command"`
-		PostDeploymentCommand            *string                         `json:"post_deployment_command"`
-		CustomLabels                     *string                         `json:"custom_labels"`
-		HTTPBasicAuthUsername            *string                         `json:"http_basic_auth_username"`
-		HTTPBasicAuthPassword            *string                         `json:"http_basic_auth_password"`
-		ClearHTTPBasicAuth               *bool                           `json:"clear_http_basic_auth"`
-		HealthCheckEnabled               *bool                           `json:"health_check_enabled"`
-		HealthCheckPath                  *string                         `json:"health_check_path"`
-		HealthCheckPort                  *int                            `json:"health_check_port"`
-		HealthCheckMethod                *string                         `json:"health_check_method"`
-		HealthCheckReturnCode            *int                            `json:"health_check_return_code"`
-		HealthCheckInterval              *int                            `json:"health_check_interval"`
-		HealthCheckTimeout               *int                            `json:"health_check_timeout"`
-		HealthCheckRetries               *int                            `json:"health_check_retries"`
-		HealthCheckHost                  *string                         `json:"health_check_host"`
-		HealthCheckScheme                *string                         `json:"health_check_scheme"`
-		HealthCheckResponseText          *string                         `json:"health_check_response_text"`
-		HealthCheckStartPeriod           *int                            `json:"health_check_start_period"`
-		HealthCheckType                  *string                         `json:"health_check_type"`
-		HealthCheckCommand               *string                         `json:"health_check_command"`
-		LimitsMemory                     *string                         `json:"limits_memory"`
-		LimitsCpus                       *string                         `json:"limits_cpus"`
-		Redirect                         *string                         `json:"redirect"`
-		DockerRegistryID                 *string                         `json:"docker_registry_id"`
-		IsDisableBuildCache              *bool                           `json:"is_disable_build_cache"`
-		IsGitShallowCloneEnabled         *bool                           `json:"is_git_shallow_clone_enabled"`
-		IsGitLFSEnabled                  *bool                           `json:"is_git_lfs_enabled"`
-		IsGPUEnabled                     *bool                           `json:"is_gpu_enabled"`
-		GPUCount                         *int                            `json:"gpu_count"`
-		CustomDockerStopTimeout          *int                            `json:"custom_docker_stop_timeout"`
-		CustomDockerRestartPolicy        *string                         `json:"custom_docker_restart_policy"`
-		IsSPA                            *bool                           `json:"is_spa"`
-		InjectBuildArgsToDockerfile      *bool                           `json:"inject_build_args_to_dockerfile"`
-		UseBuildSecrets                  *bool                           `json:"use_build_secrets"`
-		IncludeSourceCommitInBuild       *bool                           `json:"include_source_commit_in_build"`
-		DockerImagesToKeep               *int                            `json:"docker_images_to_keep"`
-		IsConsistentContainerNameEnabled *bool                           `json:"is_consistent_container_name_enabled"`
-		CustomInternalName               *string                         `json:"custom_internal_name"`
-		IsGzipEnabled                    *bool                           `json:"is_gzip_enabled"`
-		IsStripPrefixEnabled             *bool                           `json:"is_stripprefix_enabled"`
-		IsLogDrainEnabled                *bool                           `json:"is_log_drain_enabled"`
-		IsDebugEnabled                   *bool                           `json:"is_debug_enabled"`
-		IsEnvSortingEnabled              *bool                           `json:"is_env_sorting_enabled"`
-		IsPRDeploymentsPublicEnabled     *bool                           `json:"is_pr_deployments_public_enabled"`
-		SkipRebuildIfUnchanged           *bool                           `json:"skip_rebuild_if_unchanged"`
-		GPUDriver                        *string                         `json:"gpu_driver"`
-		GPUDeviceIDs                     *string                         `json:"gpu_device_ids"`
-		GPUOptions                       *string                         `json:"gpu_options"`
-		CustomDockerMaxRestartCount      *int                            `json:"custom_docker_max_restart_count"`
-		PreDeploymentCommandContainer    *string                         `json:"pre_deployment_command_container"`
-		PostDeploymentCommandContainer   *string                         `json:"post_deployment_command_container"`
-		IsSwarmOnlyWorkerNodes           *bool                           `json:"is_swarm_only_worker_nodes"`
-		IsIncludeTimestamps              *bool                           `json:"is_include_timestamps"`
-		LogsLineLimit                    *int                            `json:"logs_line_limit"`
-		SwarmReplicas                    *int                            `json:"swarm_replicas"`
-		SwarmPlacementConstraints        *string                         `json:"swarm_placement_constraints"`
+		Name                              *string                         `json:"name"`
+		Description                       *string                         `json:"description"`
+		FQDN                              *string                         `json:"fqdn"`
+		BuildPack                         *string                         `json:"build_pack"`
+		GitRepository                     *string                         `json:"git_repository"`
+		GitBranch                         *string                         `json:"git_branch"`
+		PortsExposes                      *string                         `json:"ports_exposes"`
+		PortsMappings                     *string                         `json:"ports_mappings"`
+		CustomNetworkAliases              *string                         `json:"custom_network_aliases"`
+		InstallCommand                    *string                         `json:"install_command"`
+		BuildCommand                      *string                         `json:"build_command"`
+		StartCommand                      *string                         `json:"start_command"`
+		PublishDirectory                  *string                         `json:"publish_directory"`
+		CustomNginxConfiguration          *string                         `json:"custom_nginx_configuration"`
+		PreviewURLTemplate                *string                         `json:"preview_url_template"`
+		DockerRegistryImageName           *string                         `json:"docker_registry_image_name"`
+		DockerRegistryImageTag            *string                         `json:"docker_registry_image_tag"`
+		DockerfileLocation                *string                         `json:"dockerfile_location"`
+		Dockerfile                        *string                         `json:"dockerfile"`
+		DockerComposeLocation             *string                         `json:"docker_compose_location"`
+		ComposePrepare                    *bool                           `json:"compose_prepare"`
+		BaseDirectory                     *string                         `json:"base_directory"`
+		DockerComposeCustomBuildCommand   *string                         `json:"docker_compose_custom_build_command"`
+		DockerComposeCustomStartCommand   *string                         `json:"docker_compose_custom_start_command"`
+		CustomDockerRunOptions            *string                         `json:"custom_docker_run_options"`
+		DockerfileTargetBuild             *string                         `json:"dockerfile_target_build"`
+		DockerComposeDomains              map[string]composeServiceDomain `json:"docker_compose_domains"`
+		DestinationID                     *string                         `json:"destination_id"`
+		GitSourceID                       *string                         `json:"git_source_id"`
+		PrivateKeyID                      *string                         `json:"private_key_id"`
+		IsBuildServerEnabled              *bool                           `json:"is_build_server_enabled"`
+		IsForceHTTPS                      *bool                           `json:"is_force_https"`
+		RedirectPermanent                 *bool                           `json:"redirect_permanent"`
+		IsPreviewEnabled                  *bool                           `json:"is_preview_enabled"`
+		IsAutoDeployEnabled               *bool                           `json:"is_auto_deploy_enabled"`
+		IsGitSubmodulesEnabled            *bool                           `json:"is_git_submodules_enabled"`
+		IsPreserveRepositoryEnabled       *bool                           `json:"is_preserve_repository_enabled"`
+		WatchPaths                        *string                         `json:"watch_paths"`
+		PreDeploymentCommand              *string                         `json:"pre_deployment_command"`
+		PostDeploymentCommand             *string                         `json:"post_deployment_command"`
+		CustomLabels                      *string                         `json:"custom_labels"`
+		HTTPBasicAuthUsername             *string                         `json:"http_basic_auth_username"`
+		HTTPBasicAuthPassword             *string                         `json:"http_basic_auth_password"`
+		ClearHTTPBasicAuth                *bool                           `json:"clear_http_basic_auth"`
+		HealthCheckEnabled                *bool                           `json:"health_check_enabled"`
+		HealthCheckPath                   *string                         `json:"health_check_path"`
+		HealthCheckPort                   *int                            `json:"health_check_port"`
+		HealthCheckMethod                 *string                         `json:"health_check_method"`
+		HealthCheckReturnCode             *int                            `json:"health_check_return_code"`
+		HealthCheckInterval               *int                            `json:"health_check_interval"`
+		HealthCheckTimeout                *int                            `json:"health_check_timeout"`
+		HealthCheckRetries                *int                            `json:"health_check_retries"`
+		HealthCheckHost                   *string                         `json:"health_check_host"`
+		HealthCheckScheme                 *string                         `json:"health_check_scheme"`
+		HealthCheckResponseText           *string                         `json:"health_check_response_text"`
+		HealthCheckStartPeriod            *int                            `json:"health_check_start_period"`
+		HealthCheckType                   *string                         `json:"health_check_type"`
+		HealthCheckCommand                *string                         `json:"health_check_command"`
+		LimitsMemory                      *string                         `json:"limits_memory"`
+		LimitsCpus                        *string                         `json:"limits_cpus"`
+		Redirect                          *string                         `json:"redirect"`
+		DockerRegistryID                  *string                         `json:"docker_registry_id"`
+		IsDisableBuildCache               *bool                           `json:"is_disable_build_cache"`
+		IsGitShallowCloneEnabled          *bool                           `json:"is_git_shallow_clone_enabled"`
+		IsGitLFSEnabled                   *bool                           `json:"is_git_lfs_enabled"`
+		IsGPUEnabled                      *bool                           `json:"is_gpu_enabled"`
+		GPUCount                          *int                            `json:"gpu_count"`
+		CustomDockerStopTimeout           *int                            `json:"custom_docker_stop_timeout"`
+		CustomDockerRestartPolicy         *string                         `json:"custom_docker_restart_policy"`
+		IsSPA                             *bool                           `json:"is_spa"`
+		InjectBuildArgsToDockerfile       *bool                           `json:"inject_build_args_to_dockerfile"`
+		UseBuildSecrets                   *bool                           `json:"use_build_secrets"`
+		IncludeSourceCommitInBuild        *bool                           `json:"include_source_commit_in_build"`
+		DockerImagesToKeep                *int                            `json:"docker_images_to_keep"`
+		IsConsistentContainerNameEnabled  *bool                           `json:"is_consistent_container_name_enabled"`
+		CustomInternalName                *string                         `json:"custom_internal_name"`
+		IsGzipEnabled                     *bool                           `json:"is_gzip_enabled"`
+		IsStripPrefixEnabled              *bool                           `json:"is_stripprefix_enabled"`
+		IsLogDrainEnabled                 *bool                           `json:"is_log_drain_enabled"`
+		IsDebugEnabled                    *bool                           `json:"is_debug_enabled"`
+		IsEnvSortingEnabled               *bool                           `json:"is_env_sorting_enabled"`
+		IsPRDeploymentsPublicEnabled      *bool                           `json:"is_pr_deployments_public_enabled"`
+		PreviewCanAccessProductionNetwork *bool                           `json:"preview_can_access_production_network"`
+		SkipRebuildIfUnchanged            *bool                           `json:"skip_rebuild_if_unchanged"`
+		GPUDriver                         *string                         `json:"gpu_driver"`
+		GPUDeviceIDs                      *string                         `json:"gpu_device_ids"`
+		GPUOptions                        *string                         `json:"gpu_options"`
+		CustomDockerMaxRestartCount       *int                            `json:"custom_docker_max_restart_count"`
+		PreDeploymentCommandContainer     *string                         `json:"pre_deployment_command_container"`
+		PostDeploymentCommandContainer    *string                         `json:"post_deployment_command_container"`
+		IsSwarmOnlyWorkerNodes            *bool                           `json:"is_swarm_only_worker_nodes"`
+		IsIncludeTimestamps               *bool                           `json:"is_include_timestamps"`
+		LogsLineLimit                     *int                            `json:"logs_line_limit"`
+		SwarmReplicas                     *int                            `json:"swarm_replicas"`
+		SwarmPlacementConstraints         *string                         `json:"swarm_placement_constraints"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -166,6 +167,15 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "host-impacting deploy commands require admin or owner role")
 			return
 		}
+	}
+	// Granting previews access to the production network is a security
+	// decision (preview code can then reach production databases/services):
+	// only team admins/owners may turn it on. Echoing the current value
+	// (dashboard full-form PATCH) and turning it off stay allowed.
+	if !isTeamAdmin(r) && body.PreviewCanAccessProductionNetwork != nil &&
+		*body.PreviewCanAccessProductionNetwork && !app.PreviewCanAccessProductionNetwork {
+		writeError(w, http.StatusForbidden, "enabling preview access to the production network requires admin or owner role")
+		return
 	}
 	if body.Name != nil {
 		app.Name = *body.Name
@@ -603,43 +613,44 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 		body.IncludeSourceCommitInBuild != nil || body.DockerImagesToKeep != nil ||
 		body.IsConsistentContainerNameEnabled != nil || body.CustomInternalName != nil ||
 		body.IsGzipEnabled != nil || body.IsStripPrefixEnabled != nil || body.IsLogDrainEnabled != nil ||
-		body.IsDebugEnabled != nil || body.IsEnvSortingEnabled != nil || body.IsPRDeploymentsPublicEnabled != nil ||
+		body.IsDebugEnabled != nil || body.IsEnvSortingEnabled != nil || body.IsPRDeploymentsPublicEnabled != nil || body.PreviewCanAccessProductionNetwork != nil ||
 		body.SkipRebuildIfUnchanged != nil || body.GPUDriver != nil || body.GPUDeviceIDs != nil ||
 		body.GPUOptions != nil || body.CustomDockerMaxRestartCount != nil ||
 		body.PreDeploymentCommandContainer != nil || body.PostDeploymentCommandContainer != nil ||
 		body.IsSwarmOnlyWorkerNodes != nil || body.IsIncludeTimestamps != nil || body.LogsLineLimit != nil
 	if advTouched {
 		adv := store.ApplicationAdvancedSettings{
-			IsDisableBuildCache:              app.IsDisableBuildCache,
-			IsGitShallowCloneEnabled:         app.IsGitShallowCloneEnabled,
-			IsGitLFSEnabled:                  app.IsGitLFSEnabled,
-			IsGPUEnabled:                     app.IsGPUEnabled,
-			GPUCount:                         app.GPUCount,
-			CustomDockerStopTimeout:          app.CustomDockerStopTimeout,
-			CustomDockerRestartPolicy:        app.CustomDockerRestartPolicy,
-			IsSPA:                            app.IsSPA,
-			InjectBuildArgsToDockerfile:      app.InjectBuildArgsToDockerfile,
-			UseBuildSecrets:                  app.UseBuildSecrets,
-			IncludeSourceCommitInBuild:       app.IncludeSourceCommitInBuild,
-			DockerImagesToKeep:               app.DockerImagesToKeep,
-			IsConsistentContainerNameEnabled: app.IsConsistentContainerNameEnabled,
-			CustomInternalName:               app.CustomInternalName,
-			IsGzipEnabled:                    app.IsGzipEnabled,
-			IsStripPrefixEnabled:             app.IsStripPrefixEnabled,
-			IsLogDrainEnabled:                app.IsLogDrainEnabled,
-			IsDebugEnabled:                   app.IsDebugEnabled,
-			IsEnvSortingEnabled:              app.IsEnvSortingEnabled,
-			IsPRDeploymentsPublicEnabled:     app.IsPRDeploymentsPublicEnabled,
-			SkipRebuildIfUnchanged:           app.SkipRebuildIfUnchanged,
-			GPUDriver:                        app.GPUDriver,
-			GPUDeviceIDs:                     app.GPUDeviceIDs,
-			GPUOptions:                       app.GPUOptions,
-			CustomDockerMaxRestartCount:      app.CustomDockerMaxRestartCount,
-			PreDeploymentCommandContainer:    app.PreDeploymentCommandContainer,
-			PostDeploymentCommandContainer:   app.PostDeploymentCommandContainer,
-			IsSwarmOnlyWorkerNodes:           app.IsSwarmOnlyWorkerNodes,
-			IsIncludeTimestamps:              app.IsIncludeTimestamps,
-			LogsLineLimit:                    app.LogsLineLimit,
+			IsDisableBuildCache:               app.IsDisableBuildCache,
+			IsGitShallowCloneEnabled:          app.IsGitShallowCloneEnabled,
+			IsGitLFSEnabled:                   app.IsGitLFSEnabled,
+			IsGPUEnabled:                      app.IsGPUEnabled,
+			GPUCount:                          app.GPUCount,
+			CustomDockerStopTimeout:           app.CustomDockerStopTimeout,
+			CustomDockerRestartPolicy:         app.CustomDockerRestartPolicy,
+			IsSPA:                             app.IsSPA,
+			InjectBuildArgsToDockerfile:       app.InjectBuildArgsToDockerfile,
+			UseBuildSecrets:                   app.UseBuildSecrets,
+			IncludeSourceCommitInBuild:        app.IncludeSourceCommitInBuild,
+			DockerImagesToKeep:                app.DockerImagesToKeep,
+			IsConsistentContainerNameEnabled:  app.IsConsistentContainerNameEnabled,
+			CustomInternalName:                app.CustomInternalName,
+			IsGzipEnabled:                     app.IsGzipEnabled,
+			IsStripPrefixEnabled:              app.IsStripPrefixEnabled,
+			IsLogDrainEnabled:                 app.IsLogDrainEnabled,
+			IsDebugEnabled:                    app.IsDebugEnabled,
+			IsEnvSortingEnabled:               app.IsEnvSortingEnabled,
+			IsPRDeploymentsPublicEnabled:      app.IsPRDeploymentsPublicEnabled,
+			PreviewCanAccessProductionNetwork: app.PreviewCanAccessProductionNetwork,
+			SkipRebuildIfUnchanged:            app.SkipRebuildIfUnchanged,
+			GPUDriver:                         app.GPUDriver,
+			GPUDeviceIDs:                      app.GPUDeviceIDs,
+			GPUOptions:                        app.GPUOptions,
+			CustomDockerMaxRestartCount:       app.CustomDockerMaxRestartCount,
+			PreDeploymentCommandContainer:     app.PreDeploymentCommandContainer,
+			PostDeploymentCommandContainer:    app.PostDeploymentCommandContainer,
+			IsSwarmOnlyWorkerNodes:            app.IsSwarmOnlyWorkerNodes,
+			IsIncludeTimestamps:               app.IsIncludeTimestamps,
+			LogsLineLimit:                     app.LogsLineLimit,
 		}
 		if body.IsDisableBuildCache != nil {
 			adv.IsDisableBuildCache = *body.IsDisableBuildCache
@@ -700,6 +711,9 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 		}
 		if body.IsPRDeploymentsPublicEnabled != nil {
 			adv.IsPRDeploymentsPublicEnabled = *body.IsPRDeploymentsPublicEnabled
+		}
+		if body.PreviewCanAccessProductionNetwork != nil {
+			adv.PreviewCanAccessProductionNetwork = *body.PreviewCanAccessProductionNetwork
 		}
 		if body.SkipRebuildIfUnchanged != nil {
 			adv.SkipRebuildIfUnchanged = *body.SkipRebuildIfUnchanged

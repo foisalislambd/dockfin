@@ -26,7 +26,11 @@ func SkipProxyNetworkConnect(name string) bool {
 //     destination network is the proxy's primary network from StartProxy
 //     and persists across reboots, so it needs no reconnect), and
 //   - per-environment internal networks (dockfin-env-<uuid>), which the
-//     proxy must join to route to environment-only exposed containers.
+//     proxy must join to route to environment-only exposed containers, and
+//   - per-preview isolated networks (dockfin-preview-<app-uuid>-pr-<n>),
+//     which the proxy must join to route to preview containers. Only
+//     Traefik-enabled containers trigger either join (script below), so
+//     a preview's non-exposed compose services never pull the proxy in.
 //
 // Compose project default networks and arbitrary tenant networks are NOT
 // joined: the proxy has no business reaching a stack's internal database
@@ -38,7 +42,7 @@ func ProxyReconnectNetwork(name string) bool {
 	if SkipProxyNetworkConnect(n) {
 		return false
 	}
-	return n == "dockfin" || IsEnvironmentNetwork(n)
+	return n == "dockfin" || IsEnvironmentNetwork(n) || IsPreviewNetwork(n)
 }
 
 // proxyReconnectScript is kept as a const so tests can assert the exact
@@ -65,6 +69,13 @@ done | sort -u | while read -r net; do
   case "$net" in
     dockfin) ;;
     dockfin-env-????????-????-????-????-????????????) ;;
+    dockfin-preview-????????-????-????-????-????????????-pr-[0-9]*)
+      # The glob cannot express "digits only" for the PR suffix; reject
+      # anything else (dockfin-preview-<uuid>-pr-evil and friends).
+      pr=${net##*-pr-}
+      case "$pr" in ''|*[!0-9]*|0*) continue ;; esac
+      [ ${#pr} -le 9 ] || continue
+      ;;
     *) continue ;;
   esac
   docker network connect "$net" "$proxy" >/dev/null 2>&1 || true

@@ -11,6 +11,7 @@ import (
 
 	"github.com/dockfin/dockfin/internal/database"
 	"github.com/dockfin/dockfin/internal/deploy"
+	"github.com/dockfin/dockfin/internal/proxy"
 	"github.com/dockfin/dockfin/internal/sshx"
 	"github.com/dockfin/dockfin/internal/store"
 	"github.com/google/uuid"
@@ -449,6 +450,10 @@ func (a *API) cleanupPreviewRemoteChecked(ctx context.Context, client *ssh.Clien
 		return err
 	}
 	_ = runChecked(ctx, client, "docker", "buildx", "rm", deploy.BuilderName(app.TeamID, app.ID, prID))
+	// Remove the preview's isolated network (disconnects the proxy
+	// first). Best-effort: if a container is still attached the network
+	// stays until it is gone; it carries no other tenant's traffic.
+	proxy.RemovePreviewNetwork(client, app.ID.String(), prID)
 	if p.DeleteConfigurations {
 		if err := runChecked(ctx, client, "rm", "-rf", workdir); err != nil {
 			return err
