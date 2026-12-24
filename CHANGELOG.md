@@ -8,6 +8,16 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
+## [2.7.3] - 2026-12-24
+
+### Changed
+
+- **Dashboard redesigned** with a new structure: greeting with a
+  one-line health summary and quick actions, one unified stats strip,
+  a deploy-activity bar, projects and favorites as clean list rows,
+  and a right rail with needs-attention, server usage (CPU/RAM/disk)
+  and recent deployments. Light/dark and mobile layouts included.
+
 ## [2.7.2] - 2026-12-24
 
 ### Fixed
