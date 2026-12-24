@@ -8,6 +8,20 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
+## [2.6.0] - 2026-12-24
+
+### Added
+
+- **Full MCP server.** `POST /mcp` accepts dedicated scoped MCP tokens
+  (`dfmcp_…`, read/write/deploy/destructive/admin scopes, expiry and
+  revocation, shown once) alongside the existing session/API-token
+  `POST /api/v1/mcp`. Tools now cover servers, projects, applications,
+  databases, services, backups, deployments, scheduled tasks,
+  notifications, teams, audit and system; destructive tools require
+  `confirm=true`, calls are rate-limited per token and audited under the
+  `mcp` category. `dockfin mcp` bridges stdio-only MCP clients to the
+  HTTP endpoint. Sidebar **MCP** page manages tokens, shows copyable Claude Code/Cursor config, the tool catalog and recent agent activity. See `docs/MCP.md`.
+
 ## [2.5.2] - 2026-12-19
 
 ### Fixed

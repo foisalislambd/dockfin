@@ -96,6 +96,7 @@ const DestinationsPage = lazyPage(() => import('./pages/NavSurfaces'), 'Destinat
 const TagsPage = lazyPage(() => import('./pages/NavSurfaces'), 'TagsPage')
 const TerminalPickerPage = lazyPage(() => import('./pages/TerminalPage'), 'TerminalPickerPage')
 const AuditLogPage = lazyPage(() => import('./pages/NavSurfaces'), 'AuditLogPage')
+const McpPage = lazyPage(() => import('./pages/Mcp'), 'McpPage')
 
 function RootComponent() {
   return (
@@ -502,6 +503,12 @@ const auditRoute = createRoute({
   component: AuditLogPage,
 })
 
+const mcpRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/mcp',
+  component: McpPage,
+})
+
 const routeTree = rootRoute.addChildren([
   indexRoute,
   loginRoute,
@@ -556,6 +563,7 @@ const routeTree = rootRoute.addChildren([
     tagsRoute,
     terminalRoute,
     auditRoute,
+    mcpRoute,
   ]),
 ])
 

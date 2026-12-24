@@ -10,7 +10,24 @@ import (
 	"strings"
 )
 
-const ProtocolVersion = "2024-11-05"
+// ProtocolVersion is the newest MCP revision this server speaks.
+const ProtocolVersion = "2025-06-18"
+
+// SupportedProtocolVersions lists every revision initialize will negotiate,
+// newest first.
+var SupportedProtocolVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+
+// NegotiateProtocolVersion echoes the client's version when supported and
+// otherwise answers with the newest supported revision, per the MCP
+// lifecycle spec (the client then decides whether to proceed).
+func NegotiateProtocolVersion(requested string) string {
+	for _, v := range SupportedProtocolVersions {
+		if requested == v {
+			return v
+		}
+	}
+	return ProtocolVersion
+}
 
 // Request is a JSON-RPC 2.0 request. ID is kept raw so notifications
 // (no id) and both string/number ids round-trip unchanged.
@@ -130,7 +147,7 @@ func Tools() []Tool {
 // notifications (requests without an id), which must not be answered.
 func Handle(ctx context.Context, b Backend, req Request, serverName, serverVersion string) *Response {
 	notification := len(req.ID) == 0
-	if notification && req.Method != "notifications/initialized" {
+	if notification && !strings.HasPrefix(req.Method, "notifications/") {
 		// A notification has no id and must never trigger a tool call
 		// (deploy/stop) or any other side effect.
 		return nil
@@ -153,10 +170,17 @@ func Handle(ctx context.Context, b Backend, req Request, serverName, serverVersi
 
 	switch req.Method {
 	case "initialize":
+		var params struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if len(req.Params) > 0 {
+			_ = json.Unmarshal(req.Params, &params)
+		}
 		return reply(map[string]any{
-			"protocolVersion": ProtocolVersion,
-			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"protocolVersion": NegotiateProtocolVersion(params.ProtocolVersion),
+			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": serverName, "version": serverVersion},
+			"instructions":    "Dockfin PaaS tools, scoped to one team. Destructive tools require confirm=true.",
 		}, nil)
 	case "ping":
 		return reply(map[string]any{}, nil)
@@ -182,7 +206,9 @@ func Handle(ctx context.Context, b Backend, req Request, serverName, serverVersi
 		if mErr != nil {
 			return reply(nil, &RPCError{Code: CodeInternal, Message: "encode result"})
 		}
-		return reply(toolContent(string(payload), false), nil)
+		out := toolContent(string(payload), false)
+		out["structuredContent"] = result
+		return reply(out, nil)
 	default:
 		return reply(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method " + req.Method})
 	}

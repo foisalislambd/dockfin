@@ -15,6 +15,7 @@ DELETE /api/v1/git-sources/{sourceID} admin
 DELETE /api/v1/gitlab/system-hooks/{hookID} admin
 DELETE /api/v1/image-scans/ignores/{vulnID} admin
 DELETE /api/v1/integration-tokens/{tokenID} admin
+DELETE /api/v1/mcp-tokens/{id} session
 DELETE /api/v1/private-keys/{keyID} admin
 DELETE /api/v1/projects/{projectID} session
 DELETE /api/v1/projects/{projectID}/environments/{envID} session
@@ -31,6 +32,7 @@ DELETE /api/v1/tags/{tagID} admin
 DELETE /api/v1/tags/{tagID}/attach session
 DELETE /api/v1/team/invitations/{inviteID} admin
 DELETE /api/v1/team/members/{userID} admin
+DELETE /mcp public
 GET / public
 GET /api/docs public
 GET /api/v1/api-tokens/ session
@@ -103,6 +105,9 @@ GET /api/v1/invitations/preview public
 GET /api/v1/jobs session
 GET /api/v1/jobs/{jobID} session
 GET /api/v1/mcp session
+GET /api/v1/mcp-tokens session
+GET /api/v1/mcp/activity session
+GET /api/v1/mcp/tools session
 GET /api/v1/notifications admin
 GET /api/v1/openapi.json public
 GET /api/v1/overview session
@@ -169,6 +174,7 @@ GET /api/v1/webhooks/deploy/services/{serviceID} public
 GET /api/v1/webhooks/github/app/callback public
 GET /api/v1/webhooks/github/app/manifest public
 GET /health public
+GET /mcp public
 GET /metrics public
 GET /openapi.json public
 GET /ready public
@@ -268,6 +274,7 @@ POST /api/v1/integration-tokens/{tokenID}/keys admin
 POST /api/v1/integration-tokens/{tokenID}/validate admin
 POST /api/v1/jobs/{jobID}/cancel session
 POST /api/v1/mcp session
+POST /api/v1/mcp-tokens session
 POST /api/v1/notifications/{channel}/test admin
 POST /api/v1/private-keys/ admin
 POST /api/v1/private-keys/cleanup-unused admin
@@ -329,6 +336,7 @@ POST /api/v1/webhooks/deploy/services/{serviceID} public
 POST /api/v1/webhooks/git/{appID} public
 POST /api/v1/webhooks/github/app/events public
 POST /api/v1/webhooks/gitlab/system public
+POST /mcp public
 PUT /api/v1/applications/{appID}/additional-destinations session
 PUT /api/v1/applications/{appID}/files/content session
 PUT /api/v1/applications/{appID}/maintenance session

@@ -51,6 +51,11 @@ func main() {
 	switch cmd {
 	case "version":
 		fmt.Println("dockfin", version.Version)
+	case "mcp":
+		// Stdio bridge to the MCP HTTP endpoint (see mcp_bridge.go).
+		if err := runMCPBridge(); err != nil {
+			fatal(err)
+		}
 	case "migrate":
 		if err := runMigrate(); err != nil {
 			fatal(err)
@@ -83,6 +88,8 @@ Usage:
   dockfin serve     Start API + embedded workers
   dockfin worker    Alias of serve (workers are not a separate process)
   dockfin updater   Run the auto-update helper (holds docker.sock; panel-only API)
+  dockfin mcp       Stdio MCP bridge to DOCKFIN_MCP_URL (default http://127.0.0.1:8000/mcp)
+                    using the dfmcp_ token in DOCKFIN_MCP_TOKEN (required)
   dockfin version   Print version
 `)
 }

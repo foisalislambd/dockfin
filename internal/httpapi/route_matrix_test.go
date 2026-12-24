@@ -545,4 +545,9 @@ var publicRoutes = map[string]bool{
 	"GET /api/v1/webhooks/deploy/services/{serviceID}":  true,
 	"POST /api/v1/webhooks/deploy/services/{serviceID}": true,
 	"GET /api/v1/invitations/preview":                   true,
+	// Root MCP endpoint: own dfmcp_ token auth + instance-setting gate,
+	// no session/team middleware (classified public like webhooks).
+	"POST /mcp":   true,
+	"GET /mcp":    true,
+	"DELETE /mcp": true,
 }

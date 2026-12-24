@@ -1,6 +1,7 @@
 import type { LucideIcon } from 'lucide-react'
 import {
   Bell,
+  Bot,
   Box,
   ClipboardList,
   FolderKanban,
@@ -107,6 +108,7 @@ export const navGroups: NavGroup[] = [
       { name: 'Audit', href: '/audit', icon: ClipboardList },
       { name: 'Notifications', href: '/notifications', icon: Bell },
       { name: 'Keys & Tokens', href: '/security', icon: KeyRound },
+      { name: 'MCP', href: '/mcp', icon: Bot },
       { name: 'Tags', href: '/tags', icon: Tags },
       { name: 'Settings', href: '/settings', icon: Settings },
     ],

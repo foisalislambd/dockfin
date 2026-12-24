@@ -2,16 +2,12 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 
-	"github.com/dockfin/dockfin/internal/mcp"
 	"github.com/dockfin/dockfin/internal/redact"
 	"github.com/dockfin/dockfin/internal/sshdial"
 	"github.com/dockfin/dockfin/internal/sshx"
 	"github.com/dockfin/dockfin/internal/store"
-	"github.com/dockfin/dockfin/internal/version"
 	"github.com/dockfin/dockfin/internal/worker"
 	"github.com/google/uuid"
 )
@@ -19,11 +15,29 @@ import (
 // mcpMaxItems bounds list results so an agent cannot pull an unbounded dump.
 const mcpMaxItems = 100
 
-// mcpBackend adapts the store to mcp.Backend for one authenticated team.
+// mcpBackend is the authenticated context one MCP request runs under:
+// the team it is bound to, the user it acts as, and the scopes it was
+// granted. Tool handlers receive it and must scope every store call to
+// teamID (and honour project ACLs via scope/allowResource) — the central
+// dispatch enforces scope/confirm/rate-limit/audit, not tenancy.
 type mcpBackend struct {
 	api    *API
 	teamID uuid.UUID
 	userID uuid.UUID
+
+	// scopes granted to this request (MCP token scopes, or scopes mapped
+	// from a session / REST API token on /api/v1/mcp).
+	scopes []string
+	// tokenID is the mcp_tokens row id when authenticated by MCP token,
+	// uuid.Nil for session/API-token auth.
+	tokenID uuid.UUID
+	// instanceAdmin is re-checked at auth time; admin scope is stripped
+	// when false.
+	instanceAdmin bool
+	// role is the user's current team role (owner/admin/member).
+	role string
+	// userEmail is carried for audit rows only.
+	userEmail string
 }
 
 func (b *mcpBackend) ListServers(ctx context.Context) (any, error) {
@@ -134,10 +148,6 @@ func (b *mcpBackend) GetApplication(ctx context.Context, id string) (any, error)
 }
 
 func (b *mcpBackend) DeployApplication(ctx context.Context, id string, forceRebuild bool) (any, error) {
-	// Cookie sessions skip ability checks; API tokens must have deploy/write.
-	if abilities, ok := ctx.Value(ctxAPIAbilities).([]string); ok && !apiTokenCanDeploy(abilities) {
-		return nil, fmt.Errorf("insufficient API token abilities for deploy")
-	}
 	appID, err := uuid.Parse(id)
 	if err != nil {
 		return nil, fmt.Errorf("invalid application id")
@@ -181,9 +191,6 @@ func (b *mcpBackend) DeployApplication(ctx context.Context, id string, forceRebu
 }
 
 func (b *mcpBackend) StopApplication(ctx context.Context, id string) (any, error) {
-	if abilities, ok := ctx.Value(ctxAPIAbilities).([]string); ok && !apiTokenCanDeploy(abilities) {
-		return nil, fmt.Errorf("insufficient API token abilities for stop")
-	}
 	appID, err := uuid.Parse(id)
 	if err != nil {
 		return nil, fmt.Errorf("invalid application id")
@@ -244,9 +251,6 @@ func (b *mcpBackend) ListServices(ctx context.Context) (any, error) {
 }
 
 func (b *mcpBackend) DeployService(ctx context.Context, id string) (any, error) {
-	if abilities, ok := ctx.Value(ctxAPIAbilities).([]string); ok && !apiTokenCanDeploy(abilities) {
-		return nil, fmt.Errorf("insufficient API token abilities for deploy")
-	}
 	svcID, err := uuid.Parse(id)
 	if err != nil {
 		return nil, fmt.Errorf("invalid service id")
@@ -319,88 +323,3 @@ func (b *mcpBackend) ListDatabases(ctx context.Context, environmentID string) (a
 	}
 	return map[string]any{"databases": out, "count": len(out)}, nil
 }
-
-// mcpEnabled gates the endpoint on the instance setting.
-func (a *API) mcpEnabled(ctx context.Context) bool {
-	st, err := a.Store.GetInstanceSettings(ctx)
-	return err == nil && st.IsMCPServerEnabled
-}
-
-// handleMCPProbe answers GET /api/v1/mcp with server metadata (useful for clients
-// that check availability before opening a session).
-func (a *API) handleMCPProbe(w http.ResponseWriter, r *http.Request) {
-	if !a.mcpEnabled(r.Context()) {
-		writeError(w, http.StatusNotFound, "MCP server is disabled")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"name":             "dockfin",
-		"version":          version.Version,
-		"protocol_version": mcp.ProtocolVersion,
-		"transport":        "http",
-		"tools":            mcp.Tools(),
-	})
-}
-
-func (a *API) handleMCP(w http.ResponseWriter, r *http.Request) {
-	if !a.mcpEnabled(r.Context()) {
-		writeError(w, http.StatusNotFound, "MCP server is disabled")
-		return
-	}
-	// MCP clients speak plain JSON-RPC; unknown fields must not be rejected.
-	defer r.Body.Close()
-	var raw json.RawMessage
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&raw); err != nil {
-		writeJSON(w, http.StatusOK, mcp.Response{
-			JSONRPC: "2.0",
-			Error:   &mcp.RPCError{Code: mcp.CodeParse, Message: "invalid JSON"},
-		})
-		return
-	}
-	userID := uuid.Nil
-	if user := currentUser(r); user != nil {
-		userID = user.ID
-	}
-	backend := &mcpBackend{api: a, teamID: currentTeamID(r), userID: userID}
-
-	// Batch request.
-	if len(raw) > 0 && raw[0] == '[' {
-		var reqs []mcp.Request
-		if err := json.Unmarshal(raw, &reqs); err != nil || len(reqs) > 20 {
-			writeJSON(w, http.StatusOK, mcp.Response{
-				JSONRPC: "2.0",
-				Error:   &mcp.RPCError{Code: mcp.CodeInvalidRequest, Message: "invalid batch"},
-			})
-			return
-		}
-		var out []mcp.Response
-		for _, req := range reqs {
-			if resp := mcp.Handle(r.Context(), backend, req, "dockfin", version.Version); resp != nil {
-				out = append(out, *resp)
-			}
-		}
-		if len(out) == 0 {
-			w.WriteHeader(http.StatusAccepted)
-			return
-		}
-		writeJSON(w, http.StatusOK, out)
-		return
-	}
-
-	var req mcp.Request
-	if err := json.Unmarshal(raw, &req); err != nil {
-		writeJSON(w, http.StatusOK, mcp.Response{
-			JSONRPC: "2.0",
-			Error:   &mcp.RPCError{Code: mcp.CodeInvalidRequest, Message: "invalid request"},
-		})
-		return
-	}
-	resp := mcp.Handle(r.Context(), backend, req, "dockfin", version.Version)
-	if resp == nil {
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-var _ mcp.Backend = (*mcpBackend)(nil)
