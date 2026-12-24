@@ -34,14 +34,14 @@
 Dockfin is a central control plane. The browser talks to a Go API; the API keeps desired state in PostgreSQL and runs builds and lifecycle actions on your servers over SSH. There is no long-lived deploy agent on the target machine. One production image serves both the API and the dashboard.
 
 <p align="center">
-  <img src="docs/screenshots/demo.gif" alt="Dockfin dashboard: sign in, projects, an application, servers, and the service catalog" width="960" />
+  <img src="docs/screenshots/demo.gif" alt="Dockfin demo: install, sign in, dashboard, deploy, domains, env import, catalog, MCP and panel HTTPS" width="960" />
 </p>
 
 <p align="center">
-  <a href="docs/screenshots/demo.mp4">Watch the MP4</a> (about 41 seconds)
+  <a href="docs/screenshots/demo.mp4">Watch the MP4</a> (about 90 seconds)
 </p>
 
-The clip is a local dashboard: sign in, the fleet pulse, a project with an application, database, and service, a server, and the one-click catalog filtered to Grafana. The host in that session was registered but not reachable, so resources stay in the default `exited` state until a deploy can reach Docker.
+The clip is a real v2.7.6 panel: the one-command install with HTTPS on the server IP, sign-in, the dashboard, a project with a running application, database, and service, a live redeploy with streaming logs, domains, `.env` import, the one-click catalog, the MCP page for AI agents, and panel HTTPS with self-update in Settings.
 
 ## Features
 
@@ -93,13 +93,25 @@ Projects are the unit you deploy into. Each one starts with a production environ
 A project environment lists the application, database, and service that belong to it.
 
 <p align="center">
-  <img src="docs/screenshots/environment.png" alt="Harbor production environment with web, app-db, and n8n" width="900" />
+  <img src="docs/screenshots/environment.png" alt="Demo Shop production environment with demo-web, demo-postgres, and demo-dashy" width="900" />
 </p>
 
-Application detail covers domains, Git source, deploy, logs, terminal, and backups. This one has not been deployed yet.
+Application detail covers domains, Git source, deploy, logs, terminal, and backups. This one is running.
 
 <p align="center">
   <img src="docs/screenshots/application.png" alt="Application overview for a Dockerfile app" width="900" />
+</p>
+
+Domains get automatic HTTPS, per application and per compose service.
+
+<p align="center">
+  <img src="docs/screenshots/application-domains.png" alt="Application domains with automatic HTTPS" width="900" />
+</p>
+
+Import a whole `.env` file in one paste, with build-time marking for frontend variables.
+
+<p align="center">
+  <img src="docs/screenshots/env-import.png" alt="Import .env dialog" width="900" />
 </p>
 
 Database configuration shows the engine and image, public port, TLS, and storage. The same page has tabs for backups, logs, a terminal, files, and metrics.
@@ -111,7 +123,7 @@ Database configuration shows the engine and image, public port, TLS, and storage
 Servers are SSH targets. Proxy type is Traefik, Caddy, or none.
 
 <p align="center">
-  <img src="docs/screenshots/servers.png" alt="Servers list with edge-1" width="900" />
+  <img src="docs/screenshots/servers.png" alt="Servers list with the local server" width="900" />
 </p>
 
 New services pick from the Compose catalog. The page reports how many templates are loaded.
@@ -123,13 +135,31 @@ New services pick from the Compose catalog. The page reports how many templates 
 A service created from a template keeps the prepared Compose units, domains, and environment variables.
 
 <p align="center">
-  <img src="docs/screenshots/service.png" alt="n8n service overview with two compose units" width="900" />
+  <img src="docs/screenshots/service.png" alt="Dashy service overview, running with its own domain" width="900" />
+</p>
+
+The MCP page issues scoped tokens so an AI agent (Claude Code, Cursor) can control the panel — read, write, deploy, destructive, or admin, every call audited.
+
+<p align="center">
+  <img src="docs/screenshots/mcp.png" alt="MCP page with endpoint, scoped token creation, and token list" width="900" />
 </p>
 
 Instance settings live under Settings: public URL, proxy images, backups, email, OAuth, and scheduled jobs.
 
 <p align="center">
   <img src="docs/screenshots/settings.png" alt="Instance settings, general tab" width="900" />
+</p>
+
+Settings → Updates shows the updater helper, one-click update, and panel HTTPS: a Let's Encrypt certificate for the server IP itself, auto-renewed, no domain needed.
+
+<p align="center">
+  <img src="docs/screenshots/settings-updates.png" alt="Settings updates tab with updater helper and panel HTTPS active" width="900" />
+</p>
+
+Dark mode follows your system, or toggle it in the top bar.
+
+<p align="center">
+  <img src="docs/screenshots/dashboard-dark.png" alt="Dockfin dashboard in dark mode" width="900" />
 </p>
 
 ## Tech stack
