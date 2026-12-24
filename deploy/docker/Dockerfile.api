@@ -28,7 +28,7 @@ RUN GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath \
   -ldflags="-s -w -X github.com/dockfin/dockfin/internal/version.Version=${VERSION}" \
   -o /out/dockfin ./cmd/dockfin
 
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # git + openssh: compose auto-detect / local git operations inside the API container
 # docker-cli + compose: used ONLY by the dockfin-updater service (same
 # image, `dockfin updater`), the sole container with docker.sock mounted;
