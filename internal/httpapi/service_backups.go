@@ -49,6 +49,16 @@ func (a *API) handleRunServiceBackup(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	requested, err := parseManualBackupBody(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	destinations, err := a.manualBackupDestinations(r.Context(), teamID, "service", id, requested)
+	if err != nil {
+		writeBackupDestinationErr(w, err)
+		return
+	}
 	serverID, _, err := a.resolveServiceTarget(r.Context(), teamID, svc)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -72,33 +82,21 @@ func (a *API) handleRunServiceBackup(w http.ResponseWriter, r *http.Request) {
 			_ = a.Store.FinishBackupExecution(context.Background(), exec.ID, "failed", 0, "interrupted")
 		}
 	}()
-	hostDir := "/data/dockfin/services/" + id.String()
-	paths := backup.FilterExistingPaths(client, []string{hostDir})
-	if len(paths) == 0 {
-		_ = a.Store.FinishBackupExecution(r.Context(), exec.ID, "failed", 0, "no service files found on server")
-		done = true
-		writeError(w, http.StatusBadRequest, "no service files found on server — deploy first")
-		return
-	}
-	if err := backup.TarHostPaths(client, path, paths); err != nil {
+	// Host dir + every named Docker volume of the compose project.
+	if _, err := createServiceVolumeBackup(client, svc, path); err != nil {
 		_ = a.Store.FinishBackupExecution(r.Context(), exec.ID, "failed", 0, err.Error())
 		done = true
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	size := backup.FileSize(client, path)
-	if err := a.Store.FinishBackupExecution(r.Context(), exec.ID, "finished", size, ""); err != nil {
+	out, err := a.finishManualBackup(r.Context(), client, teamID, exec, path, destinations)
+	if err != nil {
 		mapStoreErr(w, err)
 		done = true
 		return
 	}
 	done = true
 	_ = backup.EnforceServiceBackupRetention(client, id.String(), 14)
-	out, err := a.Store.GetBackupExecution(r.Context(), teamID, exec.ID)
-	if err != nil {
-		mapStoreErr(w, err)
-		return
-	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -109,8 +107,9 @@ func (a *API) handleRestoreServiceBackup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		ExecutionID string `json:"execution_id"`
-		Filename    string `json:"filename"`
+		ExecutionID  string `json:"execution_id"`
+		Filename     string `json:"filename"`
+		TargetVolume string `json:"target_volume"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -163,9 +162,13 @@ func (a *API) handleRestoreServiceBackup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	path := backup.ServiceVolumeArchivePath(id.String(), filename)
-	if err := backup.UntarHostPaths(client, path); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	info, err := a.restoreServiceVolumeArchive(r.Context(), client, svc, path, body.TargetVolume)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "restored", "filename": filename})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "restored", "filename": filename,
+		"kind": string(info.Kind), "volumes": info.Volumes, "host_paths": info.HostPaths,
+	})
 }

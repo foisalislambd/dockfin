@@ -8,26 +8,27 @@ import (
 	"github.com/dockfin/dockfin/internal/store"
 )
 
-// PublishedServiceDomains is the host list Traefik should serve.
-// Custom domains replace magic domains on the same router, because a mixed
-// list disables Let's Encrypt. Magic hosts are used only when no custom host exists.
-// Order is oldest first so the first saved domain stays the primary host.
+// PublishedServiceDomains is the host list the proxy should serve.
+// Custom domains replace magic domains on the same unit's router, because
+// a mixed list disables Let's Encrypt; a magic host on a different unit
+// still publishes (per-unit routers keep the classes apart). Order is
+// oldest first so the first saved domain stays the primary host.
 func PublishedServiceDomains(domains []store.ServiceDomain) []store.ServiceDomain {
-	custom := make([]store.ServiceDomain, 0, len(domains))
-	magic := make([]store.ServiceDomain, 0, len(domains))
+	customUnits := map[string]bool{}
+	for _, d := range domains {
+		if strings.TrimSpace(d.Host) != "" && !proxy.IsMagicDomainHost(d.Host) {
+			customUnits[strings.TrimSpace(d.UnitName)] = true
+		}
+	}
+	var chosen []store.ServiceDomain
 	for _, d := range domains {
 		if strings.TrimSpace(d.Host) == "" {
 			continue
 		}
-		if proxy.IsMagicDomainHost(d.Host) {
-			magic = append(magic, d)
+		if proxy.IsMagicDomainHost(d.Host) && customUnits[strings.TrimSpace(d.UnitName)] {
 			continue
 		}
-		custom = append(custom, d)
-	}
-	chosen := custom
-	if len(chosen) == 0 {
-		chosen = magic
+		chosen = append(chosen, d)
 	}
 	sort.SliceStable(chosen, func(i, j int) bool {
 		return chosen[i].CreatedAt.Before(chosen[j].CreatedAt)

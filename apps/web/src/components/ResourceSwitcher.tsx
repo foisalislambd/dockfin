@@ -110,7 +110,7 @@ export function ResourceSwitcher({
         <span className="sr-only">Switch {kind}</span>
       </button>
       {open && (
-        <div className="absolute left-0 z-30 mt-1 w-64 rounded-lg border border-gray-200 bg-white p-2 shadow-lg dark:border-gray-800 dark:bg-gray-950">
+        <div className="absolute left-0 z-30 mt-1 w-64 rounded-lg border border-gray-200 bg-white p-2 shadow-sm dark:border-gray-800 dark:bg-gray-950">
           <input
             autoFocus
             value={q}

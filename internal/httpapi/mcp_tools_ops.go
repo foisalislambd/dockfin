@@ -707,6 +707,7 @@ func opsDeployTemplate(ctx context.Context, b *mcpBackend, args map[string]any) 
 		}
 	}
 	if srv, err := b.api.resolveServerForDomain(ctx, b.teamID, svc.ServerID, svc.DestinationID); err == nil {
+		opts.ProxyType = srv.ProxyType
 		svc.ID = uuid.New()
 		if svc.FQDN == "" {
 			svc.FQDN = proxy.NormalizeDomains(generateResourceFQDN(svc.Name, svc.ID, srv))
@@ -910,9 +911,14 @@ func opsCreateBackup(ctx context.Context, b *mcpBackend, args map[string]any) (a
 	if err := opsRequireManage(ctx, b, kind, id); err != nil {
 		return nil, err
 	}
-	finish := func(exec *store.BackupExecution, size int64) (any, error) {
+	finish := func(exec *store.BackupExecution, size int64, client *ssh.Client, path string) (any, error) {
 		if err := b.api.Store.FinishBackupExecution(ctx, exec.ID, "finished", size, ""); err != nil {
 			return nil, err
+		}
+		// Manual backups replicate to the resource's scheduled S3
+		// destinations, like the REST manual-backup handlers.
+		if dests, derr := b.api.manualBackupDestinations(ctx, b.teamID, exec.ResourceType, exec.ResourceID, nil); derr == nil {
+			b.api.replicateBackupToS3(ctx, client, b.teamID, exec.ID, path, backupObjectKey(exec.ResourceType, exec.ResourceID, exec.Filename), dests)
 		}
 		out, err := b.api.Store.GetBackupExecution(ctx, b.teamID, exec.ID)
 		if err != nil {
@@ -950,7 +956,7 @@ func opsCreateBackup(ctx context.Context, b *mcpBackend, args map[string]any) (a
 		}
 		size := backup.FileSize(client, path)
 		_ = backup.EnforceRemoteRetention(client, db.Engine, id.String(), 14)
-		return finish(exec, size)
+		return finish(exec, size, client, path)
 	case "service":
 		svc, err := b.api.Store.GetService(ctx, b.teamID, id)
 		if err != nil {
@@ -970,16 +976,11 @@ func opsCreateBackup(ctx context.Context, b *mcpBackend, args map[string]any) (a
 		if err != nil {
 			return nil, err
 		}
-		paths := backup.FilterExistingPaths(client, []string{"/data/dockfin/services/" + id.String()})
-		if len(paths) == 0 {
-			return fail(exec, fmt.Errorf("no service files found on server — deploy first"))
-		}
-		if err := backup.TarHostPaths(client, path, paths); err != nil {
+		if _, err := createServiceVolumeBackup(client, svc, path); err != nil {
 			return fail(exec, err)
 		}
-		size := backup.FileSize(client, path)
 		_ = backup.EnforceServiceBackupRetention(client, id.String(), 14)
-		return finish(exec, size)
+		return finish(exec, backup.FileSize(client, path), client, path)
 	default: // application
 		app, err := b.api.Store.GetApplication(ctx, b.teamID, id)
 		if err != nil {
@@ -1002,14 +1003,10 @@ func opsCreateBackup(ctx context.Context, b *mcpBackend, args map[string]any) (a
 		if err != nil {
 			return nil, err
 		}
-		paths := backup.FilterExistingPaths(client, []string{"/data/dockfin/applications/" + id.String() + "/volumes"})
-		if len(paths) == 0 {
-			return fail(exec, fmt.Errorf("no volume paths found on server — deploy first or add volumes"))
-		}
-		if err := backup.TarHostPaths(client, path, paths); err != nil {
+		if _, err := createAppVolumeBackup(client, app, path); err != nil {
 			return fail(exec, err)
 		}
-		return finish(exec, backup.FileSize(client, path))
+		return finish(exec, backup.FileSize(client, path), client, path)
 	}
 }
 
@@ -1096,7 +1093,7 @@ func opsRestoreBackup(ctx context.Context, b *mcpBackend, args map[string]any) (
 		if err != nil {
 			return nil, err
 		}
-		if err := backup.UntarHostPaths(client, backup.ServiceVolumeArchivePath(id.String(), filename)); err != nil {
+		if _, err := b.api.restoreServiceVolumeArchive(ctx, client, svc, backup.ServiceVolumeArchivePath(id.String(), filename), argStr(args, "target_volume")); err != nil {
 			return nil, fmt.Errorf("%s", redact.Secrets(err.Error()))
 		}
 	case "application":
@@ -1115,7 +1112,7 @@ func opsRestoreBackup(ctx context.Context, b *mcpBackend, args map[string]any) (
 		if err != nil {
 			return nil, err
 		}
-		if err := backup.UntarHostPaths(client, backup.AppVolumeArchivePath(id.String(), filename)); err != nil {
+		if _, err := b.api.restoreAppVolumeArchive(ctx, client, app, backup.AppVolumeArchivePath(id.String(), filename), argStr(args, "target_volume")); err != nil {
 			return nil, fmt.Errorf("%s", redact.Secrets(err.Error()))
 		}
 	default:
@@ -1560,7 +1557,7 @@ func opsMaskNotificationConfig(channel, cfgJSON string) map[string]any {
 				strings.Contains(lk, "secret"), strings.Contains(lk, "api_key"),
 				strings.Contains(lk, "user_key"), strings.Contains(lk, "webhook"),
 				strings.Contains(lk, "credential"), strings.Contains(lk, "auth"),
-				lk == "url", lk == "recipients", lk == "chat_id", lk == "channel_id",
+				lk == "url", lk == "server_url", lk == "recipients", lk == "chat_id", lk == "channel_id",
 				lk == "guild_id", lk == "phone", lk == "device", lk == "topic",
 				lk == "from", lk == "to", lk == "host", lk == "smtp_host",
 				strings.Contains(lk, "username"), strings.Contains(lk, "from_address"):

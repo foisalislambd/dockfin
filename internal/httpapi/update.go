@@ -298,6 +298,10 @@ func (a *API) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
 		app.DockerfileTargetBuild = *body.DockerfileTargetBuild
 	}
 	if body.DockerComposeDomains != nil {
+		if msg := validateComposeDomains(body.DockerComposeDomains); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
+			return
+		}
 		b, err := json.Marshal(body.DockerComposeDomains)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid docker_compose_domains")

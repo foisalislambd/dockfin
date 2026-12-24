@@ -36,8 +36,62 @@ func (d *Dispatcher) Send(ctx context.Context, teamID uuid.UUID, event Event) {
 		if err != nil || cfgJSON == "" {
 			cfgJSON = "{}"
 		}
-		_ = d.sendChannel(ctx, teamID, n.Channel, cfgJSON, event)
+		d.sendAndRecord(ctx, teamID, n.Channel, cfgJSON, event)
 	}
+}
+
+// SendToChannels delivers to the named enabled channels only (alert-rule
+// routing). An empty list means every enabled channel. The per-channel
+// event matrix is bypassed: the alert rule itself is the routing decision,
+// so a rule pointing at a channel must not be silently dropped because the
+// channel's event selection predates alert events. Every attempt is
+// recorded in the delivery history.
+func (d *Dispatcher) SendToChannels(ctx context.Context, teamID uuid.UUID, channels []string, event Event) {
+	if d == nil || d.Store == nil {
+		return
+	}
+	event.TeamID = teamID.String()
+	if !event.Critical {
+		event.Critical = IsCritical(event.Type)
+	}
+	settings, err := d.Store.ListEnabledNotifications(ctx, teamID)
+	if err != nil {
+		return
+	}
+	want := map[string]bool{}
+	for _, c := range channels {
+		want[strings.ToLower(strings.TrimSpace(c))] = true
+	}
+	for _, n := range settings {
+		if len(want) > 0 && !want[n.Channel] {
+			continue
+		}
+		cfgJSON, err := d.Store.Box.DecryptString(n.ConfigEnc)
+		if err != nil || cfgJSON == "" {
+			cfgJSON = "{}"
+		}
+		d.sendAndRecord(ctx, teamID, n.Channel, cfgJSON, event)
+	}
+}
+
+// sendAndRecord sends on one channel and appends a delivery-history row
+// (title + status + sanitized error only; never config or message body).
+func (d *Dispatcher) sendAndRecord(ctx context.Context, teamID uuid.UUID, channel, cfgJSON string, event Event) {
+	err := d.sendChannel(ctx, teamID, channel, cfgJSON, event)
+	row := store.NotificationDelivery{
+		TeamID: teamID, Channel: channel, EventType: event.Type,
+		Title: event.Title, Status: "sent",
+	}
+	if err != nil {
+		row.Status = "failed"
+		row.Error = err.Error()
+	}
+	if event.AlertRuleID != "" {
+		if id, perr := uuid.Parse(event.AlertRuleID); perr == nil {
+			row.AlertRuleID = &id
+		}
+	}
+	_ = d.Store.InsertNotificationDelivery(ctx, row)
 }
 
 func (d *Dispatcher) SendChannel(ctx context.Context, teamID uuid.UUID, channel, cfgJSON string, event Event) error {
@@ -45,7 +99,19 @@ func (d *Dispatcher) SendChannel(ctx context.Context, teamID uuid.UUID, channel,
 	if !event.Critical {
 		event.Critical = IsCritical(event.Type)
 	}
-	return d.sendChannel(ctx, teamID, channel, cfgJSON, event)
+	err := d.sendChannel(ctx, teamID, channel, cfgJSON, event)
+	if d != nil && d.Store != nil {
+		row := store.NotificationDelivery{
+			TeamID: teamID, Channel: channel, EventType: event.Type,
+			Title: event.Title, Status: "sent",
+		}
+		if err != nil {
+			row.Status = "failed"
+			row.Error = err.Error()
+		}
+		_ = d.Store.InsertNotificationDelivery(ctx, row)
+	}
+	return err
 }
 
 func (d *Dispatcher) sendChannel(ctx context.Context, teamID uuid.UUID, channel, cfgJSON string, event Event) error {
@@ -75,6 +141,14 @@ func (d *Dispatcher) sendChannel(ctx context.Context, teamID uuid.UUID, channel,
 		var cfg PushoverConfig
 		_ = json.Unmarshal([]byte(cfgJSON), &cfg)
 		return SendPushover(ctx, cfg, event)
+	case "gotify":
+		var cfg GotifyConfig
+		_ = json.Unmarshal([]byte(cfgJSON), &cfg)
+		return SendGotify(ctx, cfg, event, policy)
+	case "ntfy":
+		var cfg NtfyConfig
+		_ = json.Unmarshal([]byte(cfgJSON), &cfg)
+		return SendNtfy(ctx, cfg, event, policy)
 	case "email":
 		var cfg EmailConfig
 		_ = json.Unmarshal([]byte(cfgJSON), &cfg)

@@ -6,7 +6,7 @@
 # port: 3000
 services:
   codimd:
-    image: nabo.codimd.dev/hackmdio/hackmd:2.6.1
+    image: nabo.codimd.dev/hackmdio/hackmd:2.7.0
     environment:
       - SERVICE_URL_CODIMD
       - CMD_DOMAIN=${SERVICE_FQDN_CODIMD}

@@ -11,6 +11,7 @@ import {
   logoForServiceType,
 } from '../components/ServiceLogo'
 import { DeployFreezeNotice } from '../components/DeployFreezeNotice'
+import { FavoriteStar } from '../components/FavoriteStar'
 import { useToast } from '../components/Toast'
 import { useCatalogWindow } from '../hooks/use-catalog-window'
 import { api, LAST_ENV_KEY, type Tag } from '../lib/api'
@@ -89,11 +90,14 @@ function ResourceCard({
             </span>
           </div>
         </div>
-        <span
-          className={`mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${statusDotClass(row.status)}`}
-          title={row.status}
-          aria-label={row.status}
-        />
+        <span className="flex shrink-0 items-center gap-1">
+          <span
+            className={`h-2.5 w-2.5 rounded-full ${statusDotClass(row.status)}`}
+            title={row.status}
+            aria-label={row.status}
+          />
+          <FavoriteStar resourceType={row.kind} resourceId={row.id} name={row.name} />
+        </span>
       </div>
       <div className="truncate text-xs text-gray-500 dark:text-gray-400">{row.subtitle}</div>
       <div className="flex flex-wrap items-center gap-1.5">

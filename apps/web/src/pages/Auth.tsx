@@ -28,7 +28,7 @@ function BrandPanel({ className = '' }: { className?: string }) {
         <BrandLogo
           variant="wordmark"
           forceTheme="dark"
-          className="mx-auto h-40 w-auto max-w-[280px] rounded-2xl drop-shadow-lg sm:h-48 sm:max-w-[320px]"
+          className="mx-auto h-40 w-auto max-w-[280px] rounded-2xl drop-shadow-sm sm:h-48 sm:max-w-[320px]"
         />
         <h2 className="sr-only">{brand.name}</h2>
         <p className="mt-6 text-sm leading-relaxed text-brand-100/90 sm:text-base">{brand.loginDescription}</p>

@@ -58,6 +58,16 @@ func (a *API) handleRunApplicationBackup(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "application has no destination")
 		return
 	}
+	requested, err := parseManualBackupBody(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	destinations, err := a.manualBackupDestinations(r.Context(), teamID, "application", id, requested)
+	if err != nil {
+		writeBackupDestinationErr(w, err)
+		return
+	}
 	client, err := a.dialDestination(r, *app.DestinationID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -70,25 +80,19 @@ func (a *API) handleRunApplicationBackup(w http.ResponseWriter, r *http.Request)
 		mapStoreErr(w, err)
 		return
 	}
-	// Never tar arbitrary host paths from volume records: only this
-	// application's own volume root may be archived.
-	paths := []string{"/data/dockfin/applications/" + id.String() + "/volumes"}
-	paths = backup.FilterExistingPaths(client, paths)
-	if len(paths) == 0 {
-		_ = a.Store.FinishBackupExecution(r.Context(), exec.ID, "failed", 0, "no volume paths found on server")
-		writeError(w, http.StatusBadRequest, "no volume paths found on server — deploy first or add volumes")
-		return
-	}
-	if err := backup.TarHostPaths(client, path, paths); err != nil {
+	// Host volume root (never arbitrary paths from volume records)
+	// plus every named Docker volume of the compose project.
+	if _, err := createAppVolumeBackup(client, app, path); err != nil {
 		_ = a.Store.FinishBackupExecution(r.Context(), exec.ID, "failed", 0, err.Error())
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	size := backup.FileSize(client, path)
-	_ = a.Store.FinishBackupExecution(r.Context(), exec.ID, "finished", size, "")
-	exec.Status = "finished"
-	exec.SizeBytes = size
-	writeJSON(w, http.StatusOK, exec)
+	out, err := a.finishManualBackup(r.Context(), client, teamID, exec, path, destinations)
+	if err != nil {
+		mapStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (a *API) handleListAdditionalDestinations(w http.ResponseWriter, r *http.Request) {

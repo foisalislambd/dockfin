@@ -424,6 +424,16 @@ func (a *API) handleRunDatabaseBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "manual backup does not support engine "+db.Engine)
 		return
 	}
+	requested, err := parseManualBackupBody(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	destinations, err := a.manualBackupDestinations(r.Context(), teamID, "database", id, requested)
+	if err != nil {
+		writeBackupDestinationErr(w, err)
+		return
+	}
 	client, password, err := a.openDatabaseSSH(r, db)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -453,19 +463,14 @@ func (a *API) handleRunDatabaseBackup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	size := backup.FileSize(client, path)
-	if err := a.Store.FinishBackupExecution(r.Context(), exec.ID, "finished", size, ""); err != nil {
+	out, err := a.finishManualBackup(r.Context(), client, teamID, exec, path, destinations)
+	if err != nil {
 		mapStoreErr(w, err)
 		done = true
 		return
 	}
 	done = true
 	_ = backup.EnforceRemoteRetention(client, db.Engine, id.String(), 14)
-	out, err := a.Store.GetBackupExecution(r.Context(), teamID, exec.ID)
-	if err != nil {
-		mapStoreErr(w, err)
-		return
-	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -543,41 +548,22 @@ func (a *API) handleRestoreDatabaseBackup(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]string{"status": "restored", "filename": filename})
 }
 
+// handleImportDatabaseBackup accepts a dump upload. Preferred form is
+// multipart/form-data (file part + restore/confirm fields), streamed
+// to the server in bounded memory with a 2 GiB cap. The legacy JSON
+// {filename, content_base64, restore} form still works for small
+// dumps (64 MiB, memory-bound). Either way the dump format is
+// validated against the engine before anything is restored, the file
+// is encrypted at rest when configured, and an import never clobbers
+// an existing backup file.
 func (a *API) handleImportDatabaseBackup(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "dbID"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
-	var body struct {
-		Filename      string `json:"filename"`
-		ContentBase64 string `json:"content_base64"`
-		Restore       *bool  `json:"restore"`
-	}
-	if err := decodeJSON(r, &body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	if body.ContentBase64 == "" {
-		writeError(w, http.StatusBadRequest, "content_base64 required")
-		return
-	}
-	data, err := base64.StdEncoding.DecodeString(body.ContentBase64)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid base64 content")
-		return
-	}
-	if len(data) == 0 {
-		writeError(w, http.StatusBadRequest, "uploaded file is empty")
-		return
-	}
-	// JSON+base64 import is memory-bound on the API; keep a practical ceiling.
-	const maxImportBytes = 64 << 20 // 64 MiB
-	if len(data) > maxImportBytes {
-		writeError(w, http.StatusBadRequest, "uploaded file too large (max 64 MiB via import; use restore from an existing dump for larger files)")
-		return
-	}
 	teamID := currentTeamID(r)
+	// Authz before consuming any upload body.
 	if err := a.requireManageAccess(r, "database", id); err != nil {
 		mapStoreErr(w, err)
 		return
@@ -591,18 +577,6 @@ func (a *API) handleImportDatabaseBackup(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "import does not support engine "+db.Engine)
 		return
 	}
-	restore := true
-	if body.Restore != nil {
-		restore = *body.Restore
-	}
-	filename := strings.TrimSpace(body.Filename)
-	if filename == "" {
-		filename = backup.DefaultFilename(db.Engine, id.String())
-	}
-	if !safeBackupFilename(filename) {
-		writeError(w, http.StatusBadRequest, "invalid filename")
-		return
-	}
 	client, password, err := a.openDatabaseSSH(r, db)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -612,26 +586,110 @@ func (a *API) handleImportDatabaseBackup(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	dumpPath := backup.DumpPath(filename)
-	if err := sshx.WriteFile(client, dumpPath, data); err != nil {
+
+	var storedName, dumpPath string
+	var size int64
+	restore := true
+	if isMultipart(r) {
+		var stored string
+		// tar.gz engines get full archive-entry validation while streaming.
+		validateTar := func(leaf string) bool {
+			lower := strings.ToLower(leaf)
+			return strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz")
+		}
+		upload, destPath, uerr := receiveMultipartUpload(r, client, func(leaf string) (string, error) {
+			stored = uniqueImportFilename(leaf)
+			if !safeBackupFilename(stored) {
+				return "", fmt.Errorf("invalid filename")
+			}
+			return backup.DumpPath(stored), nil
+		}, validateTar)
+		if uerr != nil {
+			writeError(w, http.StatusBadRequest, uerr.Error())
+			return
+		}
+		storedName, dumpPath = stored, destPath
+		restore = upload.boolField("restore", true)
+		if ferr := backup.ValidateDumpFormat(db.Engine, upload.Filename, upload.Head); ferr != nil {
+			removeRemotePath(client, dumpPath)
+			writeError(w, http.StatusBadRequest, ferr.Error())
+			return
+		}
+	} else {
+		var body struct {
+			Filename      string `json:"filename"`
+			ContentBase64 string `json:"content_base64"`
+			Restore       *bool  `json:"restore"`
+			Confirm       bool   `json:"confirm"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid json (or send multipart/form-data with a file part)")
+			return
+		}
+		if body.ContentBase64 == "" {
+			writeError(w, http.StatusBadRequest, "content_base64 required")
+			return
+		}
+		data, derr := base64.StdEncoding.DecodeString(body.ContentBase64)
+		if derr != nil {
+			writeError(w, http.StatusBadRequest, "invalid base64 content")
+			return
+		}
+		if len(data) == 0 {
+			writeError(w, http.StatusBadRequest, "uploaded file is empty")
+			return
+		}
+		const maxImportBytes = 64 << 20 // 64 MiB via JSON+base64; multipart streams up to 2 GiB
+		if len(data) > maxImportBytes {
+			writeError(w, http.StatusBadRequest, "uploaded file too large for JSON import (max 64 MiB); use multipart/form-data upload (max 2 GiB)")
+			return
+		}
+		if body.Restore != nil {
+			restore = *body.Restore
+		}
+		leaf := sanitiseUploadFilename(body.Filename)
+		if leaf == "" {
+			leaf = backup.DefaultFilename(db.Engine, id.String())
+		}
+		head := data
+		if len(head) > 64<<10 {
+			head = head[:64<<10]
+		}
+		if ferr := backup.ValidateDumpFormat(db.Engine, leaf, head); ferr != nil {
+			writeError(w, http.StatusBadRequest, ferr.Error())
+			return
+		}
+		storedName = uniqueImportFilename(leaf)
+		dumpPath = backup.DumpPath(storedName)
+		if err := sshx.WriteFilePrivate(client, dumpPath, data); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	if err := backup.EncryptRemoteBackup(client, dumpPath, "database"); err != nil {
+		removeRemotePath(client, dumpPath)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	exec, err := a.Store.CreateBackupExecution(r.Context(), teamID, "database", id, filename)
+	size = backup.FileSize(client, dumpPath)
+	exec, err := a.Store.CreateBackupExecution(r.Context(), teamID, "database", id, storedName)
 	if err != nil {
+		removeRemotePath(client, dumpPath)
 		mapStoreErr(w, err)
 		return
 	}
-	if err := a.Store.FinishBackupExecution(r.Context(), exec.ID, "finished", int64(len(data)), ""); err != nil {
+	if err := a.Store.FinishBackupExecution(r.Context(), exec.ID, "finished", size, ""); err != nil {
 		mapStoreErr(w, err)
 		return
 	}
-	resp := map[string]any{"status": "imported", "filename": filename, "size_bytes": len(data)}
+	resp := map[string]any{"status": "imported", "filename": storedName, "size_bytes": size, "execution_id": exec.ID}
 	if restore {
 		container := database.ContainerName(id.String())
-		restoreErr := backup.RestoreDatabase(client, db.Engine, container, password, dumpPath)
-		if restoreErr != nil {
-			writeError(w, http.StatusInternalServerError, restoreErr.Error())
+		if restoreErr := backup.RestoreDatabase(client, db.Engine, container, password, dumpPath); restoreErr != nil {
+			resp["status"] = "imported_restore_failed"
+			resp["error"] = restoreErr.Error()
+			writeJSON(w, http.StatusBadRequest, resp)
 			return
 		}
 		resp["status"] = "imported_and_restored"

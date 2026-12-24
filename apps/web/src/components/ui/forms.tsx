@@ -79,7 +79,7 @@ export function InfoHint({ text }: { text: string }) {
       {open ? (
         <span
           role="tooltip"
-          className="absolute top-full left-0 z-40 mt-1.5 w-64 rounded-lg border border-gray-200 bg-white p-2.5 text-xs leading-relaxed text-gray-600 shadow-lg dark:border-gray-700 dark:bg-gray-950 dark:text-gray-300"
+          className="absolute top-full left-0 z-40 mt-1.5 w-64 rounded-lg border border-gray-200 bg-white p-2.5 text-xs leading-relaxed text-gray-600 shadow-sm dark:border-gray-700 dark:bg-gray-950 dark:text-gray-300"
         >
           {text}
         </span>
@@ -247,7 +247,7 @@ export function FormSearchSelect(props: {
           }}
         />
         {open && (
-          <div className="absolute z-30 mt-1 w-full overflow-hidden rounded-md border border-gray-200 bg-white shadow-lg dark:border-gray-700 dark:bg-gray-950">
+          <div className="absolute z-30 mt-1 w-full overflow-hidden rounded-md border border-gray-200 bg-white shadow-sm dark:border-gray-700 dark:bg-gray-950">
             <div className="border-b border-gray-100 p-2 dark:border-gray-800">
               <input
                 autoFocus

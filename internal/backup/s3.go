@@ -107,3 +107,55 @@ func RedactS3Message(msg string) string {
 	}
 	return msg
 }
+
+// s3DownloadCmd builds the mc command that copies an object back onto
+// the remote host. Validation mirrors s3UploadCmd: the destination must
+// stay under the backup root and the object key must not traverse.
+func s3DownloadCmd(objectKey, remotePath string, c S3Creds) (string, error) {
+	// Reuse the upload validation by building its command first; the
+	// checks (bucket, key, endpoint, path) are identical.
+	if _, err := s3UploadCmd(remotePath, objectKey, c); err != nil {
+		return "", err
+	}
+	rel := strings.TrimPrefix(remotePath, "/data/dockfin/backups/")
+	dir := filepathDir(remotePath)
+	endpoint := strings.TrimRight(strings.TrimSpace(c.Endpoint), "/")
+	scheme := "https"
+	rest := endpoint
+	lower := strings.ToLower(endpoint)
+	if strings.HasPrefix(lower, "http://") {
+		scheme = "http"
+		rest = endpoint[len("http://"):]
+	} else if strings.HasPrefix(lower, "https://") {
+		rest = endpoint[len("https://"):]
+	}
+	mcHost := fmt.Sprintf("%s://%s:%s@%s", scheme, url.PathEscape(c.AccessKey), url.PathEscape(c.SecretKey), rest)
+	// Download to a temp name in the same directory and rename, so a
+	// failed/partial download never clobbers a good local backup and
+	// the restored file is 0600 from the moment it lands.
+	tmpRel := rel + ".s3-dl-tmp"
+	return fmt.Sprintf(
+		`umask 077 && mkdir -p %s && rm -f %s && docker run --rm -v /data/dockfin/backups:/backups -e MC_HOST_dockfin=%s minio/mc:RELEASE.2024-11-17T19-35-25Z cp dockfin/%s/%s /backups/%s && chmod 600 %s && mv -f %s %s`,
+		shellQuote(dir), shellQuote(remotePath+".s3-dl-tmp"), shellQuote(mcHost), shellQuote(c.Bucket), shellQuote(strings.TrimPrefix(objectKey, "/")),
+		shellQuote(tmpRel), shellQuote(remotePath+".s3-dl-tmp"), shellQuote(remotePath+".s3-dl-tmp"), shellQuote(remotePath),
+	), nil
+}
+
+// DownloadRemoteFromS3 copies a backup object from S3 onto the remote
+// host at remotePath (under /data/dockfin/backups). The downloaded
+// file is whatever was uploaded — normally Dockfin-encrypted; the
+// restore paths decrypt and authenticate it before use.
+func DownloadRemoteFromS3(client *ssh.Client, objectKey, remotePath string, c S3Creds) error {
+	if client == nil {
+		return fmt.Errorf("ssh client is nil")
+	}
+	cmd, err := s3DownloadCmd(objectKey, remotePath, c)
+	if err != nil {
+		return err
+	}
+	if _, errOut, err := sshx.Run(client, cmd); err != nil {
+		remoteRemove(client, remotePath+".s3-dl-tmp")
+		return fmt.Errorf("s3 download: %v %s", err, RedactS3Message(errOut))
+	}
+	return nil
+}

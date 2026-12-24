@@ -333,33 +333,37 @@ export function AuditLogPage() {
         </div>
       ) : null}
       {!logs.isLoading && !logs.error && (
-        <div className="panel-card overflow-x-auto" tabIndex={0} aria-label="Audit log">
-          <table className="panel-table min-w-[40rem]">
+        <div className="panel-card overflow-hidden" aria-label="Audit log">
+          <table className="panel-table">
             <thead>
               <tr>
-                <th>When</th>
-                <th>Who</th>
+                <th className="hidden sm:table-cell">When</th>
+                <th className="hidden md:table-cell">Who</th>
                 <th>What</th>
-                <th>Resource</th>
-                <th>Status</th>
+                <th className="hidden lg:table-cell">Resource</th>
+                <th className="hidden md:table-cell">Status</th>
               </tr>
             </thead>
             <tbody>
               {rows.map((row) => (
                 <tr key={row.id}>
-                  <td className="whitespace-nowrap text-xs text-gray-500">
+                  <td className="hidden whitespace-nowrap text-xs text-gray-500 sm:table-cell">
                     {row.created_at ? new Date(row.created_at).toLocaleString() : '—'}
                   </td>
-                  <td className="text-sm">{row.actor_email || row.user_email || '—'}</td>
+                  <td className="hidden text-sm md:table-cell">{row.actor_email || row.user_email || '—'}</td>
                   <td className="text-sm">
                     <div>{row.summary || `${row.method} ${row.action}`}</div>
                     <div className="font-mono text-[11px] text-gray-500">{row.category || row.action}</div>
+                    <div className="text-[11px] text-gray-500 sm:hidden">
+                      {row.created_at ? new Date(row.created_at).toLocaleString() : ''}
+                      {row.actor_email || row.user_email ? ` · ${row.actor_email || row.user_email}` : ''}
+                    </div>
                   </td>
-                  <td className="font-mono text-xs">
+                  <td className="hidden font-mono text-xs lg:table-cell">
                     {row.resource_type}
                     {row.resource_id ? ` ${row.resource_id.slice(0, 8)}` : ''}
                   </td>
-                  <td className="text-xs">{row.status_code || '—'}</td>
+                  <td className="hidden text-xs md:table-cell">{row.status_code || '—'}</td>
                 </tr>
               ))}
               {!rows.length && (
@@ -380,6 +384,7 @@ export function AuditLogPage() {
                 type="button"
                 className="rounded-md border border-gray-200 px-2 py-1 disabled:opacity-40 dark:border-gray-700"
                 disabled={offset === 0}
+                title={offset === 0 ? 'Already on the first page' : undefined}
                 onClick={() => setOffset((n) => Math.max(0, n - limit))}
               >
                 Previous
@@ -388,6 +393,7 @@ export function AuditLogPage() {
                 type="button"
                 className="rounded-md border border-gray-200 px-2 py-1 disabled:opacity-40 dark:border-gray-700"
                 disabled={offset + limit >= total}
+                title={offset + limit >= total ? 'No more audit entries' : undefined}
                 onClick={() => setOffset((n) => n + limit)}
               >
                 Next

@@ -45,10 +45,30 @@ function base(over: Partial<Parameters<typeof buildGlobalSearchHits>[0]> = {}) {
 }
 
 describe('buildGlobalSearchHits', () => {
-  it('empty query returns every page and nothing else', () => {
+  it('empty query returns actions then every page', () => {
     const hits = base({ query: '' })
-    assert.equal(hits.length, 5)
-    assert.ok(hits.every((h) => h.group === 'Pages'))
+    assert.equal(hits.filter((h) => h.group === 'Pages').length, 5)
+    assert.ok(hits.some((h) => h.group === 'Actions' && h.name === 'New application'))
+    assert.ok(!hits.some((h) => h.group === 'Applications'))
+  })
+
+  it('empty query puts favorites and recents first', () => {
+    const hits = base({
+      query: '',
+      favorites: [
+        { resource_type: 'application', resource_id: 'a1', name: 'api', project_id: 'p1', environment_id: 'e1' },
+      ],
+      recents: [
+        { id: 'project:p1', group: 'Projects', name: 'foisal', target: { kind: 'project', projectId: 'p1' } },
+      ],
+    })
+    assert.equal(hits[0].group, 'Favorites')
+    assert.equal(hits[1].group, 'Recent')
+  })
+
+  it('finds actions by query', () => {
+    const hits = base({ query: 'new database' })
+    assert.ok(hits.some((h) => h.group === 'Actions' && h.name === 'New database'))
   })
 
   it('does not treat "/" as a match for every page', () => {

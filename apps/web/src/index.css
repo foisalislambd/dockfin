@@ -31,9 +31,9 @@ svg.lucide {
   --color-gray-50: #f9fafb;
   --color-gray-100: #f2f4f7;
   --color-gray-200: #e4e7ec;
-  /* ZenPanel admin.css: every `border` utility and card edge is 2px of gray-200. */
-  --default-border-width: 2px;
-  --panel-border-width: 2px;
+  /* Owner standard: every `border` utility and card edge is 1px of gray-200. */
+  --default-border-width: 1px;
+  --panel-border-width: 1px;
   --panel-border: #e4e7ec;
   --color-gray-300: #d0d5dd;
   --color-gray-400: #98a2b3;

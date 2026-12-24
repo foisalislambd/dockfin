@@ -50,7 +50,7 @@ export function LinksMenu({ links, className = '' }: { links: ResourceLink[]; cl
       {open && (
         <div
           role="menu"
-          className="absolute right-0 z-40 mt-1.5 min-w-[16rem] max-w-[min(24rem,90vw)] overflow-hidden rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-gray-700 dark:bg-gray-900"
+          className="absolute right-0 z-40 mt-1.5 min-w-[16rem] max-w-[min(24rem,90vw)] overflow-hidden rounded-lg border border-gray-200 bg-white py-1 shadow-sm dark:border-gray-700 dark:bg-gray-900"
         >
           {items.length === 0 ? (
             <div className="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">No links available</div>

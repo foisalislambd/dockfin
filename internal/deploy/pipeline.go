@@ -2078,8 +2078,24 @@ func (p *Pipeline) adaptComposeForDockfin(ctx context.Context, client *ssh.Clien
 	if req.Destination != nil {
 		opts.Network = req.Destination.Network
 	}
-	// All stack services join the environment network; only the
-	// proxy-facing service also joins shared (see services.PrepareCompose).
+	if req.Server != nil {
+		opts.ProxyType = req.Server.ProxyType
+	}
+	// Per-unit domains route each host to its own compose unit/port.
+	// Preview deploys keep the single preview FQDN — production unit
+	// domains must never land on a PR stack.
+	if req.PullRequestID == 0 {
+		domains := services.ParseComposeDomainsJSON(req.App.DockerComposeDomains)
+		routes := services.ComposeDomainRoutes(domains, req.App.Redirect, req.App.RedirectPermanent, req.App.IsForceHTTPS)
+		if len(routes) > 0 {
+			opts.Routes = services.AppendUncoveredHosts(routes, domainList)
+			for _, r := range opts.Routes {
+				p.log("prepare", fmt.Sprintf("Route %s → %s:%s", strings.Join(r.Hosts, ","), r.Unit, r.Port))
+			}
+		}
+	}
+	// All stack services join the environment network; only routed units
+	// also join shared (see services.PrepareCompose).
 	// The network itself is ensured in Run / fan-out before compose up.
 	opts.InternalNetwork = appEnvironmentNetwork(req.App)
 	if p.Store != nil {

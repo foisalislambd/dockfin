@@ -49,7 +49,7 @@ type mcpTool struct {
 // mcpAllTools is the full registry: apps first, then ops, deduplicated by
 // name with the first definition winning.
 func mcpAllTools() []mcpTool {
-	return mcpDedupeTools(append(mcpToolsApps(), mcpToolsOps()...))
+	return mcpDedupeTools(append(append(mcpToolsApps(), mcpToolsOps()...), mcpToolsEnv()...))
 }
 
 func mcpDedupeTools(tools []mcpTool) []mcpTool {

@@ -10,7 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-var notificationChannels = []string{"email", "discord", "telegram", "slack", "pushover", "webhook"}
+var notificationChannels = []string{"email", "discord", "telegram", "slack", "pushover", "webhook", "gotify", "ntfy"}
 
 type notificationDTO struct {
 	ID      string          `json:"id,omitempty"`
@@ -226,7 +226,7 @@ func validNotificationChannel(ch string) bool {
 }
 
 func notificationSecretKeys(channel string) []string {
-	keys := []string{"smtp_password", "resend_api_key", "bot_token", "api_token", "user_key"}
+	keys := []string{"smtp_password", "resend_api_key", "bot_token", "api_token", "user_key", "token", "password"}
 	// webhook_url is password-masked in the UI for Discord/Slack; keep previous if blanked.
 	if channel == "discord" || channel == "slack" {
 		keys = append(keys, "webhook_url")
@@ -277,6 +277,10 @@ func defaultNotificationConfig(channel string) string {
 		return `{"user_key":"","api_token":""}`
 	case "webhook":
 		return `{"url":"","headers":{}}`
+	case "gotify":
+		return `{"server_url":"","token":"","priority":0}`
+	case "ntfy":
+		return `{"server_url":"https://ntfy.sh","topic":"","token":"","username":"","password":"","priority":""}`
 	default:
 		return `{}`
 	}
@@ -313,6 +317,21 @@ func validateNotificationConfig(channel string, cfg json.RawMessage) error {
 		_ = json.Unmarshal(cfg, &c)
 		if strings.TrimSpace(c.URL) == "" {
 			return errStr("Webhook URL is required.")
+		}
+	case "gotify":
+		var c notify.GotifyConfig
+		_ = json.Unmarshal(cfg, &c)
+		if strings.TrimSpace(c.ServerURL) == "" || strings.TrimSpace(c.Token) == "" {
+			return errStr("Gotify server URL and application token are required.")
+		}
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.ServerURL)), "http") {
+			return errStr("Gotify server URL must start with http:// or https://.")
+		}
+	case "ntfy":
+		var c notify.NtfyConfig
+		_ = json.Unmarshal(cfg, &c)
+		if strings.TrimSpace(c.Topic) == "" {
+			return errStr("ntfy topic is required.")
 		}
 	case "email":
 		var c notify.EmailConfig

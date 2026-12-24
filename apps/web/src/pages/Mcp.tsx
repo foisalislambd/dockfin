@@ -351,7 +351,7 @@ export function McpPage() {
 
       <section aria-label="MCP tokens">
         <h2 className="mb-3 text-sm font-semibold text-gray-900 dark:text-white">Tokens</h2>
-        <div className="panel-card overflow-x-auto">
+        <div className="panel-card overflow-hidden">
           {tokens.isLoading ? (
             <TableSkeleton rows={3} cols={4} />
           ) : tokens.isError ? (
@@ -359,14 +359,14 @@ export function McpPage() {
               Could not load MCP tokens.
             </p>
           ) : (
-            <table className="w-full min-w-[640px] text-left text-sm">
+            <table className="w-full text-left text-sm">
               <thead className="bg-gray-50 text-xs text-gray-500 dark:bg-white/5 dark:text-gray-400">
                 <tr>
                   <th className="px-3 py-2 font-medium">Name</th>
                   <th className="px-3 py-2 font-medium">Scopes</th>
-                  <th className="px-3 py-2 font-medium">Created</th>
-                  <th className="px-3 py-2 font-medium">Last used</th>
-                  <th className="px-3 py-2 font-medium">Expires</th>
+                  <th className="hidden px-3 py-2 font-medium lg:table-cell">Created</th>
+                  <th className="hidden px-3 py-2 font-medium lg:table-cell">Last used</th>
+                  <th className="hidden px-3 py-2 font-medium lg:table-cell">Expires</th>
                   <th className="px-3 py-2 font-medium">Status</th>
                   <th className="px-3 py-2 font-medium">
                     <span className="sr-only">Actions</span>
@@ -380,6 +380,9 @@ export function McpPage() {
                     <tr key={t.id} className="border-t border-gray-200 dark:border-gray-800">
                       <td className="px-3 py-2.5 font-medium text-gray-900 dark:text-white">
                         {t.name}
+                        <div className="text-xs font-normal text-gray-500 lg:hidden">
+                          Expires {fmtDate(t.expires_at)}
+                        </div>
                       </td>
                       <td className="px-3 py-2.5">
                         <span className="flex flex-wrap gap-1">
@@ -388,13 +391,13 @@ export function McpPage() {
                           ))}
                         </span>
                       </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap text-gray-500 dark:text-gray-400">
+                      <td className="hidden px-3 py-2.5 whitespace-nowrap text-gray-500 lg:table-cell dark:text-gray-400">
                         {fmtDate(t.created_at)}
                       </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap text-gray-500 dark:text-gray-400">
+                      <td className="hidden px-3 py-2.5 whitespace-nowrap text-gray-500 lg:table-cell dark:text-gray-400">
                         {t.last_used_at ? fmtDate(t.last_used_at) : 'Never'}
                       </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap text-gray-500 dark:text-gray-400">
+                      <td className="hidden px-3 py-2.5 whitespace-nowrap text-gray-500 lg:table-cell dark:text-gray-400">
                         {fmtDate(t.expires_at)}
                       </td>
                       <td className="px-3 py-2.5">
@@ -414,6 +417,7 @@ export function McpPage() {
                             type="button"
                             className="text-sm font-medium text-error-600 hover:underline disabled:opacity-50 dark:text-error-400"
                             disabled={revoke.isPending}
+                            title={revoke.isPending ? 'Revoking…' : undefined}
                             onClick={() => {
                               void confirm({
                                 title: 'Revoke MCP token',

@@ -348,6 +348,8 @@ func (a *API) Router() http.Handler {
 				r.Get("/{appID}/backups", a.handleListApplicationBackups)
 				r.Post("/{appID}/backups", a.handleRunApplicationBackup)
 				r.Post("/{appID}/backups/restore", a.handleRestoreApplicationBackup)
+				r.Post("/{appID}/backups/import", a.handleImportApplicationBackup)
+				r.Post("/{appID}/backups/restore-from-s3", a.handleRestoreApplicationBackupFromS3)
 				r.Post("/{appID}/clone", a.handleCloneApplication)
 				r.Post("/{appID}/stop-cleanup", a.handleStopAndCleanupApplication)
 				r.Get("/{appID}/images", a.handleListServerImages)
@@ -381,6 +383,8 @@ func (a *API) Router() http.Handler {
 			r.Route("/env-vars", func(r chi.Router) {
 				r.Get("/", a.handleListEnvVars)
 				r.Post("/", a.handleUpsertEnvVar)
+				r.Post("/import", a.handleImportEnvVars)
+				r.Get("/export", a.handleExportEnvVars)
 				r.Get("/{varID}/value", a.handleRevealEnvVar)
 				r.Post("/{varID}/lock", a.handleLockEnvVar)
 				r.Delete("/{varID}", a.handleDeleteEnvVar)
@@ -388,6 +392,8 @@ func (a *API) Router() http.Handler {
 			r.Route("/shared-env-vars", func(r chi.Router) {
 				r.Get("/", a.handleListSharedEnv)
 				r.Post("/", a.handleUpsertSharedEnv)
+				r.Post("/import", a.handleImportSharedEnvVars)
+				r.Get("/export", a.handleExportSharedEnvVars)
 				r.Get("/{varID}/value", a.handleRevealSharedEnvVar)
 			})
 
@@ -415,6 +421,7 @@ func (a *API) Router() http.Handler {
 				r.Post("/{dbID}/backups", a.handleRunDatabaseBackup)
 				r.Post("/{dbID}/backups/restore", a.handleRestoreDatabaseBackup)
 				r.Post("/{dbID}/backups/import", a.handleImportDatabaseBackup)
+				r.Post("/{dbID}/backups/restore-from-s3", a.handleRestoreDatabaseBackupFromS3)
 				r.Post("/{dbID}/flush-cache", a.handleFlushDatabaseCache)
 				r.Get("/{dbID}/files", a.handleListContainerFiles)
 				r.Get("/{dbID}/files/content", a.handleReadContainerFile)
@@ -442,6 +449,8 @@ func (a *API) Router() http.Handler {
 				r.Get("/{serviceID}/backups", a.handleListServiceBackups)
 				r.Post("/{serviceID}/backups", a.handleRunServiceBackup)
 				r.Post("/{serviceID}/backups/restore", a.handleRestoreServiceBackup)
+				r.Post("/{serviceID}/backups/import", a.handleImportServiceBackup)
+				r.Post("/{serviceID}/backups/restore-from-s3", a.handleRestoreServiceBackupFromS3)
 				r.Get("/{serviceID}/domains", a.handleListServiceDomains)
 				r.Post("/{serviceID}/domains", a.handleCreateServiceDomain)
 				r.Patch("/{serviceID}/domains/{domainID}", a.handlePatchServiceDomain)
@@ -490,6 +499,15 @@ func (a *API) Router() http.Handler {
 			r.Get("/notifications", a.handleListNotifications)
 			r.Put("/notifications/{channel}", a.handleUpsertNotification)
 			r.Post("/notifications/{channel}/test", a.handleTestNotification)
+			r.Get("/notifications/deliveries", a.handleListNotificationDeliveries)
+
+			r.Get("/favorites", a.handleListFavorites)
+			r.Post("/favorites/toggle", a.handleToggleFavorite)
+
+			r.Get("/alert-rules", a.handleListAlertRules)
+			r.Post("/alert-rules", a.handleCreateAlertRule)
+			r.Put("/alert-rules/{ruleID}", a.handleUpdateAlertRule)
+			r.Delete("/alert-rules/{ruleID}", a.handleDeleteAlertRule)
 
 			r.Post("/settings/detect-public-ip", a.handleDetectPublicIP)
 			r.Get("/settings", a.handleGetInstanceSettings)

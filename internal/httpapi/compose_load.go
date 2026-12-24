@@ -17,8 +17,31 @@ import (
 	"github.com/google/uuid"
 )
 
-type composeServiceDomain struct {
-	Domain string `json:"domain"`
+// composeServiceDomain is one unit's docker_compose_domains entry:
+// {domain, port?, redirect?, noindex?, force_https?}; legacy {domain}
+// and bare-string values still parse.
+type composeServiceDomain = services.ComposeDomainEntry
+
+// proxyTypeForDestination resolves the destination server's proxy type so
+// stored prepared compose matches deploy-time label generation.
+func (a *API) proxyTypeForDestination(ctx context.Context, teamID uuid.UUID, dest *store.Destination) string {
+	if dest == nil {
+		return ""
+	}
+	if srv, err := a.Store.GetServer(ctx, teamID, dest.ServerID); err == nil {
+		return srv.ProxyType
+	}
+	return ""
+}
+
+// appUnitRoutes builds per-unit routes for an application, appending any
+// aggregate FQDN hosts not covered by the per-unit map to the primary.
+func appUnitRoutes(app *store.Application, domains map[string]composeServiceDomain) []services.UnitRoute {
+	routes := services.ComposeDomainRoutes(domains, app.Redirect, app.RedirectPermanent, app.IsForceHTTPS)
+	if len(routes) == 0 {
+		return nil
+	}
+	return services.AppendUncoveredHosts(routes, app.FQDN)
 }
 
 // handleLoadComposeForApp clones the app repo, reads the compose file, optionally
@@ -189,7 +212,8 @@ func (a *API) loadApplicationCompose(r *http.Request, teamID uuid.UUID, app *sto
 				continue
 			}
 			if d := domains[u.Name]; strings.TrimSpace(d.Domain) == "" && !assigned {
-				domains[u.Name] = composeServiceDomain{Domain: app.FQDN}
+				d.Domain = app.FQDN
+				domains[u.Name] = d
 				assigned = true
 			}
 		}
@@ -218,9 +242,11 @@ func (a *API) loadApplicationCompose(r *http.Request, teamID uuid.UUID, app *sto
 		// including the per-environment internal network.
 		InternalNetwork: environmentNetworkName(app.EnvironmentID),
 	}
+	opts.Routes = appUnitRoutes(app, domains)
 	if app.DestinationID != nil {
 		if dest, err := a.Store.GetDestination(ctx, teamID, *app.DestinationID); err == nil {
 			opts.Network = dest.Network
+			opts.ProxyType = a.proxyTypeForDestination(ctx, teamID, dest)
 		}
 	}
 	if envMap, err := a.composeAppExistingEnv(r, teamID, app); err == nil {
@@ -278,12 +304,31 @@ func (a *API) composeAppExistingEnv(r *http.Request, teamID uuid.UUID, app *stor
 }
 
 func parseComposeDomains(raw json.RawMessage) map[string]composeServiceDomain {
-	out := map[string]composeServiceDomain{}
-	if len(raw) == 0 || string(raw) == "null" {
-		return out
+	return services.ParseComposeDomainsJSON(raw)
+}
+
+// validateComposeDomains checks per-unit port/redirect values and
+// normalizes port 0 to unset. Returns an error message or "".
+func validateComposeDomains(domains map[string]composeServiceDomain) string {
+	for unit, e := range domains {
+		if strings.TrimSpace(unit) == "" {
+			return "invalid unit name in docker_compose_domains"
+		}
+		if e.Port != nil {
+			if *e.Port == 0 {
+				e.Port = nil
+				domains[unit] = e
+			} else if *e.Port < 1 || *e.Port > 65535 {
+				return "port in docker_compose_domains must be between 1 and 65535"
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(e.Redirect)) {
+		case "", "both", "www", "non-www":
+		default:
+			return "redirect in docker_compose_domains must be both, www, or non-www"
+		}
 	}
-	_ = json.Unmarshal(raw, &out)
-	return out
+	return ""
 }
 
 func aggregateComposeDomains(domains map[string]composeServiceDomain) string {
@@ -328,6 +373,7 @@ func enrichApplicationCompose(app *store.Application) map[string]any {
 		Image      string `json:"image"`
 		IsDatabase bool   `json:"is_database"`
 		Domain     string `json:"domain,omitempty"`
+		Port       *int   `json:"port,omitempty"`
 	}
 	domains := parseComposeDomains(app.DockerComposeDomains)
 	outUnits := make([]unitOut, 0, len(units))
@@ -335,6 +381,7 @@ func enrichApplicationCompose(app *store.Application) map[string]any {
 		uo := unitOut{Name: u.Name, Image: u.Image, IsDatabase: services.IsDatabaseImage(u.Image)}
 		if d, ok := domains[u.Name]; ok {
 			uo.Domain = d.Domain
+			uo.Port = d.Port
 		}
 		outUnits = append(outUnits, uo)
 	}
@@ -394,9 +441,11 @@ func (a *API) ensureApplicationComposeEnv(ctx context.Context, teamID, appID uui
 		SkipHTTPSRedirect: !app.IsForceHTTPS,
 		InternalNetwork:   environmentNetworkName(app.EnvironmentID),
 	}
+	opts.Routes = appUnitRoutes(app, domains)
 	if app.DestinationID != nil {
 		if dest, err := a.Store.GetDestination(ctx, teamID, *app.DestinationID); err == nil {
 			opts.Network = dest.Network
+			opts.ProxyType = a.proxyTypeForDestination(ctx, teamID, dest)
 		}
 	}
 	if envMap, err := a.Store.ResolvedEnvMap(ctx, teamID, "application", app.ID, nil, &app.EnvironmentID, nil); err == nil {

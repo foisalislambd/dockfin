@@ -310,3 +310,16 @@ func decryptLocalForRestore(path, aad string) (restorePath string, cleanup func(
 	}
 	return tmp, func() { _ = os.Remove(tmp) }, nil
 }
+
+// EncryptRemoteBackup encrypts an imported backup file at rest (kind
+// "database" or "volume") when an encryption box is configured, so
+// imports get the same at-rest protection — and S3-replication
+// eligibility — as backups Dockfin creates itself. No-op when
+// encryption is disabled or the file is already encrypted.
+func EncryptRemoteBackup(client *ssh.Client, path, kind string) error {
+	aad := aadVolumeBackup
+	if kind == "database" {
+		aad = aadDatabaseBackup
+	}
+	return encryptRemoteInPlace(client, path, aad)
+}

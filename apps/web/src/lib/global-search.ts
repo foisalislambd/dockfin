@@ -65,6 +65,14 @@ export type GlobalSearchInput = {
   destinations: Array<{ id: string; name: string; network?: string; kind?: string; server_id: string }>
   storages: Array<{ id: string; name: string; bucket?: string; endpoint?: string }>
   tags: Array<{ id: string; name: string }>
+  favorites?: Array<{
+    resource_type: string
+    resource_id: string
+    name: string
+    project_id?: string
+    environment_id?: string
+  }>
+  recents?: SearchHit[]
 }
 
 function pageSlug(href: string) {
@@ -78,7 +86,39 @@ function pushCapped(out: SearchHit[], counts: Map<string, number>, hit: SearchHi
   out.push(hit)
 }
 
-/** Build ranked search hits. Empty query returns pages only (uncapped). */
+export const SEARCH_ACTIONS: SearchHit[] = [
+  { id: 'action:new-application', group: 'Actions', name: 'New application', target: { kind: 'href', href: '/applications/new' } },
+  { id: 'action:new-database', group: 'Actions', name: 'New database', target: { kind: 'href', href: '/databases/new' } },
+  { id: 'action:new-service', group: 'Actions', name: 'New service', target: { kind: 'href', href: '/services/new' } },
+  { id: 'action:new-server', group: 'Actions', name: 'Add server', target: { kind: 'href', href: '/servers/new' } },
+  { id: 'action:notifications', group: 'Actions', name: 'Notification channels & alerts', target: { kind: 'href', href: '/notifications' } },
+  { id: 'action:shared-variables', group: 'Actions', name: 'Shared variables', target: { kind: 'href', href: '/shared-variables' } },
+]
+
+function favoriteTarget(f: NonNullable<GlobalSearchInput['favorites']>[number]): SearchTarget | null {
+  switch (f.resource_type) {
+    case 'project':
+      return { kind: 'project', projectId: f.resource_id }
+    case 'environment':
+      return f.project_id
+        ? { kind: 'environment', projectId: f.project_id, envId: f.resource_id }
+        : null
+    case 'application':
+      return { kind: 'application', appId: f.resource_id, projectId: f.project_id, envId: f.environment_id }
+    case 'database':
+      return { kind: 'database', dbId: f.resource_id, projectId: f.project_id, envId: f.environment_id }
+    case 'service':
+      return { kind: 'service', svcId: f.resource_id, projectId: f.project_id, envId: f.environment_id }
+    case 'server':
+      return { kind: 'server', serverId: f.resource_id }
+    default:
+      return null
+  }
+}
+
+/** Build ranked search hits. Empty query returns favorites, recents,
+ * actions, then pages (uncapped). */
+
 export function buildGlobalSearchHits(input: GlobalSearchInput): SearchHit[] {
   const q = input.query.trim()
   const out: SearchHit[] = []
@@ -104,7 +144,42 @@ export function buildGlobalSearchHits(input: GlobalSearchInput): SearchHit[] {
     }
   }
 
-  if (!q) return out
+  if (!q) {
+    const head: SearchHit[] = []
+    for (const f of input.favorites || []) {
+      const target = favoriteTarget(f)
+      if (target) {
+        head.push({
+          id: `fav:${f.resource_type}:${f.resource_id}`,
+          group: 'Favorites',
+          name: f.name,
+          hint: f.resource_type,
+          target,
+        })
+      }
+    }
+    for (const r of (input.recents || []).slice(0, 5)) {
+      head.push({ ...r, group: 'Recent' })
+    }
+    return [...head, ...SEARCH_ACTIONS, ...out]
+  }
+
+  for (const action of SEARCH_ACTIONS) {
+    if (matches(q, action.name)) pushCapped(out, counts, action)
+  }
+  for (const f of input.favorites || []) {
+    if (!matches(q, f.name, f.resource_type)) continue
+    const target = favoriteTarget(f)
+    if (target) {
+      pushCapped(out, counts, {
+        id: `fav:${f.resource_type}:${f.resource_id}`,
+        group: 'Favorites',
+        name: f.name,
+        hint: f.resource_type,
+        target,
+      })
+    }
+  }
 
   for (const p of input.projects) {
     if (!matches(q, p.name, p.description)) continue

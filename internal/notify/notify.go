@@ -19,6 +19,8 @@ type Event struct {
 	Message  string
 	Commit   string
 	Critical bool
+	// AlertRuleID links delivery-history rows to the rule that fired.
+	AlertRuleID string
 }
 
 type WebhookConfig struct {
@@ -110,7 +112,7 @@ func IsCritical(eventType string) bool {
 	switch strings.ToLower(eventType) {
 	case "deployment_failed", "deployment_failure", "backup_failure", "backup_failed",
 		"scheduled_task_failure", "docker_cleanup_failure", "server_unreachable",
-		"server_disk_usage", "server_patch", "traefik_outdated", "deploy_freeze", "test":
+		"server_disk_usage", "server_patch", "traefik_outdated", "deploy_freeze", "test", "alert_firing":
 		return true
 	default:
 		return false
@@ -128,6 +130,7 @@ func DefaultEvents() []string {
 		"server_unreachable",
 		"server_patch",
 		"traefik_outdated",
+		"alert_firing",
 	}
 }
 
@@ -305,4 +308,107 @@ func doRequest(req *http.Request, policy URLPolicy) error {
 		return fmt.Errorf("%s status %d", req.URL.Host, resp.StatusCode)
 	}
 	return nil
+}
+
+type GotifyConfig struct {
+	ServerURL string `json:"server_url"`
+	Token     string `json:"token"` // application token (write-only in API)
+	Priority  int    `json:"priority,omitempty"`
+}
+
+type NtfyConfig struct {
+	ServerURL string `json:"server_url"` // default https://ntfy.sh
+	Topic     string `json:"topic"`
+	Token     string `json:"token,omitempty"` // access token (write-only in API)
+	Username  string `json:"username,omitempty"`
+	Password  string `json:"password,omitempty"`
+	Priority  string `json:"priority,omitempty"` // min|low|default|high|urgent
+}
+
+// SendGotify posts to a Gotify server's /message endpoint. The application
+// token travels in the X-Gotify-Key header, never the URL, so it cannot
+// leak through request logs or error strings.
+func SendGotify(ctx context.Context, cfg GotifyConfig, event Event, policy URLPolicy) error {
+	server := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	if server == "" || strings.TrimSpace(cfg.Token) == "" {
+		return fmt.Errorf("gotify server_url and token required")
+	}
+	if err := policy.ValidateHTTPURL(server); err != nil {
+		return fmt.Errorf("gotify server blocked: %w", err)
+	}
+	priority := cfg.Priority
+	if priority <= 0 || priority > 10 {
+		priority = 5
+		if event.Critical || IsCritical(event.Type) {
+			priority = 8
+		}
+	}
+	body, _ := json.Marshal(map[string]any{
+		"title":    event.Title,
+		"message":  event.Message,
+		"priority": priority,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server+"/message", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Gotify-Key", strings.TrimSpace(cfg.Token))
+	return doRequest(req, policy)
+}
+
+func validNtfyTopic(topic string) bool {
+	if topic == "" || len(topic) > 64 {
+		return false
+	}
+	for _, r := range topic {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// SendNtfy publishes to an ntfy topic. Title/priority ride in headers per
+// the ntfy publishing API; the message is the plain-text body.
+func SendNtfy(ctx context.Context, cfg NtfyConfig, event Event, policy URLPolicy) error {
+	server := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	if server == "" {
+		server = "https://ntfy.sh"
+	}
+	topic := strings.TrimSpace(cfg.Topic)
+	if !validNtfyTopic(topic) {
+		return fmt.Errorf("ntfy topic required (letters, digits, _ and -)")
+	}
+	if err := policy.ValidateHTTPURL(server); err != nil {
+		return fmt.Errorf("ntfy server blocked: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server+"/"+topic, strings.NewReader(event.Message))
+	if err != nil {
+		return err
+	}
+	// Header values must stay single-line; titles are panel-generated but
+	// strip CR/LF defensively.
+	title := strings.NewReplacer("\r", " ", "\n", " ").Replace(event.Title)
+	req.Header.Set("Title", title)
+	priority := strings.ToLower(strings.TrimSpace(cfg.Priority))
+	switch priority {
+	case "min", "low", "default", "high", "urgent":
+	default:
+		priority = "default"
+		if event.Critical || IsCritical(event.Type) {
+			priority = "high"
+		}
+	}
+	req.Header.Set("Priority", priority)
+	if tok := strings.TrimSpace(cfg.Token); tok != "" {
+		if strings.ContainsAny(tok, "\r\n") {
+			return fmt.Errorf("invalid ntfy token")
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+	} else if cfg.Username != "" {
+		req.SetBasicAuth(cfg.Username, cfg.Password)
+	}
+	return doRequest(req, policy)
 }

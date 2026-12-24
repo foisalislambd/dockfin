@@ -7,6 +7,7 @@ export function Btn({
   type = 'button',
   disabled,
   title,
+  disabledReason,
 }: {
   children: ReactNode
   onClick?: () => void
@@ -14,13 +15,15 @@ export function Btn({
   type?: 'button' | 'submit'
   disabled?: boolean
   title?: string
+  /** Shown as the tooltip while disabled, so a greyed button explains itself. */
+  disabledReason?: string
 }) {
   return (
     <button
       type={type}
       onClick={onClick}
       disabled={disabled}
-      title={title}
+      title={disabled && disabledReason ? disabledReason : title}
       className={`inline-flex h-10 items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 sm:h-9 ${
         primary
           ? 'bg-brand-500 text-white shadow-[0_1px_2px_rgba(70,95,255,0.2)] hover:bg-brand-600'

@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Database, FolderKanban, Rocket, Server, Snowflake } from 'lucide-react'
+import { Database, FolderKanban, Rocket, Server, Snowflake, Star } from 'lucide-react'
 import { PendingDeletions } from '../components/PendingDeletions'
+import { FavoriteStar, useFavorites } from '../components/FavoriteStar'
 import { DashboardSkeleton } from '../components/ui/Skeleton'
 import { api, type AttentionItem, type OverviewDeployment, type Project } from '../lib/api'
 import { useAuth } from '../lib/auth'
@@ -115,6 +116,38 @@ function ResourceLink({
       </Link>
     )
   }
+  if (item.resource_type === 'project') {
+    return (
+      <Link to="/projects/$projectId" params={{ projectId: item.resource_id }} className={classNames}>
+        {children}
+      </Link>
+    )
+  }
+  if (item.resource_type === 'environment' && item.project_id) {
+    return (
+      <Link
+        to="/projects/$projectId/environments/$envId"
+        params={{ projectId: item.project_id, envId: item.resource_id }}
+        className={classNames}
+      >
+        {children}
+      </Link>
+    )
+  }
+  if (item.resource_type === 'server') {
+    return (
+      <Link to="/servers/$serverId" params={{ serverId: item.resource_id }} className={classNames}>
+        {children}
+      </Link>
+    )
+  }
+  if (item.resource_type === 'database') {
+    return (
+      <Link to="/databases/$dbId" params={{ dbId: item.resource_id }} className={classNames}>
+        {children}
+      </Link>
+    )
+  }
   return <span className={classNames}>{children}</span>
 }
 
@@ -151,6 +184,7 @@ function attentionLabel(item: AttentionItem) {
 export function DashboardPage() {
   const { user } = useAuth()
   const overview = useQuery({ queryKey: ['overview'], queryFn: api.overview })
+  const favorites = useFavorites()
 
   if (overview.isLoading) return <DashboardSkeleton />
 
@@ -369,6 +403,41 @@ export function DashboardPage() {
         </div>
       )}
 
+      {(favorites.data?.favorites.length ?? 0) > 0 && (
+        <div>
+          <h2 className="mb-3 flex items-center gap-2 text-lg font-medium text-gray-900 dark:text-white">
+            <Star className="h-4 w-4 text-amber-500" fill="currentColor" /> Favorites
+          </h2>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {(favorites.data?.favorites || []).map((f) => (
+              <div
+                key={`${f.resource_type}:${f.resource_id}`}
+                className="panel-card flex items-center gap-3 p-4 transition hover:border-brand-300 dark:hover:border-brand-500/40"
+              >
+                <div className="min-w-0 flex-1">
+                  <ResourceLink
+                    item={{
+                      resource_type: f.resource_type,
+                      resource_id: f.resource_id,
+                      project_id: f.project_id,
+                      environment_id: f.environment_id,
+                    }}
+                    className="block truncate font-medium text-gray-900 hover:text-brand-600 dark:text-white dark:hover:text-brand-400"
+                  >
+                    {f.name}
+                  </ResourceLink>
+                  <p className="truncate text-sm capitalize text-gray-500 dark:text-gray-400">
+                    {f.resource_type}
+                    {f.status ? ` · ${f.status}` : ''}
+                  </p>
+                </div>
+                <FavoriteStar resourceType={f.resource_type} resourceId={f.resource_id} name={f.name} />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div>
         <h2 className="mb-3 text-lg font-medium text-gray-900 dark:text-white">Projects</h2>
         {recent.length === 0 ? (
@@ -393,12 +462,13 @@ export function DashboardPage() {
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-50 dark:bg-emerald-500/15">
                   <FolderKanban className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                 </div>
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <p className="truncate font-medium text-gray-900 dark:text-white">{p.name}</p>
                   {p.description ? (
                     <p className="truncate text-sm text-gray-500 dark:text-gray-400">{p.description}</p>
                   ) : null}
                 </div>
+                <FavoriteStar resourceType="project" resourceId={p.id} name={p.name} />
               </Link>
             ))}
           </div>

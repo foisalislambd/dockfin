@@ -61,6 +61,16 @@ type PrepareOpts struct {
 	SwarmWorkersOnly          bool
 	// SkipHTTPSRedirect keeps Let's Encrypt TLS but does not bounce HTTP→HTTPS.
 	SkipHTTPSRedirect bool
+	// Routes is the per-unit public routing list. When set, each route gets
+	// its own router/service on its unit (own hosts/port/redirect/noindex/
+	// force-https), only routed units join the shared proxy network, and
+	// SERVICE_URL_*/FQDN_* resolve per unit. Empty keeps the legacy single
+	// route synthesized from FQDN/BaseURL/Port/Redirect/NoIndex.
+	Routes []UnitRoute
+	// ProxyType is traefik (default) | caddy | none. Caddy emits
+	// caddy-docker-proxy site labels per unit instead of Traefik labels;
+	// none emits no routing labels.
+	ProxyType string
 }
 
 var reMagicKey = regexp.MustCompile(`SERVICE_(?:PASSWORD|USER|FQDN|URL|BASE64|HEX)_[A-Z0-9_]+`)
@@ -108,6 +118,24 @@ func PrepareCompose(raw string, opts PrepareOpts) (string, map[string]string, er
 	if err := validateComposeDoc(doc); err != nil {
 		return "", nil, err
 	}
+	opts.Port = DetectProxyPort(raw, opts.Port)
+	// Per-unit routes: fill legacy fields from the primary route so magic
+	// env, GPU/swarm target and logs agree with the routed primary unit.
+	if routes := resolveUnitRoutes(doc, opts); len(routes) > 0 {
+		for _, r := range routes {
+			if r.primary {
+				if strings.TrimSpace(opts.ProxyService) == "" {
+					opts.ProxyService = r.Unit
+				}
+				if h := proxy.HostFromDomainEntry(opts.BaseURL); h == "" || h == "127.0.0.1" || h == "localhost" {
+					opts.BaseURL = r.baseURL
+				}
+				if strings.TrimSpace(opts.FQDN) == "" {
+					opts.FQDN = r.fqdn
+				}
+			}
+		}
+	}
 	if err := sanitizeComposeDoc(doc, opts); err != nil {
 		return "", nil, err
 	}
@@ -118,11 +146,10 @@ func PrepareCompose(raw string, opts PrepareOpts) (string, map[string]string, er
 	expandMagicInDoc(doc, env)
 	ensureNamedVolumes(doc)
 	if opts.Network != "" || opts.InternalNetwork != "" {
-		ensureStackNetworks(doc, opts.Network, opts.InternalNetwork, opts.ProxyService)
+		ensureStackNetworks(doc, opts)
 	}
 	persistMagicSecrets(doc, env, CoolifyEnvForUI(raw, env))
 	injectCompatEnv(doc, env)
-	opts.Port = DetectProxyPort(raw, opts.Port)
 	injectProxyLabels(doc, opts)
 	injectGPU(doc, opts)
 	injectRestartAndStopGrace(doc, opts)
@@ -297,6 +324,7 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 	}
 	services, _ := doc["services"].(map[string]any)
 	target := resolveTargetService(services, opts.ProxyService)
+	routed := routedUnits(doc, opts)
 	for name, svcAny := range services {
 		svc, ok := svcAny.(map[string]any)
 		if !ok {
@@ -348,7 +376,7 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 				}
 			}
 		}
-		stripTraefikLabels(svc, name == target)
+		stripTraefikLabels(svc, name == target || routed[name])
 		services[name] = svc
 	}
 	for _, section := range []string{"volumes", "configs", "secrets"} {
@@ -634,6 +662,46 @@ func collectAndGenerateMagic(doc map[string]any, opts PrepareOpts) map[string]st
 		fqdn = "127.0.0.1"
 	}
 
+	// Per-unit routes: each SERVICE_URL_*/FQDN_* key resolves to its own
+	// unit's public URL/host instead of the single stack BaseURL.
+	routes := resolveUnitRoutes(doc, opts)
+	declaredIn := map[string][]string{}
+	if len(routes) > 1 {
+		if svcs, _ := doc["services"].(map[string]any); svcs != nil {
+			for unit, svcAny := range svcs {
+				found := map[string]bool{}
+				var scanUnit func(v any)
+				scanUnit = func(v any) {
+					switch t := v.(type) {
+					case string:
+						for _, m := range reMagicKey.FindAllString(t, -1) {
+							found[m] = true
+						}
+					case map[string]any:
+						for k, val := range t {
+							scanUnit(k)
+							scanUnit(val)
+						}
+					case []any:
+						for _, item := range t {
+							scanUnit(item)
+						}
+					}
+				}
+				scanUnit(svcAny)
+				for k := range found {
+					declaredIn[k] = append(declaredIn[k], unit)
+				}
+			}
+		}
+	}
+	domainValue := func(key string) (string, string) {
+		if r := magicRouteForKey(key, routes, declaredIn); r != nil {
+			return r.baseURL, r.fqdn
+		}
+		return baseURL, fqdn
+	}
+
 	env := map[string]string{}
 	reuse := opts.ExistingEnv
 	if reuse == nil {
@@ -664,9 +732,9 @@ func collectAndGenerateMagic(doc map[string]any, opts PrepareOpts) map[string]st
 			}
 			env[key] = suffix
 		case strings.HasPrefix(key, "SERVICE_URL_"):
-			env[key] = baseURL
+			env[key], _ = domainValue(key)
 		case strings.HasPrefix(key, "SERVICE_FQDN_"):
-			env[key] = fqdn
+			_, env[key] = domainValue(key)
 		case strings.HasPrefix(key, "SERVICE_BASE64_"):
 			// SERVICE_BASE64_64_X must really be 64 characters; templates
 			// use it for app keys that validate secret length.
@@ -689,9 +757,26 @@ func collectAndGenerateMagic(doc map[string]any, opts PrepareOpts) map[string]st
 		if name == "" {
 			continue
 		}
-		ensureMagicPair(env, name, "", baseURL, fqdn)
+		u, h := domainValue(key)
+		ensureMagicPair(env, name, "", u, h)
 		if hasPort {
-			ensureMagicPair(env, name, port, baseURL, fqdn)
+			ensureMagicPair(env, name, port, u, h)
+		}
+	}
+
+	// Distinct per-unit pairs, so ${SERVICE_URL_API} / ${SERVICE_FQDN_WEB}
+	// expand to that unit's own host even when the template never declared
+	// them. Declared keys above already carry the same values.
+	for _, r := range routes {
+		suffix := unitMagicSuffix(r.Unit)
+		if suffix == "" {
+			continue
+		}
+		env["SERVICE_URL_"+suffix] = r.baseURL
+		env["SERVICE_FQDN_"+suffix] = r.fqdn
+		if r.port != "" {
+			env["SERVICE_URL_"+suffix+"_"+r.port] = r.baseURL
+			env["SERVICE_FQDN_"+suffix+"_"+r.port] = r.fqdn
 		}
 	}
 
@@ -1450,7 +1535,8 @@ func namedVolumeFromMount(item any) string {
 // Any other Dockfin-managed network a tenant referenced by name (another
 // environment's dockfin-env-<uuid>, a stack project network, ...) is
 // stripped from every service: joining it would defeat isolation.
-func ensureStackNetworks(doc map[string]any, network, internalNetwork, proxyService string) {
+func ensureStackNetworks(doc map[string]any, opts PrepareOpts) {
+	network, internalNetwork, proxyService := opts.Network, opts.InternalNetwork, opts.ProxyService
 	if network == "" && internalNetwork == "" {
 		return
 	}
@@ -1460,6 +1546,15 @@ func ensureStackNetworks(doc map[string]any, network, internalNetwork, proxyServ
 	}
 
 	proxySvc := resolveTargetService(services, proxyService)
+	// Only routed units join the shared proxy network; with no routes the
+	// legacy single proxy pick joins (pre-per-unit behaviour).
+	routed := routedUnits(doc, opts)
+	joinsShared := func(name string) bool {
+		if len(routed) == 0 {
+			return name == proxySvc
+		}
+		return routed[name]
+	}
 	allowed := func(n string) bool {
 		return n == "default" || n == network || n == internalNetwork ||
 			!proxy.IsManagedNetworkName(n)
@@ -1490,7 +1585,7 @@ func ensureStackNetworks(doc map[string]any, network, internalNetwork, proxyServ
 				}
 			}
 			if network != "" {
-				if name == proxySvc {
+				if joinsShared(name) {
 					if _, has := nets[network]; !has {
 						nets[network] = nil
 					}
@@ -1517,7 +1612,7 @@ func ensureStackNetworks(doc map[string]any, network, internalNetwork, proxyServ
 			nets = ensureNetworkName(nets, internalNetwork)
 		}
 		if network != "" {
-			if name == proxySvc {
+			if joinsShared(name) {
 				nets = ensureNetworkName(nets, network)
 			} else {
 				nets = removeNetworkName(nets, network)
@@ -1720,53 +1815,51 @@ func appendUniqueString(list []string, s string) []string {
 	return append(list, s)
 }
 
-// injectProxyLabels adds Traefik labels to the primary web service when FQDN is set.
+// injectProxyLabels emits one router+service per unit route on that unit
+// (Traefik by default, Caddy site labels for ProxyType caddy, nothing for
+// none). The primary route keeps the legacy router name; other routes get
+// <base>-<unit> so existing single-domain stacks are unchanged.
 func injectProxyLabels(doc map[string]any, opts PrepareOpts) {
-	fqdn := strings.TrimSpace(opts.FQDN)
-	if fqdn == "" {
-		base := strings.TrimRight(opts.BaseURL, "/")
-		fqdn = strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
-		fqdn = strings.Split(fqdn, "/")[0]
-	}
-	primary := proxy.PrimaryHost(fqdn)
-	if primary == "" || primary == "127.0.0.1" || primary == "localhost" {
+	if strings.EqualFold(strings.TrimSpace(opts.ProxyType), "none") {
 		return
 	}
 	services, _ := doc["services"].(map[string]any)
-	if services == nil || len(services) == 0 {
+	if len(services) == 0 {
 		return
 	}
-	port := DetectProxyPort("", opts.Port)
-	router := strings.TrimSpace(opts.RouterName)
-	if router == "" {
-		router = strings.TrimSpace(opts.ServiceID)
+	routes := resolveUnitRoutes(doc, opts)
+	for _, r := range routes {
+		svc, ok := services[r.Unit].(map[string]any)
+		if !ok {
+			continue
+		}
+		var labels map[string]string
+		if strings.EqualFold(strings.TrimSpace(opts.ProxyType), "caddy") {
+			labels = caddyRouteLabels(r, opts)
+		} else {
+			labels = traefikRouteLabels(r, opts, svc)
+		}
+		if len(labels) == 0 {
+			continue
+		}
+		mergeLabels(svc, labels)
+		services[r.Unit] = svc
 	}
-	if router == "" {
-		router = "svc"
-	}
-	router = sanitizeRouter(router)
+	doc["services"] = services
+}
 
-	target := resolveTargetService(services, opts.ProxyService)
-	if target == "" {
-		return
-	}
-	svc, ok := services[target].(map[string]any)
-	if !ok {
-		return
+func traefikRouteLabels(r resolvedRoute, opts PrepareOpts, svc map[string]any) map[string]string {
+	router := r.router
+	rule := proxy.TraefikHostRule(r.hosts)
+	if rule == "" {
+		return nil
 	}
 	labels := map[string]string{
 		"traefik.enable": "true",
-		fmt.Sprintf("traefik.http.services.%s.loadbalancer.server.port", router): port,
+		fmt.Sprintf("traefik.http.services.%s.loadbalancer.server.port", router): r.port,
 	}
-	hosts := proxy.HostsFromDomainList(fqdn)
-	if len(hosts) == 0 {
-		hosts = []string{primary}
-	}
-	rule := proxy.TraefikHostRule(hosts)
-	if rule == "" {
-		return
-	}
-	useHTTPS := proxy.WantAutoHTTPS(fqdn) || proxy.WantAutoHTTPS(opts.BaseURL)
+	// Legacy single-route stacks also took TLS from an https BaseURL.
+	useHTTPS := r.useHTTPS() || (r.primary && len(opts.Routes) == 0 && proxy.WantAutoHTTPS(opts.BaseURL))
 	if useHTTPS {
 		labels[fmt.Sprintf("traefik.http.routers.%s.rule", router)] = rule
 		labels[fmt.Sprintf("traefik.http.routers.%s.entrypoints", router)] = "https"
@@ -1774,7 +1867,7 @@ func injectProxyLabels(doc map[string]any, opts PrepareOpts) {
 		labels[fmt.Sprintf("traefik.http.routers.%s.tls.certresolver", router)] = "letsencrypt"
 		labels[fmt.Sprintf("traefik.http.routers.%s-http.rule", router)] = rule
 		labels[fmt.Sprintf("traefik.http.routers.%s-http.entrypoints", router)] = "http"
-		if !opts.SkipHTTPSRedirect {
+		if r.ForceHTTPS {
 			labels[fmt.Sprintf("traefik.http.routers.%s-http.middlewares", router)] = router + "-redirect"
 			labels[fmt.Sprintf("traefik.http.middlewares.%s-redirect.redirectscheme.scheme", router)] = "https"
 			labels[fmt.Sprintf("traefik.http.middlewares.%s-redirect.redirectscheme.permanent", router)] = "true"
@@ -1797,20 +1890,24 @@ func injectProxyLabels(doc map[string]any, opts PrepareOpts) {
 			labels["traefik.docker.network"] = labelNetwork
 		}
 	}
-	if users := strings.TrimSpace(opts.BasicAuthUsers); users != "" {
-		mw := router + "-basicauth"
-		labels[fmt.Sprintf("traefik.http.middlewares.%s.basicauth.users", mw)] = users
+	addMW := func(mw string) {
 		key := fmt.Sprintf("traefik.http.routers.%s.middlewares", router)
-		if existing := labels[key]; existing != "" {
+		if existing := labels[key]; existing != "" && !strings.Contains(existing, mw) {
 			labels[key] = existing + "," + mw
-		} else {
+		} else if labels[key] == "" {
 			labels[key] = mw
 		}
 	}
-	redir := strings.ToLower(strings.TrimSpace(opts.Redirect))
-	if (redir == "www" || redir == "non-www") && !proxy.IsMagicDomainHost(primary) {
+	// Basic auth is resource-wide: every routed unit is protected, not
+	// just the primary.
+	if users := strings.TrimSpace(opts.BasicAuthUsers); users != "" {
+		mw := router + "-basicauth"
+		labels[fmt.Sprintf("traefik.http.middlewares.%s.basicauth.users", mw)] = users
+		addMW(mw)
+	}
+	if (r.Redirect == "www" || r.Redirect == "non-www") && !proxy.IsMagicDomainHost(r.fqdn) {
 		var mw, regex, replacement string
-		if redir == "www" {
+		if r.Redirect == "www" {
 			mw = router + "-to-www"
 			regex = `^(http|https)://(?:www\.)?(.+)`
 			replacement = `${1}://www.${2}`
@@ -1822,42 +1919,81 @@ func injectProxyLabels(doc map[string]any, opts PrepareOpts) {
 		labels[fmt.Sprintf("traefik.http.middlewares.%s.redirectregex.regex", mw)] = regex
 		labels[fmt.Sprintf("traefik.http.middlewares.%s.redirectregex.replacement", mw)] = replacement
 		perm := "false"
-		if opts.RedirectPermanent {
+		if r.RedirectPermanent {
 			perm = "true"
 		}
 		labels[fmt.Sprintf("traefik.http.middlewares.%s.redirectregex.permanent", mw)] = perm
-		key := fmt.Sprintf("traefik.http.routers.%s.middlewares", router)
-		if existing := labels[key]; existing != "" && !strings.Contains(existing, mw) {
-			labels[key] = existing + "," + mw
-		} else if labels[key] == "" {
-			labels[key] = mw
-		}
+		addMW(mw)
 	}
-	if opts.NoIndex {
+	if r.NoIndex {
 		mw := router + "-noindex"
 		labels[fmt.Sprintf("traefik.http.middlewares.%s.headers.customresponseheaders.X-Robots-Tag", mw)] = "noindex, nofollow"
-		key := fmt.Sprintf("traefik.http.routers.%s.middlewares", router)
-		if existing := labels[key]; existing != "" && !strings.Contains(existing, mw) {
-			labels[key] = existing + "," + mw
-		} else if labels[key] == "" {
-			labels[key] = mw
+		addMW(mw)
+	}
+	// Custom labels stay on the primary route only: duplicating a
+	// middleware definition across containers can conflict in Traefik.
+	if r.primary {
+		for _, raw := range opts.ExtraLabels {
+			raw = strings.TrimSpace(raw)
+			if raw == "" || !strings.Contains(raw, "=") {
+				continue
+			}
+			i := strings.IndexByte(raw, '=')
+			k := strings.TrimSpace(raw[:i])
+			v := strings.TrimSpace(raw[i+1:])
+			if k != "" && extraLabelAllowed(k, router) {
+				labels[k] = v
+			}
 		}
 	}
-	for _, raw := range opts.ExtraLabels {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || !strings.Contains(raw, "=") {
-			continue
-		}
-		i := strings.IndexByte(raw, '=')
-		k := strings.TrimSpace(raw[:i])
-		v := strings.TrimSpace(raw[i+1:])
-		if k != "" && extraLabelAllowed(k, router) {
-			labels[k] = v
+	return labels
+}
+
+func caddyRouteLabels(r resolvedRoute, opts PrepareOpts) map[string]string {
+	// Custom hosts get bare site addresses (Caddy auto-HTTPS + its own
+	// http->https redirect); magic hosts stay http-only. ForceHTTPS=false
+	// therefore still gets TLS on Caddy, unlike Traefik's no-redirect.
+	pairs := proxy.CaddyLabels(r.Unit, strings.Join(r.hosts, ","), r.port, r.useHTTPS())
+	if len(pairs) == 0 {
+		return nil
+	}
+	labels := map[string]string{}
+	for _, pair := range pairs {
+		if i := strings.IndexByte(pair, '='); i > 0 {
+			labels[pair[:i]] = pair[i+1:]
 		}
 	}
-	mergeLabels(svc, labels)
-	services[target] = svc
-	doc["services"] = services
+	if users := strings.TrimSpace(opts.BasicAuthUsers); users != "" {
+		// Traefik htpasswd form user:hash -> Caddy form "user hash".
+		if i := strings.IndexByte(users, ':'); i > 0 {
+			labels["caddy.basicauth"] = users[:i] + " " + users[i+1:]
+		}
+	}
+	if (r.Redirect == "www" || r.Redirect == "non-www") && !proxy.IsMagicDomainHost(r.fqdn) {
+		for _, pair := range proxy.CaddyWWWRedirectLabels(r.Unit, r.fqdn, r.Redirect, r.RedirectPermanent) {
+			if i := strings.IndexByte(pair, '='); i > 0 {
+				labels[pair[:i]] = pair[i+1:]
+			}
+		}
+	}
+	if r.NoIndex {
+		labels["caddy.header.X-Robots-Tag"] = "noindex"
+	}
+	if r.primary {
+		for _, raw := range opts.ExtraLabels {
+			raw = strings.TrimSpace(raw)
+			if raw == "" || !strings.Contains(raw, "=") {
+				continue
+			}
+			i := strings.IndexByte(raw, '=')
+			k := strings.TrimSpace(raw[:i])
+			v := strings.TrimSpace(raw[i+1:])
+			if k != "" && extraLabelAllowed(k, r.router) {
+				labels[k] = v
+			}
+		}
+	}
+	return labels
 }
 
 // injectGPU adds NVIDIA GPU access on the primary web service when GPUEnabled.

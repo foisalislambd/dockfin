@@ -37,6 +37,7 @@ import { DeployFreezeNotice } from '../components/DeployFreezeNotice'
 import { ResourceSetupBanner, type SetupCheck } from '../components/ResourceSetupBanner'
 import { ScheduledTasksPanel } from '../components/ScheduledTasksPanel'
 import { S3DestinationPicker, S3ReplicaStatus, s3DestinationLabel } from '../components/S3Destinations'
+import { RestoreFromS3Button, VolumeImportPanel } from '../components/BackupImport'
 import { BackLink } from '../components/BackLink'
 import { ResourceSwitcher } from '../components/ResourceSwitcher'
 import { ServiceLogo, logoForServiceType } from '../components/ServiceLogo'
@@ -46,6 +47,7 @@ import { OverviewLiveMetrics } from '../components/OverviewLiveMetrics'
 import { TrafficSummary } from '../components/TrafficAnalytics'
 import { ResourceTagsPanel } from '../components/ResourceTagsPanel'
 import { ServiceWebhooksPanel } from '../components/ServiceWebhooksPanel'
+import { HealthcheckNote } from '../components/HealthcheckNote'
 import { ServerTerminal } from '../components/Terminal'
 import { CodeEditor } from '../components/CodeEditor'
 import { DetailPageSkeleton } from '../components/ui/Skeleton'
@@ -613,7 +615,7 @@ export function ServiceDetailPage() {
 
       {section === 'backups' && <ServiceBackupsPanel svcId={svcId} />}
 
-      {section === 'import' && <ServiceImportBackupPanel units={units} />}
+      {section === 'import' && <ServiceImportBackupPanel svcId={svcId} units={units} />}
 
       {section === 'files' && (
         <ServiceFilesPanel serviceId={svcId} volumes={s.volumes} onOpenTerminal={() => setSvcNav({ tab: 'terminal' })} />
@@ -673,6 +675,7 @@ export function ServiceDetailPage() {
       )}
 
             {section === 'general' && (
+              <div className="space-y-4">
               <GeneralPanel
                 s={s}
                 name={name}
@@ -697,6 +700,8 @@ export function ServiceDetailPage() {
                 restartBusy={restart.isPending}
                 onOpenUnitSettings={() => setSvcNav({ tab: 'configuration', side: 'environment' })}
               />
+              <HealthcheckNote kind="service" status={s.status} />
+              </div>
             )}
             {section === 'domains' && (
               <div className="space-y-4">
@@ -740,10 +745,10 @@ export function ServiceDetailPage() {
               <div className="space-y-4">
                 <PageHeading title="Resource operations" />
                 <div className="panel-card flex flex-wrap items-center gap-2 p-5">
-                  <Btn primary onClick={() => void runDeploy()} disabled={deployBusy}>
+                  <Btn primary onClick={() => void runDeploy()} disabled={deployBusy} disabledReason="A deploy is already running">
                     {deployBusy ? 'Deploying…' : 'Deploy'}
                   </Btn>
-                  <Btn onClick={() => restart.mutate()} disabled={restart.isPending}>
+                  <Btn onClick={() => restart.mutate()} disabled={restart.isPending} disabledReason="Restart already in progress">
                     {restart.isPending ? 'Restarting…' : 'Restart'}
                   </Btn>
                   <Btn
@@ -944,13 +949,14 @@ function GeneralPanel({
             <h3 className="mr-2 text-sm font-semibold text-gray-900 dark:text-white">
               Compose file
             </h3>
-            <Btn primary type="button" onClick={onSaveCompose} disabled={composeBusy || !composeDirty}>
+            <Btn primary type="button" onClick={onSaveCompose} disabled={composeBusy || !composeDirty} disabledReason={composeBusy ? 'Saving compose…' : 'No changes to save'}>
               {composeBusy ? 'Saving…' : 'Save compose'}
             </Btn>
             <Btn
               type="button"
               onClick={() => setComposeDraft(storedCompose)}
               disabled={composeBusy || !composeDirty}
+              disabledReason={composeBusy ? 'Saving compose…' : 'No changes to reset'}
             >
               Reset
             </Btn>
@@ -1037,7 +1043,7 @@ function UnitCard({
           <Btn type="button" onClick={onSettings}>
             Settings
           </Btn>
-          <Btn type="button" onClick={onRestart} disabled={restartBusy}>
+          <Btn type="button" onClick={onRestart} disabled={restartBusy} disabledReason="Restart already in progress">
             Restart
           </Btn>
         </div>
@@ -1157,33 +1163,21 @@ function ServiceFilesPanel({
   )
 }
 
-function ServiceImportBackupPanel({ units }: { units: ServiceUnit[] }) {
+function ServiceImportBackupPanel({ svcId, units }: { svcId: string; units: ServiceUnit[] }) {
   const databases = units.filter((u) =>
     /postgres|mysql|mariadb|mongo|redis|clickhouse/i.test(`${u.name} ${u.image}`),
   )
   return (
     <div className="space-y-4">
       <PageHeading title="Import backup" />
-      {databases.length === 0 ? (
-        <div className="panel-card px-5 py-10 text-center">
-          <p className="text-sm font-medium text-gray-900 dark:text-white">No compatible databases</p>
-          <p className="mx-auto mt-1 max-w-md text-sm text-gray-500 dark:text-gray-400">
-            This stack has no database container. Restore volume archives from Backups instead.
-          </p>
-        </div>
-      ) : (
+      <VolumeImportPanel kind="service" resourceId={svcId} invalidateKey={['svc-backups', svcId]} />
+      {databases.length > 0 && (
         <div className="panel-card space-y-3 p-5">
           <p className="text-sm text-gray-500 dark:text-gray-400">
-            These containers can hold data. Restore a finished archive from Backups, or import a dump on a standalone database resource.
+            Database containers in this stack ({databases.map((u) => u.name).join(', ')}): their data lives in
+            named volumes, so a volume archive above covers it. To import a logical dump instead, use a
+            standalone database resource.
           </p>
-          <ul className="divide-y divide-gray-100 dark:divide-white/10">
-            {databases.map((u) => (
-              <li key={u.name} className="flex items-center justify-between gap-3 py-2 text-sm">
-                <span className="font-medium text-gray-900 dark:text-white">{u.name}</span>
-                <span className="truncate font-mono text-xs text-gray-500">{u.image}</span>
-              </li>
-            ))}
-          </ul>
         </div>
       )}
     </div>
@@ -1222,13 +1216,23 @@ function ServiceBackupsPanel({ svcId }: { svcId: string }) {
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['scheduled-backups'] }),
   })
   const runNow = useMutation({
-    mutationFn: () => api.runServiceBackup(svcId),
+    mutationFn: () => api.runServiceBackup(svcId, s3Ids),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['svc-backups', svcId] }),
   })
   const restoreBackup = useMutation({
     mutationFn: (executionId: string) => api.restoreServiceBackup(svcId, { execution_id: executionId }),
     onSuccess: () => toast.success('Backup restored'),
     onError: (e: Error) => toast.error(e.message || 'Restore failed'),
+  })
+  const restoreFromS3 = useMutation({
+    mutationFn: (v: { executionId: string; s3StorageId: string }) =>
+      api.restoreServiceBackupFromS3(svcId, {
+        execution_id: v.executionId,
+        s3_storage_id: v.s3StorageId,
+        confirm: true,
+      }),
+    onSuccess: () => toast.success('Backup restored from S3'),
+    onError: (e: Error) => toast.error(e.message || 'Restore from S3 failed'),
   })
   const removeSchedule = useMutation({
     mutationFn: (id: string) => api.deleteScheduledBackup(id),
@@ -1289,6 +1293,15 @@ function ServiceBackupsPanel({ svcId }: { svcId: string }) {
                     >
                       Restore
                     </button>
+                  )}{' '}
+                  {b.status === 'finished' && (
+                    <RestoreFromS3Button
+                      execution={b}
+                      pending={restoreFromS3.isPending}
+                      onRestore={(s3StorageId) =>
+                        restoreFromS3.mutate({ executionId: b.id, s3StorageId })
+                      }
+                    />
                   )}
                 </td>
               </tr>

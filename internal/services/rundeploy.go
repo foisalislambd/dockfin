@@ -79,6 +79,15 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 	}
 
 	fqdnHost := proxy.PrimaryHost(svc.FQDN)
+	// Per-unit domain rows: ALL published rows route, each to its own unit.
+	proxyType := ""
+	if srv != nil {
+		proxyType = srv.ProxyType
+	}
+	var routes []UnitRoute
+	if domains, err := p.Store.ListServiceDomains(ctx, teamID, id); err == nil && len(domains) > 0 {
+		routes = AppendUncoveredHosts(ServiceDomainRoutes(PublishedServiceDomains(domains)), svc.FQDN)
+	}
 	needPrepare := composeYAML == "" || composeYAML == svc.DockerComposeRaw || looksLikeUnpreparedCompose(svc.DockerComposeRaw, composeYAML)
 	if fqdnHost != "" && composeYAML != "" {
 		wantURL := proxy.AutoPublicURL(svc.FQDN)
@@ -100,6 +109,22 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 	if composeNeedsEnvNetworkReprepare(composeYAML, envNet) {
 		needPrepare = true
 	}
+	// Stored compose from before per-unit routing (single router) or from
+	// the other proxy type must re-prepare, or extra unit domains keep
+	// aliasing to the primary unit.
+	if composeYAML != "" && len(routes) > 0 && !ComposeHasUnitRoutes(composeYAML, routes, proxyType) {
+		needPrepare = true
+	}
+	if composeYAML != "" && len(routes) == 0 {
+		if strings.EqualFold(strings.TrimSpace(proxyType), "caddy") && strings.Contains(composeYAML, "traefik.enable") {
+			needPrepare = true
+		}
+		if !strings.EqualFold(strings.TrimSpace(proxyType), "caddy") &&
+			!strings.EqualFold(strings.TrimSpace(proxyType), "none") &&
+			reCaddySiteLabel.MatchString(composeYAML) {
+			needPrepare = true
+		}
+	}
 
 	if needPrepare {
 		existing := ExtractMagicEnv(composeYAML)
@@ -117,40 +142,36 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 			opts.Network = p.Dest.Network
 		}
 		opts.InternalNetwork = envNet
-		if domains, err := p.Store.ListServiceDomains(ctx, teamID, id); err == nil && len(domains) > 0 {
-			published := PublishedServiceDomains(domains)
-			if len(published) > 0 {
-				d := published[0]
-				if primary := proxy.PrimaryHost(svc.FQDN); primary != "" {
-					for _, row := range published {
-						if row.Host == primary {
-							d = row
-							break
-						}
+		opts.ProxyType = proxyType
+		if len(routes) > 0 {
+			opts.Routes = routes
+			// Legacy fields mirror the primary route (the one serving the
+			// service's primary host) for magic env / GPU / logging.
+			primary := routes[0]
+			for _, r := range routes {
+				for _, h := range r.Hosts {
+					if proxy.HostFromDomainEntry(h) == fqdnHost {
+						primary = r
 					}
-				}
-				if d.InternalPort != nil && *d.InternalPort > 0 {
-					opts.Port = strconv.Itoa(*d.InternalPort)
-				}
-				if (d.Redirect == "www" || d.Redirect == "non-www") && !proxy.IsMagicDomainHost(d.Host) {
-					opts.Redirect = d.Redirect
-					opts.RedirectPermanent = d.RedirectPermanent
-				}
-				for _, row := range published {
-					if row.NoIndex {
-						opts.NoIndex = true
-						break
-					}
-				}
-				if name := strings.TrimSpace(d.UnitName); name != "" {
-					opts.ProxyService = name
-				}
-				if !d.ForceHTTPS || proxy.IsMagicDomainHost(d.Host) {
-					opts.SkipHTTPSRedirect = true
 				}
 			}
+			if primary.Port != "" {
+				opts.Port = primary.Port
+			}
+			opts.Redirect = primary.Redirect
+			opts.RedirectPermanent = primary.RedirectPermanent
+			opts.NoIndex = primary.NoIndex
+			opts.SkipHTTPSRedirect = !primary.ForceHTTPS
+			if name := strings.TrimSpace(primary.Unit); name != "" {
+				opts.ProxyService = name
+			}
+			opts.FQDN = strings.Join(primary.Hosts, ",")
+			opts.BaseURL = proxy.AutoPublicURL(opts.FQDN)
+			for _, r := range routes {
+				emit("prepare", fmt.Sprintf("Route %s → %s:%s", strings.Join(r.Hosts, ","), r.Unit, r.Port))
+			}
 		}
-		if u, host := PreferURLFromMagicEnv(existing); u != "" {
+		if u, host := PreferURLFromMagicEnv(existing); u != "" && len(routes) == 0 {
 			opts.BaseURL = u
 			if host != "" && host == fqdnHost && strings.TrimSpace(svc.FQDN) != "" {
 				opts.FQDN = svc.FQDN
@@ -177,7 +198,7 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 					opts.FQDN = svc.FQDN
 				}
 			}
-		} else if svc.FQDN != "" {
+		} else if svc.FQDN != "" && len(routes) == 0 {
 			opts.BaseURL = proxy.AutoPublicURL(svc.FQDN)
 			opts.FQDN = svc.FQDN
 		}
@@ -405,6 +426,8 @@ func serviceEnvironmentNetwork(svc *store.Service) string {
 func composeNeedsEnvNetworkReprepare(composeYAML, envNet string) bool {
 	return envNet != "" && composeYAML != "" && !strings.Contains(composeYAML, envNet)
 }
+
+var reCaddySiteLabel = regexp.MustCompile(`(?m)^\s*caddy(_\d+)?:`)
 
 func looksLikeUnpreparedCompose(raw, prepared string) bool {
 	if prepared == "" || prepared == raw {
