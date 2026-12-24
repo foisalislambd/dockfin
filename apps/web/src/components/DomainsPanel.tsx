@@ -25,6 +25,13 @@ export function splitDomainEntries(domains: string): string[] {
     .filter(Boolean)
 }
 
+/** Append a generated domain to the current list (deduped); never replaces it. */
+export function appendDomainEntry(current: string[], generated: string): string[] {
+  const entry = normalizeDomainEntry(generated.trim())
+  if (!entry || current.includes(entry)) return current
+  return [...current, entry]
+}
+
 function isMagicHost(host: string): boolean {
   const h = host.toLowerCase()
   return h.endsWith('.sslip.io') || h === 'sslip.io' || h.endsWith('.nip.io') || h === 'nip.io'
@@ -340,7 +347,7 @@ export function DnsGuideTooltip({
       {open ? (
         <div
           role="tooltip"
-          className="absolute top-full left-0 z-40 mt-1.5 w-80 rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-950"
+          className="absolute top-full left-0 z-40 mt-1.5 w-80 rounded-lg border border-gray-200 bg-white p-3 shadow-sm dark:border-gray-700 dark:bg-gray-950"
         >
           <p className="mb-2 text-xs font-semibold text-gray-900 dark:text-white">Add these DNS records</p>
           <DnsTipBody
@@ -615,13 +622,15 @@ export function DomainsPanel({
             type="button"
             onClick={() => onSave(applyNormalized(local))}
             disabled={saveBusy}
+            disabledReason="Saving domains…"
           >
             {saveBusy ? 'Saving…' : 'Save'}
           </Btn>
         ) : null}
       </div>
 
-      <div className="flex min-h-10 flex-wrap items-center gap-2 rounded-lg border border-gray-200 bg-white px-2 py-1.5 dark:border-gray-800 dark:bg-gray-950">
+      <div className="flex items-start gap-2">
+      <div className="flex min-h-10 flex-1 flex-wrap items-center gap-2 rounded-lg border border-gray-200 bg-white px-2 py-1.5 dark:border-gray-800 dark:bg-gray-950">
         {chips.map((host) => (
           <span
             key={host}
@@ -654,6 +663,15 @@ export function DomainsPanel({
           onBlur={() => addChip()}
           className="min-w-[10rem] flex-1 border-0 bg-transparent px-1 py-1 text-sm outline-none"
         />
+      </div>
+      <Btn
+        type="button"
+        onClick={addChip}
+        disabled={!draft.trim()}
+        disabledReason="Type a domain first"
+      >
+        Add
+      </Btn>
       </div>
 
       <button
@@ -700,7 +718,10 @@ export function DomainsPanel({
               resource_id: resourceId || undefined,
             })
             .then((d) => {
-              applyNormalized(d.fqdn || d.url || '')
+              const pending = normalizeDomainEntry(draft.trim())
+              const base = pending && !chips.includes(pending) ? [...chips, pending] : chips
+              setFromChips(appendDomainEntry(base, d.fqdn || d.url || ''))
+              setDraft('')
             })
             .catch((e: unknown) => {
               const msg = e instanceof Error ? e.message : 'Could not generate free domain'

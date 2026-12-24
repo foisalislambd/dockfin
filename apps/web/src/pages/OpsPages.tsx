@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { useState, type FormEvent } from 'react'
 import { EnvSecretCell, SecretInput } from '../components/SecretValue'
+import { EnvImportExport } from '../components/EnvImportExport'
 import { CreatePageShell, FormActions, FormInput } from '../components/ui/forms'
 import { PageSkeleton } from '../components/ui/Skeleton'
 import { api } from '../lib/api'
@@ -253,6 +254,24 @@ export function SharedVariablesPage({
         </div>
       ) : (
         <>
+          <div className="flex flex-wrap gap-2">
+            <EnvImportExport
+              showFlags={false}
+              onImport={(body) =>
+                api.importSharedEnvVars({
+                  ...body,
+                  scope_type: effectiveScopeType,
+                  scope_id: effectiveScopeId,
+                })
+              }
+              onExport={() => api.exportSharedEnvVars(effectiveScopeType, effectiveScopeId)}
+              onImported={() =>
+                void qc.invalidateQueries({
+                  queryKey: ['shared-env', effectiveScopeType, effectiveScopeId || ''],
+                })
+              }
+            />
+          </div>
           <div className="panel-card overflow-hidden">
             <table className="panel-table">
               <thead>

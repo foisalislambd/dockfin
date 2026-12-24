@@ -1,3 +1,4 @@
+DELETE /api/v1/alert-rules/{ruleID} admin
 DELETE /api/v1/api-tokens/{tokenID} session
 DELETE /api/v1/applications/{appID} session
 DELETE /api/v1/applications/{appID}/files/content session
@@ -35,6 +36,7 @@ DELETE /api/v1/team/members/{userID} admin
 DELETE /mcp public
 GET / public
 GET /api/docs public
+GET /api/v1/alert-rules admin
 GET /api/v1/api-tokens/ session
 GET /api/v1/applications/ session
 GET /api/v1/applications/{appID} session
@@ -87,8 +89,10 @@ GET /api/v1/destinations session
 GET /api/v1/docker-cleanup-executions admin
 GET /api/v1/docker-registries/ session
 GET /api/v1/env-vars/ session
+GET /api/v1/env-vars/export session
 GET /api/v1/env-vars/{varID}/value session
 GET /api/v1/environments/{envID} session
+GET /api/v1/favorites session
 GET /api/v1/fleet/metrics admin
 GET /api/v1/git-sources/ session
 GET /api/v1/git-sources/{sourceID} session
@@ -109,6 +113,7 @@ GET /api/v1/mcp-tokens session
 GET /api/v1/mcp/activity session
 GET /api/v1/mcp/tools session
 GET /api/v1/notifications admin
+GET /api/v1/notifications/deliveries admin
 GET /api/v1/openapi.json public
 GET /api/v1/overview session
 GET /api/v1/private-keys/ session
@@ -161,6 +166,7 @@ GET /api/v1/settings/oauth admin
 GET /api/v1/settings/passkeys session
 GET /api/v1/settings/updater admin
 GET /api/v1/shared-env-vars/ session
+GET /api/v1/shared-env-vars/export session
 GET /api/v1/shared-env-vars/{varID}/value session
 GET /api/v1/tags/ session
 GET /api/v1/tags/{tagID}/resources session
@@ -200,6 +206,7 @@ PATCH /api/v1/settings admin
 PATCH /api/v1/settings/backup admin
 PATCH /api/v1/settings/oauth/{provider} admin
 PATCH /api/v1/team/members/{userID} admin
+POST /api/v1/alert-rules admin
 POST /api/v1/api-tokens/ session
 POST /api/v1/api-tokens/{tokenID}/roll session
 POST /api/v1/applications/ session
@@ -263,7 +270,9 @@ POST /api/v1/domains/check session
 POST /api/v1/domains/cloudflare admin
 POST /api/v1/domains/generate session
 POST /api/v1/env-vars/ session
+POST /api/v1/env-vars/import session
 POST /api/v1/env-vars/{varID}/lock session
+POST /api/v1/favorites/toggle session
 POST /api/v1/git-sources/ admin
 POST /api/v1/git/scan session
 POST /api/v1/gitlab/system-hooks admin
@@ -327,6 +336,7 @@ POST /api/v1/settings/https/renew admin
 POST /api/v1/settings/https/toggle admin
 POST /api/v1/settings/updater/update admin
 POST /api/v1/shared-env-vars/ session
+POST /api/v1/shared-env-vars/import session
 POST /api/v1/tags/ admin
 POST /api/v1/tags/attach session
 POST /api/v1/team/invitations admin
@@ -337,6 +347,7 @@ POST /api/v1/webhooks/git/{appID} public
 POST /api/v1/webhooks/github/app/events public
 POST /api/v1/webhooks/gitlab/system public
 POST /mcp public
+PUT /api/v1/alert-rules/{ruleID} admin
 PUT /api/v1/applications/{appID}/additional-destinations session
 PUT /api/v1/applications/{appID}/files/content session
 PUT /api/v1/applications/{appID}/maintenance session

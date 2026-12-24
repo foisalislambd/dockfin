@@ -39,6 +39,10 @@
 - [x] Extra environments API
 - [x] Shared env vars API
 - [x] Per-resource env vars CRUD + resolve at deploy
+- [x] Bulk `.env` import/export (paste or file, preview diff, overwrite/skip, locked vars protected, step-up export) for application/database/service and shared vars, via API, UI and MCP (`import_env_vars` / `export_env_vars`); `NEXT_PUBLIC_*`/`VITE_*` keys are marked buildtime on import
+- [x] Favorites: per-user starred projects/environments/applications/databases/services/servers on the dashboard, environment resource cards and the command palette (with recents + quick actions)
+- [x] Alert rules: CPU/memory threshold (sentinel metrics) and container down/unhealthy, per-team channel routing, cooldown + resolved notices, delivery history
+- [x] Gotify and ntfy notification channels (alongside email/Discord/Telegram/Slack/Pushover/webhook)
 
 ## Applications
 - [x] CRUD + update + rollback
@@ -95,7 +99,7 @@
 - [x] Scheduled backup S3 upload
 - [x] Multiple S3 destinations per scheduled backup
 - [x] Patch API (`PATCH /databases/{id}`) + Configuration tab UI for `is_public`/`public_port` (requires restart/redeploy to take effect on the running container)
-- [x] Import backup (upload a dump, stored under `/data/dockfin/backups`, optional immediate restore)
+- [x] Import backup (multipart streaming upload up to 2 GiB with progress, format-validated per engine, stored under `/data/dockfin/backups`, optional immediate restore; legacy base64 JSON form kept for small dumps)
 - [x] Logs tab (SSE stream from the `dockfin-db-{id}` container, mirrors application logs)
 - [x] Terminal tab (reuses `ServerTerminal` against the database container)
 - [x] Metrics tab (links to the destination server's host metrics)
@@ -126,6 +130,10 @@
 - [x] Shared Variables server-scope hub (`/shared-variables?scope=server&server_id=...`, server picker, deep-link from Server → Settings)
 - [x] Instance backup restore (Settings → Backup, confirm `RESTORE`)
 - [x] Service volume backups (list/run/restore + scheduled)
+- [x] Named Docker volume coverage in app/service backups (scheduled + manual): host dirs plus every compose-project named volume in one archive; restore stops the stack first and restarts it
+- [x] Restore-from-S3 for database/application/service backups (download recorded replica, decrypt, restore; confirm required)
+- [x] Manual backups replicate to S3 (requested destinations, else the resource's scheduled destinations)
+- [x] Volume archive import for applications/services (multipart `.tar.gz` up to 2 GiB, traversal/symlink guards, Dockfin or plain single-volume archives)
 - [x] Database dump/restore for MongoDB, ClickHouse, Dragonfly
 - [x] SSH jump host / bastion (`jump_host_id` on servers)
 - [x] Team audit log (`GET /audit-logs` + Audit nav)

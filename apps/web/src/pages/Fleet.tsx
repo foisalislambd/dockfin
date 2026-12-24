@@ -40,16 +40,16 @@ export function FleetPage() {
         </label>
       ) : null}
       {!fleet.isLoading && !fleet.error ? (
-        <div className="panel-card overflow-x-auto" tabIndex={0} aria-label="Server fleet">
-          <table className="panel-table min-w-[40rem]">
+        <div className="panel-card overflow-hidden" aria-label="Server fleet">
+          <table className="panel-table">
             <thead>
               <tr>
                 <th>Server</th>
-                <th>Proxy</th>
+                <th className="hidden md:table-cell">Proxy</th>
                 <th>CPU</th>
                 <th>Memory</th>
-                <th>Disk</th>
-                <th>Sampled</th>
+                <th className="hidden sm:table-cell">Disk</th>
+                <th className="hidden lg:table-cell">Sampled</th>
               </tr>
             </thead>
             <tbody>
@@ -68,14 +68,14 @@ export function FleetPage() {
                       {s.reachable ? 'Reachable' : 'Unreachable'}
                     </div>
                   </td>
-                  <td className="text-gray-600 dark:text-gray-300">
+                  <td className="hidden text-gray-600 md:table-cell dark:text-gray-300">
                     {s.proxy_type || 'traefik'}
                     <div className="text-xs text-gray-500">{s.proxy_status || 'unknown'}</div>
                   </td>
                   <td>{s.cpu_percent == null ? '—' : `${Math.round(s.cpu_percent)}%`}</td>
                   <td>{pct(s.memory_used_bytes, s.memory_total_bytes)}</td>
-                  <td>{pct(s.disk_used_bytes, s.disk_total_bytes)}</td>
-                  <td className="text-xs text-gray-500">
+                  <td className="hidden sm:table-cell">{pct(s.disk_used_bytes, s.disk_total_bytes)}</td>
+                  <td className="hidden text-xs text-gray-500 lg:table-cell">
                     {s.recorded_at ? new Date(s.recorded_at).toLocaleString() : 'No sample yet'}
                   </td>
                 </tr>

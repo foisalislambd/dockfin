@@ -236,6 +236,7 @@ func mcpAppsAppView(a *store.Application) map[string]any {
 		"id": a.ID, "name": a.Name, "description": a.Description,
 		"status": a.Status, "build_pack": a.BuildPack, "fqdn": a.FQDN,
 		"domains":                    proxy.HostsFromDomainList(a.FQDN),
+		"docker_compose_domains":     parseComposeDomains(a.DockerComposeDomains),
 		"environment_id":             a.EnvironmentID,
 		"destination_id":             a.DestinationID,
 		"git_repository":             redact.Secrets(a.GitRepository),
@@ -502,7 +503,7 @@ func mcpToolsApps() []mcpTool {
 			}, "environment_id", "name"),
 			Handler: mcpAppsCreateApplication},
 		{Name: "update_application", Group: "applications", Scope: scopeWrite,
-			Description: "Update safe application fields only (name, description, git repo/branch, build pack, base/compose/dockerfile locations, ports, registry image). Host-impacting fields, domains and destination changes are not available here.",
+			Description: "Update safe application fields only (name, description, git repo/branch, build pack, base/compose/dockerfile locations, ports, registry image, per-unit docker_compose_domains for compose apps). Host-impacting fields and destination changes are not available here; plain domains use add_domain/remove_domain.",
 			InputSchema: schemaObj(map[string]any{
 				"id": idProp("Application"), "name": propStr("Name"), "description": propStr("Description"),
 				"git_repository": propStr("Git repository URL or owner/repo"), "git_branch": propStr("Git branch"),
@@ -570,13 +571,15 @@ func mcpToolsApps() []mcpTool {
 			}, "confirm"),
 			Handler: mcpAppsDeleteEnvVar},
 		{Name: "list_domains", Group: "applications", Scope: scopeRead,
-			Description: "List domains assigned to an application.",
+			Description: "List domains assigned to an application, including per-unit docker_compose_domains for compose apps.",
 			InputSchema: schemaObj(map[string]any{"id": idProp("Application")}, "id"),
 			Handler:     mcpAppsListDomains},
 		{Name: "add_domain", Group: "applications", Scope: scopeWrite,
-			Description: "Add a domain to an application (validated and claimed instance-wide).",
+			Description: "Add a domain to an application (validated and claimed instance-wide). For compose apps pass unit (and optional port) to route it to that compose unit.",
 			InputSchema: schemaObj(map[string]any{
 				"id": idProp("Application"), "domain": propStr("Domain, e.g. app.example.com"),
+				"unit": propStr("Compose unit this domain routes to (compose apps)"),
+				"port": propInt("Container port on that unit (with unit)"),
 			}, "id", "domain"),
 			Handler: mcpAppsAddDomain},
 		{Name: "remove_domain", Group: "applications", Scope: scopeDestructive, Destructive: true,
@@ -1478,17 +1481,58 @@ func mcpAppsUpdateApplication(ctx context.Context, b *mcpBackend, args map[strin
 		app.DockerRegistryImageTag = tag
 		changed = true
 	}
+	domainsChanged := false
+	aggFQDN := ""
+	if mcpAppsHas(args, "docker_compose_domains") {
+		raw, err := json.Marshal(args["docker_compose_domains"])
+		if err != nil {
+			return nil, fmt.Errorf("invalid docker_compose_domains")
+		}
+		domains := parseComposeDomains(raw)
+		if msg := validateComposeDomains(domains); msg != "" {
+			return nil, fmt.Errorf("%s", msg)
+		}
+		agg := aggregateComposeDomains(domains)
+		if agg != "" && !isValidHostnameList(agg) {
+			return nil, fmt.Errorf("invalid fqdn in docker_compose_domains")
+		}
+		normalized, err := json.Marshal(domains)
+		if err != nil {
+			return nil, fmt.Errorf("invalid docker_compose_domains")
+		}
+		app.DockerComposeDomains = normalized
+		if agg != "" {
+			aggFQDN = proxy.NormalizeDomains(agg)
+		} else {
+			aggFQDN = app.FQDN
+		}
+		domainsChanged = true
+		changed = true
+	}
 	if !changed {
 		return nil, fmt.Errorf("no updatable fields provided")
 	}
-	if err := b.api.Store.UpdateApplication(ctx, app); err != nil {
+	var warnings []string
+	if domainsChanged {
+		// Claims the aggregate hosts and persists the whole app (incl.
+		// the per-unit map) in one update, mirroring the HTTP handler.
+		w, err := b.mcpAppsSetAppFQDN(ctx, app, aggFQDN)
+		if err != nil {
+			return nil, err
+		}
+		warnings = w
+	} else if err := b.api.Store.UpdateApplication(ctx, app); err != nil {
 		return nil, err
 	}
 	fresh, err := b.api.Store.GetApplication(ctx, b.teamID, app.ID)
 	if err != nil {
 		return nil, err
 	}
-	return mcpAppsAppView(fresh), nil
+	view := mcpAppsAppView(fresh)
+	if len(warnings) > 0 {
+		view["dns_warnings"] = warnings
+	}
+	return view, nil
 }
 
 func mcpAppsDeployApplication(ctx context.Context, b *mcpBackend, args map[string]any) (any, error) {
@@ -1751,7 +1795,7 @@ func mcpAppsListDomains(ctx context.Context, b *mcpBackend, args map[string]any)
 		return nil, err
 	}
 	domains := mcpAppsDomainList(app)
-	return map[string]any{"id": app.ID, "fqdn": app.FQDN, "domains": domains, "count": len(domains)}, nil
+	return map[string]any{"id": app.ID, "fqdn": app.FQDN, "domains": domains, "count": len(domains), "docker_compose_domains": parseComposeDomains(app.DockerComposeDomains)}, nil
 }
 
 // mcpAppsSetAppFQDN claims the new FQDN, persists it and rewrites domain env,
@@ -1791,18 +1835,61 @@ func mcpAppsAddDomain(ctx context.Context, b *mcpBackend, args map[string]any) (
 	}
 	entry := proxy.NormalizeDomains(domain)
 	host := proxy.HostFromDomainEntry(entry)
+	unit := strings.TrimSpace(argStr(args, "unit"))
+	port := argInt(args, "port", 0)
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("port out of range")
+	}
+	if unit != "" {
+		domains := parseComposeDomains(app.DockerComposeDomains)
+		e := domains[unit]
+		// Append to the unit's domain list unless already routed there.
+		routed := false
+		for _, have := range proxy.HostsFromDomainList(e.Domain) {
+			if have == host {
+				routed = true
+			}
+		}
+		if !routed {
+			if strings.TrimSpace(e.Domain) == "" {
+				e.Domain = entry
+			} else {
+				e.Domain = e.Domain + "," + entry
+			}
+		}
+		if port > 0 {
+			e.Port = &port
+		}
+		domains[unit] = e
+		if msg := validateComposeDomains(domains); msg != "" {
+			return nil, fmt.Errorf("%s", msg)
+		}
+		raw, err := json.Marshal(domains)
+		if err != nil {
+			return nil, err
+		}
+		app.DockerComposeDomains = raw
+	}
 	for _, have := range proxy.HostsFromDomainList(app.FQDN) {
-		if have == host {
+		if have == host && unit == "" {
 			return map[string]any{"id": app.ID, "fqdn": app.FQDN, "domains": mcpAppsDomainList(app), "status": "already_present"}, nil
 		}
 	}
 	entries := proxy.SplitDomainEntries(app.FQDN)
-	entries = append(entries, entry)
+	present := false
+	for _, have := range proxy.HostsFromDomainList(app.FQDN) {
+		if have == host {
+			present = true
+		}
+	}
+	if !present {
+		entries = append(entries, entry)
+	}
 	warnings, err := b.mcpAppsSetAppFQDN(ctx, app, proxy.NormalizeDomains(strings.Join(entries, ",")))
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{"id": app.ID, "fqdn": app.FQDN, "domains": mcpAppsDomainList(app), "status": "added"}
+	out := map[string]any{"id": app.ID, "fqdn": app.FQDN, "domains": mcpAppsDomainList(app), "status": "added", "docker_compose_domains": parseComposeDomains(app.DockerComposeDomains)}
 	if len(warnings) > 0 {
 		out["dns_warnings"] = warnings
 	}
@@ -1831,6 +1918,24 @@ func mcpAppsRemoveDomain(ctx context.Context, b *mcpBackend, args map[string]any
 		}
 		kept = append(kept, entry)
 	}
+	// Also strip the host from the per-unit map, or the next deploy
+	// would keep routing it to its unit.
+	domains := parseComposeDomains(app.DockerComposeDomains)
+	for unit, e := range domains {
+		var unitKept []string
+		for _, entry := range proxy.SplitDomainEntries(e.Domain) {
+			if proxy.HostFromDomainEntry(entry) == host {
+				removed = true
+				continue
+			}
+			unitKept = append(unitKept, entry)
+		}
+		e.Domain = strings.Join(unitKept, ",")
+		domains[unit] = e
+	}
+	if raw, err := json.Marshal(domains); err == nil {
+		app.DockerComposeDomains = raw
+	}
 	if !removed {
 		return nil, fmt.Errorf("domain %s is not assigned to this application", host)
 	}
@@ -1838,7 +1943,7 @@ func mcpAppsRemoveDomain(ctx context.Context, b *mcpBackend, args map[string]any
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{"id": app.ID, "fqdn": app.FQDN, "domains": mcpAppsDomainList(app), "status": "removed"}
+	out := map[string]any{"id": app.ID, "fqdn": app.FQDN, "domains": mcpAppsDomainList(app), "status": "removed", "docker_compose_domains": parseComposeDomains(app.DockerComposeDomains)}
 	if len(warnings) > 0 {
 		out["dns_warnings"] = warnings
 	}

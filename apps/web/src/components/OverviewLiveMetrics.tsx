@@ -391,7 +391,7 @@ function DonutChart({ slices }: { slices: ContainerSlice[] }) {
       </svg>
       {active && tip ? (
         <div
-          className="pointer-events-none absolute z-10 max-w-[14rem] rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 shadow-lg dark:border-gray-700 dark:bg-gray-900"
+          className="pointer-events-none absolute z-10 max-w-[14rem] rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 shadow-sm dark:border-gray-700 dark:bg-gray-900"
           style={{ left: tip.x + 12, top: tip.y - 8, transform: 'translateY(-100%)' }}
         >
           <p className="text-[12px] font-semibold text-gray-900 dark:text-white">{active.name}</p>

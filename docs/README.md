@@ -2,10 +2,10 @@
 
 ## Install (production)
 
-Pulls the pinned **`ghcr.io/foisalislambd/dockfin:2.6.1`** image from GitHub Packages (not `latest`), then starts the stack:
+Pulls the pinned **`ghcr.io/foisalislambd/dockfin:2.7.0`** image from GitHub Packages (not `latest`), then starts the stack:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.1/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.0/scripts/install.sh | sudo bash
 ```
 
 The installer prints a one-time setup link (`https://YOUR_SERVER_IP/register?setup=…`, Let's Encrypt IP certificate; plain `http://YOUR_SERVER_IP:8000/` is the fallback while issuance is pending). The first registration must present that setup token, so a scanner that reaches the panel first cannot claim the instance. Register promptly anyway; a panel domain (Settings → Domain) is optional.
@@ -18,8 +18,22 @@ Full user guide: [README](../README.md)
 
 | Doc | Description |
 |-----|-------------|
+| [getting-started.md](getting-started.md) | Install, first project, first deploy |
+| [deploy.md](deploy.md) | Static, Next.js, Node API, Go, Python, Docker image |
+| [deploy-compose.md](deploy-compose.md) | Compose web + API + database; separate frontend/API domains, CORS, heavy/OCR services |
+| [deploy-wordpress.md](deploy-wordpress.md) | WordPress and one-click templates |
+| [domains-and-ssl.md](domains-and-ssl.md) | Domains per app/service, DNS, automatic HTTPS |
+| [environment-variables.md](environment-variables.md) | Env vars, magic `SERVICE_*`, shared vars, .env import via CLI |
+| [database-import-restore.md](database-import-restore.md) | Import dumps (panel + large files over SSH), restore |
+| [volumes-and-uploads.md](volumes-and-uploads.md) | Persistent storage, uploads, moving files in |
+| [backups.md](backups.md) | Database, volume, and instance backups |
+| [git-auto-deploy.md](git-auto-deploy.md) | Deploy on git push, preview deployments |
+| [migrate-to-dockfin.md](migrate-to-dockfin.md) | Migrate from Coolify, nginx, or a manual VPS |
+| [ai-agents-mcp.md](ai-agents-mcp.md) | Let Claude/Cursor operate Dockfin: setup, scopes, prompts, tool catalog |
+| [troubleshooting.md](troubleshooting.md) | Failed deploys, ports, SSL, CORS, healthchecks |
+| [COOLIFY-PARITY.md](COOLIFY-PARITY.md) | Parity matrix vs Coolify |
 | [PRODUCTION.md](PRODUCTION.md) | Trust boundary, HTTPS, backups, upgrade |
-| [MCP.md](MCP.md) | MCP server, scoped tokens, stdio bridge |
+| [MCP.md](MCP.md) | MCP server reference: endpoints, scoped tokens, stdio bridge |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Control plane design |
 | [FEATURES.md](FEATURES.md) | Feature parity checklist |
 | [VPS-SMOKE-TEST.md](VPS-SMOKE-TEST.md) | One-click VPS smoke test |

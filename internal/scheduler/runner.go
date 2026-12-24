@@ -33,6 +33,7 @@ type Runner struct {
 	// Guards so a slow health/proxy/reconcile pass cannot stack up or
 	// block the minute tick (which would skip cron minutes entirely).
 	healthMu    sync.Mutex
+	alertsMu    sync.Mutex
 	repairMu    sync.Mutex
 	reconcileMu sync.Mutex
 	// Bounds concurrent scheduled task/backup executions so one tenant
@@ -127,6 +128,7 @@ func (r *Runner) tick(ctx context.Context) {
 	// cannot delay or skip the next minute's cron jobs.
 	go r.guarded(ctx, &r.repairMu, "proxy repair", r.repairProxyNetworks)
 	go r.guarded(ctx, &r.healthMu, "server health", r.runServerHealth)
+	go r.guarded(ctx, &r.alertsMu, "alert rules", r.runAlertRules)
 	go r.guarded(ctx, &r.reconcileMu, "runner reconcile", func(ctx context.Context) {
 		githubrunner.Reconcile(ctx, r.Store, r.SSH, r.Logger)
 	})
@@ -527,12 +529,24 @@ func (r *Runner) executeApplicationBackup(ctx context.Context, b store.Scheduled
 		paths = []string{"/data/dockfin/applications/" + app.ID.String() + "/volumes"}
 	}
 	paths = backup.FilterExistingPaths(client, paths)
-	if len(paths) == 0 {
-		r.finishBackup(ctx, execID, "failed", 0, "no volume paths found on server — deploy first or add volumes")
+	var namedVolumes []string
+	if b.VolumeID == nil {
+		// Compose apps keep data in named Docker volumes, which the
+		// host-path list above does not cover.
+		var derr error
+		namedVolumes, derr = backup.DiscoverNamedVolumes(client, "dockfin-"+app.ID.String()[:8], app.DockerCompose, app.DockerComposeRaw)
+		if derr != nil {
+			r.finishBackup(ctx, execID, "failed", 0, derr.Error())
+			done = true
+			return
+		}
+	}
+	if len(paths) == 0 && len(namedVolumes) == 0 {
+		r.finishBackup(ctx, execID, "failed", 0, "no volume paths or named volumes found on server — deploy first or add volumes")
 		done = true
 		return
 	}
-	if err := backup.TarHostPaths(client, path, paths); err != nil {
+	if err := backup.CreateVolumeArchive(client, path, paths, namedVolumes); err != nil {
 		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return
@@ -588,13 +602,21 @@ func (r *Runner) executeServiceBackup(ctx context.Context, b store.ScheduledBack
 	}
 	hostDir := "/data/dockfin/services/" + svc.ID.String()
 	paths := backup.FilterExistingPaths(client, []string{hostDir})
-	if len(paths) == 0 {
-		r.finishBackup(ctx, execID, "failed", 0, "no service files found on server — deploy first")
+	// One-click services keep their data in named Docker volumes;
+	// tarring only the host dir would miss it.
+	namedVolumes, derr := backup.DiscoverNamedVolumes(client, "dockfin-svc-"+svc.ID.String()[:8], svc.DockerCompose, svc.DockerComposeRaw)
+	if derr != nil {
+		r.finishBackup(ctx, execID, "failed", 0, derr.Error())
+		done = true
+		return
+	}
+	if len(paths) == 0 && len(namedVolumes) == 0 {
+		r.finishBackup(ctx, execID, "failed", 0, "no service files or named volumes found on server — deploy first")
 		done = true
 		return
 	}
 	out := backup.ServiceVolumeArchivePath(svc.ID.String(), filename)
-	if err := backup.TarHostPaths(client, out, paths); err != nil {
+	if err := backup.CreateVolumeArchive(client, out, paths, namedVolumes); err != nil {
 		r.finishBackup(ctx, execID, "failed", 0, err.Error())
 		done = true
 		return

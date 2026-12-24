@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Bell, Hash, Mail, MessageCircle, Send, Webhook } from 'lucide-react'
+import { Bell, Hash, Mail, MessageCircle, Radio, Send, Webhook } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useToast } from '../components/Toast'
 import { TabbedPageSkeleton } from '../components/ui/Skeleton'
@@ -9,6 +9,7 @@ import { Btn } from '../components/ui/Button'
 import { Header } from '../components/ui/Header'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
+import { AlertsPanel } from '../components/AlertsPanel'
 
 const CHANNELS = [
   { id: 'email', label: 'Email', hint: 'Team inbox', icon: Mail },
@@ -17,6 +18,8 @@ const CHANNELS = [
   { id: 'slack', label: 'Slack', hint: 'Incoming webhook', icon: MessageCircle },
   { id: 'pushover', label: 'Pushover', hint: 'Phone alerts', icon: Bell },
   { id: 'webhook', label: 'Webhook', hint: 'HTTP POST', icon: Webhook },
+  { id: 'gotify', label: 'Gotify', hint: 'Self-hosted push', icon: Bell },
+  { id: 'ntfy', label: 'ntfy', hint: 'Topic push', icon: Radio },
 ] as const
 
 type ChannelId = (typeof CHANNELS)[number]['id']
@@ -54,6 +57,13 @@ const EVENT_GROUPS: { title: string; events: { id: string; label: string; help?:
     ],
   },
   {
+    title: 'Alerts',
+    events: [
+      { id: 'alert_firing', label: 'Alert firing', help: 'An alert rule breached its threshold.' },
+      { id: 'alert_resolved', label: 'Alert resolved' },
+    ],
+  },
+  {
     title: 'Server',
     events: [
       { id: 'docker_cleanup_success', label: 'Docker cleanup success' },
@@ -77,6 +87,7 @@ const DEFAULT_EVENTS = [
   'server_unreachable',
   'server_patch',
   'traefik_outdated',
+  'alert_firing',
 ]
 
 const fieldClass =
@@ -104,6 +115,15 @@ type SlackCfg = { webhook_url: string }
 type TelegramCfg = { bot_token: string; chat_id: string; thread_ids: Record<string, string> }
 type PushoverCfg = { user_key: string; api_token: string }
 type WebhookCfg = { url: string; headers: Record<string, string> }
+type GotifyCfg = { server_url: string; token: string; priority: number }
+type NtfyCfg = {
+  server_url: string
+  topic: string
+  token: string
+  username: string
+  password: string
+  priority: string
+}
 
 function defaultConfig(ch: ChannelId): Record<string, unknown> {
   switch (ch) {
@@ -134,6 +154,10 @@ function defaultConfig(ch: ChannelId): Record<string, unknown> {
       return { user_key: '', api_token: '' }
     case 'webhook':
       return { url: '', headers: {} }
+    case 'gotify':
+      return { server_url: '', token: '', priority: 0 }
+    case 'ntfy':
+      return { server_url: 'https://ntfy.sh', topic: '', token: '', username: '', password: '', priority: '' }
   }
 }
 
@@ -357,6 +381,10 @@ export function NotificationsPage() {
             {tab === 'webhook' && (
               <WebhookFields cfg={config as unknown as WebhookCfg} setCfg={setCfg} />
             )}
+            {tab === 'gotify' && (
+              <GotifyFields cfg={config as unknown as GotifyCfg} setCfg={setCfg} />
+            )}
+            {tab === 'ntfy' && <NtfyFields cfg={config as unknown as NtfyCfg} setCfg={setCfg} />}
           </div>
 
           <div className="panel-card p-5">
@@ -406,6 +434,8 @@ export function NotificationsPage() {
             </div>
           </div>
         </div>
+
+      <AlertsPanel />
 
       {testEmailOpen && (
         <Modal title="Send test email" onClose={() => setTestEmailOpen(false)}>
@@ -704,6 +734,93 @@ function WebhookFields({
         </p>
       ) : null}
       <FieldHelp>Dockfin sends a POST to this URL when a selected event fires.</FieldHelp>
+    </div>
+  )
+}
+
+function GotifyFields({
+  cfg,
+  setCfg,
+}: {
+  cfg: GotifyCfg
+  setCfg: (p: Record<string, unknown>) => void
+}) {
+  return (
+    <div className="space-y-3">
+      <Input
+        label="Gotify server URL"
+        value={cfg.server_url || ''}
+        onChange={(v) => setCfg({ server_url: v })}
+      />
+      <label className="block text-sm">
+        <span className="mb-1 block text-gray-500 dark:text-gray-400">Application token</span>
+        <input
+          type="password"
+          value={cfg.token || ''}
+          onChange={(e) => setCfg({ token: e.target.value })}
+          className={fieldClass}
+          placeholder="Leave blank to keep"
+        />
+      </label>
+      <FieldHelp>
+        Create an application in Gotify and paste its token. Critical events use priority 8,
+        others 5, unless you set a fixed priority (1–10) via the API.
+      </FieldHelp>
+    </div>
+  )
+}
+
+function NtfyFields({
+  cfg,
+  setCfg,
+}: {
+  cfg: NtfyCfg
+  setCfg: (p: Record<string, unknown>) => void
+}) {
+  return (
+    <div className="space-y-3">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Input
+          label="ntfy server URL"
+          value={cfg.server_url || ''}
+          onChange={(v) => setCfg({ server_url: v })}
+        />
+        <Input label="Topic" value={cfg.topic || ''} onChange={(v) => setCfg({ topic: v })} />
+      </div>
+      <label className="block text-sm">
+        <span className="mb-1 block text-gray-500 dark:text-gray-400">
+          Access token (optional)
+        </span>
+        <input
+          type="password"
+          value={cfg.token || ''}
+          onChange={(e) => setCfg({ token: e.target.value })}
+          className={fieldClass}
+          placeholder="Leave blank to keep"
+        />
+      </label>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Input
+          label="Username (optional)"
+          value={cfg.username || ''}
+          onChange={(v) => setCfg({ username: v })}
+          required={false}
+        />
+        <label className="block text-sm">
+          <span className="mb-1 block text-gray-500 dark:text-gray-400">Password (optional)</span>
+          <input
+            type="password"
+            value={cfg.password || ''}
+            onChange={(e) => setCfg({ password: e.target.value })}
+            className={fieldClass}
+            placeholder="Leave blank to keep"
+          />
+        </label>
+      </div>
+      <FieldHelp>
+        Subscribe to the topic in the ntfy app. Anyone who knows a public topic name can read it —
+        use a long random topic or a token-protected server.
+      </FieldHelp>
     </div>
   )
 }

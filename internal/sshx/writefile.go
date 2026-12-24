@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"path"
 	"strings"
 
@@ -124,4 +125,67 @@ func writeFile(client *ssh.Client, remotePath string, data []byte, forceMode str
 		return fmt.Errorf("write remote file: %v %s", err, errBuf.String())
 	}
 	return nil
+}
+
+// WriteFileStreamPrivate streams r to a remote path (0600, temp file +
+// rename, parent dir created) in bounded memory and returns the byte
+// count. It refuses to write more than maxBytes (when > 0): the remote
+// temp file is removed and an error returned, so an oversized upload
+// never lands as a partial file at the target path. Unlike WriteFile
+// there is no base64 inflation.
+func WriteFileStreamPrivate(client *ssh.Client, remotePath string, r io.Reader, maxBytes int64) (int64, error) {
+	if client == nil {
+		return 0, fmt.Errorf("nil ssh client")
+	}
+	if !ValidRemotePath(remotePath) {
+		return 0, fmt.Errorf("invalid remote path")
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return 0, err
+	}
+	defer session.Close()
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return 0, err
+	}
+	var errBuf strings.Builder
+	session.Stderr = &errBuf
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return 0, err
+	}
+	tmpPath := remotePath + ".dockfin-tmp-" + hex.EncodeToString(suffix[:])
+	dir := path.Dir(remotePath)
+	cmd := fmt.Sprintf("umask 077; mkdir -p %s && cat > %s && chmod 600 %s && mv -f %s %s",
+		shellQuote(dir), shellQuote(tmpPath), shellQuote(tmpPath),
+		shellQuote(tmpPath), shellQuote(remotePath))
+	if err := session.Start(cmd); err != nil {
+		_ = stdin.Close()
+		return 0, fmt.Errorf("write remote file: %v", err)
+	}
+	cleanup := func() { _, _, _ = RunArgs(client, "rm", "-f", tmpPath) }
+	var src io.Reader = r
+	if maxBytes > 0 {
+		src = io.LimitReader(r, maxBytes+1)
+	}
+	written, copyErr := io.Copy(stdin, src)
+	_ = stdin.Close()
+	waitErr := session.Wait()
+	if maxBytes > 0 && written > maxBytes {
+		// The rename may already have happened; remove the target too
+		// rather than keep an oversized file the caller rejected.
+		cleanup()
+		_, _, _ = RunArgs(client, "rm", "-f", remotePath)
+		return written, fmt.Errorf("file too large (max %d bytes)", maxBytes)
+	}
+	if copyErr != nil {
+		cleanup()
+		return written, fmt.Errorf("write remote file: %v %s", copyErr, errBuf.String())
+	}
+	if waitErr != nil {
+		cleanup()
+		return written, fmt.Errorf("write remote file: %v %s", waitErr, errBuf.String())
+	}
+	return written, nil
 }

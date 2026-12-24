@@ -32,7 +32,13 @@ import { useConfirm } from '../components/ConfirmDialog'
 import { AppOverview, DeploymentRows, isRunningStatus, isScanningDeployment, primaryVisitUrl } from '../components/AppOverview'
 import { ConfigSideNav } from '../components/ConfigSideNav'
 import { DangerConfirmModal, DangerZoneCard } from '../components/DangerConfirmModal'
-import { DomainsPanel, domainsWantAutoHttps, normalizeDomains } from '../components/DomainsPanel'
+import {
+  appendDomainEntry,
+  DomainsPanel,
+  domainsWantAutoHttps,
+  normalizeDomains,
+  splitDomainEntries,
+} from '../components/DomainsPanel'
 import { EnvVarsPanel } from '../components/EnvVarsPanel'
 import { LinksMenu } from '../components/LinksMenu'
 import { MoveResourcePanel } from '../components/MoveResourcePanel'
@@ -49,6 +55,7 @@ import { ScheduledTasksPanel } from '../components/ScheduledTasksPanel'
 import { FileBrowser } from '../components/FileBrowser'
 import { MaintenancePanel } from '../components/MaintenancePanel'
 import { S3DestinationPicker, S3ReplicaStatus, s3DestinationLabel } from '../components/S3Destinations'
+import { RestoreFromS3Button, VolumeImportPanel } from '../components/BackupImport'
 import { ServerTerminal } from '../components/Terminal'
 import { CodeEditor } from '../components/CodeEditor'
 import { LiveLogViewer } from '../components/LiveLogViewer'
@@ -604,6 +611,7 @@ export function ApplicationDetailPage() {
   const [httpBasicAuthPassword, setHttpBasicAuthPassword] = useState('')
   const [clearHttpBasicAuth, setClearHttpBasicAuth] = useState(false)
   const [serviceDomains, setServiceDomains] = useState<Record<string, string>>({})
+  const [serviceDomainPorts, setServiceDomainPorts] = useState<Record<string, string>>({})
   const [showRawCompose, setShowRawCompose] = useState(true)
   const [loadComposeBusy, setLoadComposeBusy] = useState(false)
   const [health, setHealth] = useState({
@@ -649,6 +657,7 @@ export function ApplicationDetailPage() {
     setCfg(emptyAppCfg())
     setExtraDestIds([])
     setServiceDomains({})
+    setServiceDomainPorts({})
     setShowRawCompose(true)
     setHealth({
       health_check_enabled: false,
@@ -691,15 +700,20 @@ export function ApplicationDetailPage() {
     setHttpBasicAuthPassword('')
     setClearHttpBasicAuth(false)
     const domains: Record<string, string> = {}
+    const domainPorts: Record<string, string> = {}
     const rawDomains = updated.docker_compose_domains || {}
     for (const [k, v] of Object.entries(rawDomains)) {
       domains[k] = typeof v === 'string' ? v : v?.domain || ''
+      const port = typeof v === 'string' ? undefined : v?.port
+      if (port) domainPorts[k] = String(port)
     }
     for (const u of updated.compose_units || []) {
       if (u.domain && !domains[u.name]) domains[u.name] = u.domain
+      if (u.port && !domainPorts[u.name]) domainPorts[u.name] = String(u.port)
       if (!(u.name in domains) && !u.is_database) domains[u.name] = ''
     }
     setServiceDomains(domains)
+    setServiceDomainPorts(domainPorts)
     setHealth(healthFromApp(updated))
     setLimits({
       limits_memory: updated.limits_memory || '',
@@ -742,15 +756,20 @@ export function ApplicationDetailPage() {
     setHttpBasicAuthPassword('')
     setClearHttpBasicAuth(false)
     const domains: Record<string, string> = {}
+    const domainPorts: Record<string, string> = {}
     const rawDomains = updated.docker_compose_domains || {}
     for (const [k, v] of Object.entries(rawDomains)) {
       domains[k] = typeof v === 'string' ? v : v?.domain || ''
+      const port = typeof v === 'string' ? undefined : v?.port
+      if (port) domainPorts[k] = String(port)
     }
     for (const u of updated.compose_units || []) {
       if (u.domain && !domains[u.name]) domains[u.name] = u.domain
+      if (u.port && !domainPorts[u.name]) domainPorts[u.name] = String(u.port)
       if (!(u.name in domains) && !u.is_database) domains[u.name] = ''
     }
     setServiceDomains(domains)
+    setServiceDomainPorts(domainPorts)
     setHealth(healthFromApp(updated))
     setLimits({
       limits_memory: updated.limits_memory || '',
@@ -765,7 +784,10 @@ export function ApplicationDetailPage() {
   const save = useMutation({
     mutationFn: (patch?: Partial<AppCfg> & Record<string, unknown>) => {
       const docker_compose_domains = Object.fromEntries(
-        Object.entries(serviceDomains).map(([k, v]) => [k, { domain: v }]),
+        Object.entries(serviceDomains).map(([k, v]) => {
+          const port = Number(serviceDomainPorts[k])
+          return [k, port > 0 ? { domain: v, port } : { domain: v }]
+        }),
       )
       const body: Record<string, unknown> = {
         ...cfg,
@@ -1692,8 +1714,9 @@ export function ApplicationDetailPage() {
                   <div className="panel-card space-y-3 p-4">
                     <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Domains</h3>
                     <p className="text-xs text-gray-500 dark:text-gray-400">
-                      One domain (or comma-separated list) per compose service. Use Generate Domain for
-                      magic sslip/nip URLs.
+                      One domain (or comma-separated list) per compose service, routed to that
+                      service on its port (blank = auto-detect). Use Generate Domain for magic
+                      sslip/nip URLs.
                     </p>
                     {(a.compose_units || [])
                       .filter((u) => !u.is_database)
@@ -1705,6 +1728,19 @@ export function ApplicationDetailPage() {
                               value={serviceDomains[u.name] || ''}
                               onChange={(v) =>
                                 setServiceDomains((d) => ({ ...d, [u.name]: v }))
+                              }
+                              required={false}
+                            />
+                          </div>
+                          <div className="w-28">
+                            <Input
+                              label={`Port for ${u.name}`}
+                              value={serviceDomainPorts[u.name] || ''}
+                              onChange={(v) =>
+                                setServiceDomainPorts((d) => ({
+                                  ...d,
+                                  [u.name]: v.replace(/[^0-9]/g, ''),
+                                }))
                               }
                               required={false}
                             />
@@ -1722,7 +1758,11 @@ export function ApplicationDetailPage() {
                                 .then((res) => {
                                   const url = res.fqdn || res.url || ''
                                   if (!url) throw new Error('No domain returned')
-                                  setServiceDomains((d) => ({ ...d, [u.name]: url }))
+                                  setServiceDomains((d) => {
+                                    const existing = splitDomainEntries(d[u.name] || '')
+                                    const next = appendDomainEntry(existing, url)
+                                    return { ...d, [u.name]: next.join(',') }
+                                  })
                                   toast.success(`Domain for ${u.name}`)
                                 })
                                 .catch((err: Error) => toast.error(err.message || 'Generate failed'))
@@ -3323,7 +3363,7 @@ function ApplicationBackupsPanel({ appId }: { appId: string }) {
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['scheduled-backups'] }),
   })
   const runNow = useMutation({
-    mutationFn: () => api.runApplicationBackup(appId),
+    mutationFn: () => api.runApplicationBackup(appId, s3Ids),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['app-backups', appId] }),
   })
   const restoreBackup = useMutation({
@@ -3331,6 +3371,16 @@ function ApplicationBackupsPanel({ appId }: { appId: string }) {
       api.restoreApplicationBackup(appId, { execution_id: executionId }),
     onSuccess: () => toast.success('Backup restored'),
     onError: (e: Error) => toast.error(e.message || 'Restore failed'),
+  })
+  const restoreFromS3 = useMutation({
+    mutationFn: (v: { executionId: string; s3StorageId: string }) =>
+      api.restoreApplicationBackupFromS3(appId, {
+        execution_id: v.executionId,
+        s3_storage_id: v.s3StorageId,
+        confirm: true,
+      }),
+    onSuccess: () => toast.success('Backup restored from S3'),
+    onError: (e: Error) => toast.error(e.message || 'Restore from S3 failed'),
   })
   useEffect(() => {
     runNow.reset()
@@ -3417,6 +3467,15 @@ function ApplicationBackupsPanel({ appId }: { appId: string }) {
                     </button>
                   ) : (
                     '—'
+                  )}{' '}
+                  {b.status === 'finished' && (
+                    <RestoreFromS3Button
+                      execution={b}
+                      pending={restoreFromS3.isPending}
+                      onRestore={(s3StorageId) =>
+                        restoreFromS3.mutate({ executionId: b.id, s3StorageId })
+                      }
+                    />
                   )}
                 </td>
               </tr>
@@ -3431,6 +3490,8 @@ function ApplicationBackupsPanel({ appId }: { appId: string }) {
           </tbody>
         </table>
       </div>
+
+      <VolumeImportPanel kind="application" resourceId={appId} invalidateKey={['app-backups', appId]} />
 
       <div className="panel-card overflow-hidden">
         <div className="border-b border-gray-200 px-3 py-2 text-sm font-medium dark:border-gray-800">

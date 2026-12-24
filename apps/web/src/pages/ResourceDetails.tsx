@@ -39,8 +39,10 @@ import { SqliteDatabaseCard } from '../components/SqliteDatabase'
 import { TrafficSettings, TrafficSummary } from '../components/TrafficAnalytics'
 import { GithubRunners } from '../components/GithubRunners'
 import { S3DestinationPicker, S3ReplicaStatus, s3DestinationLabel } from '../components/S3Destinations'
+import { MAX_IMPORT_BYTES, RestoreFromS3Button, UploadProgress } from '../components/BackupImport'
 import { ResourceTagsPanel } from '../components/ResourceTagsPanel'
 import { LiveLogViewer } from '../components/LiveLogViewer'
+import { HealthcheckNote } from '../components/HealthcheckNote'
 import { BackLink } from '../components/BackLink'
 import { ServiceLogo, logoForDatabaseEngine } from '../components/ServiceLogo'
 import { ServerTerminal } from '../components/Terminal'
@@ -117,18 +119,6 @@ function serverSection(raw?: string): ServerSection {
   return 'general'
 }
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = String(reader.result || '')
-      const comma = result.indexOf(',')
-      resolve(comma >= 0 ? result.slice(comma + 1) : result)
-    }
-    reader.onerror = () => reject(reader.error || new Error('Failed to read file'))
-    reader.readAsDataURL(file)
-  })
-}
 
 function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
   const qc = useQueryClient()
@@ -174,7 +164,7 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['scheduled-backups'] }),
   })
   const runNow = useMutation({
-    mutationFn: () => api.runDatabaseBackup(dbId),
+    mutationFn: () => api.runDatabaseBackup(dbId, s3Ids),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['db-backups', dbId] }),
   })
   const restore = useMutation({
@@ -184,25 +174,38 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
   })
   const [importFile, setImportFile] = useState<File | null>(null)
   const [importRestore, setImportRestore] = useState(false)
+  const [importProgress, setImportProgress] = useState<number | null>(null)
   const importBackup = useMutation({
     mutationFn: async () => {
       if (!importFile) throw new Error('Choose a file to import')
-      // The API reads JSON bodies up to 1 MiB, so a base64 dump over ~700 KB
-      // cannot succeed today; say so instead of failing with an opaque error.
-      if (importFile.size > 700_000) {
-        throw new Error('This dump is larger than ~700 KB, the current import limit. Restore it from the server instead.')
+      if (importFile.size > MAX_IMPORT_BYTES) {
+        throw new Error('This dump is larger than the 2 GiB import limit.')
       }
-      const contentBase64 = await fileToBase64(importFile)
-      return api.importDatabaseBackup(dbId, {
-        filename: importFile.name,
-        content_base64: contentBase64,
-        restore: importRestore,
-      })
+      setImportProgress(0)
+      try {
+        return await api.importDatabaseBackup(
+          dbId,
+          importFile,
+          { restore: importRestore },
+          setImportProgress,
+        )
+      } finally {
+        setImportProgress(null)
+      }
     },
     onSuccess: () => {
       setImportFile(null)
       void qc.invalidateQueries({ queryKey: ['db-backups', dbId] })
     },
+  })
+  const restoreFromS3 = useMutation({
+    mutationFn: (v: { executionId: string; s3StorageId: string }) =>
+      api.restoreDatabaseBackupFromS3(dbId, {
+        execution_id: v.executionId,
+        s3_storage_id: v.s3StorageId,
+        confirm: true,
+      }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['db-backups', dbId] }),
   })
   useEffect(() => {
     restore.reset()
@@ -297,6 +300,15 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
                     >
                       Restore
                     </button>
+                  )}{' '}
+                  {b.status === 'finished' && (
+                    <RestoreFromS3Button
+                      execution={b}
+                      pending={restoreFromS3.isPending}
+                      onRestore={(s3StorageId) =>
+                        restoreFromS3.mutate({ executionId: b.id, s3StorageId })
+                      }
+                    />
                   )}
                 </td>
               </tr>
@@ -315,7 +327,7 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
       <div className="panel-card space-y-3 p-4">
         <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Import backup</h3>
         <p className="text-sm text-gray-500 dark:text-gray-400">
-          Upload a `.sql` dump (MySQL / MariaDB) or a PostgreSQL custom-format `.dump` / `.backup` (pg_restore) or `.sql` (psql). Files are stored under `/data/dockfin/backups`
+          Upload a `.sql` dump (MySQL / MariaDB) or a PostgreSQL custom-format `.dump` / `.backup` (pg_restore) or `.sql` (psql), Redis `.rdb`/`.aof`, MongoDB `.archive`, or ClickHouse/SQLite `.tar.gz`. Uploads stream (max 2 GiB) and the format is validated before restore. Files are stored under `/data/dockfin/backups`
           and can be restored immediately.
         </p>
         <div className="flex flex-wrap items-end gap-3">
@@ -323,7 +335,7 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
             <span className="mb-1 block text-gray-500 dark:text-gray-400">File</span>
             <input
               type="file"
-              accept=".sql,.dump,.backup"
+              accept=".sql,.dump,.backup,.pgdump,.rdb,.aof,.archive,.tar.gz,.tgz"
               onChange={(e) => setImportFile(e.target.files?.[0] || null)}
               className="panel-field w-full rounded-lg px-3 py-2 text-sm"
             />
@@ -339,6 +351,7 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
           <Btn
             primary
             disabled={!importFile || importBackup.isPending}
+            title={!importFile ? 'Choose a dump file first' : importBackup.isPending ? 'Importing…' : undefined}
             onClick={() => {
               if (!importRestore) {
                 importBackup.mutate()
@@ -361,7 +374,9 @@ function DatabaseBackupsPanel({ dbId }: { dbId: string }) {
             {importBackup.isPending ? 'Importing…' : 'Import'}
           </Btn>
         </div>
+        <UploadProgress percent={importProgress} />
         {importBackup.error && <p className="text-sm text-error-500">{importBackup.error.message}</p>}
+        {restoreFromS3.error && <p className="text-sm text-error-500">{restoreFromS3.error.message}</p>}
         {importBackup.isSuccess && (
           <p className="text-sm text-emerald-600 dark:text-emerald-400">
             Imported {importBackup.data?.filename}
@@ -716,6 +731,9 @@ export function DatabaseDetailPage() {
             <Meta label="Status" value={d.status} />
             <Meta label="Engine" value={d.engine} />
             <Meta label="Image" value={d.image || '—'} />
+          </div>
+          <div className="mt-6">
+            <HealthcheckNote kind="database" status={d.status} />
           </div>
           {(start.error || stop.error) && (
             <p className="mt-4 text-sm text-error-500">{(start.error || stop.error)?.message}</p>

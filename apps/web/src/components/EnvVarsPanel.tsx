@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Eye, EyeOff } from 'lucide-react'
+import { Eye, EyeOff, Lock } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { api, type EnvVar } from '../lib/api'
 import { SecretManagerLink } from './SecretManagerLink'
+import { EnvImportExport } from './EnvImportExport'
 import { emptyUserEnvVars } from '../lib/env-readiness'
 import { useConfirm } from './ConfirmDialog'
 import { InfoHint } from './ui/forms'
@@ -121,7 +122,19 @@ export function EnvVarsPanel({
           <option value="name_asc">Name A–Z</option>
           <option value="name_desc">Name Z–A</option>
         </select>
-        <div className="ml-auto">
+        <div className="ml-auto flex flex-wrap gap-2">
+          <EnvImportExport
+            onImport={(body) =>
+              api.importEnvVars({
+                ...body,
+                resource_type: resourceType,
+                resource_id: resourceId,
+                is_preview: isPreview,
+              })
+            }
+            onExport={() => api.exportEnvVars(resourceType, resourceId, isPreview)}
+            onImported={() => void qc.invalidateQueries({ queryKey })}
+          />
           <Btn primary type="button" onClick={() => setAddOpen(true)}>
             Add
           </Btn>
@@ -177,16 +190,16 @@ export function EnvVarsPanel({
               </div>
             ) : null}
             {sortedVars.length > 0 ? (
-              <div className="panel-card overflow-x-auto" tabIndex={0} aria-label="Environment variables">
-                <table className="w-full min-w-[40rem] text-left text-[13px]">
+              <div className="panel-card overflow-hidden" aria-label="Environment variables">
+                <table className="w-full text-left text-[13px]">
                   <thead className="text-[11px] font-medium uppercase tracking-wide text-gray-500">
                     <tr className="border-b border-gray-200 dark:border-gray-800">
                       <th className="px-4 py-2">Name</th>
-                      <th className="px-2 py-2 text-center">Managed</th>
-                      <th className="px-2 py-2 text-center">Literal</th>
-                      <th className="px-2 py-2 text-center">Multiline</th>
-                      <th className="px-2 py-2 text-center">Buildtime</th>
-                      <th className="px-2 py-2 text-center">Runtime</th>
+                      <th className="hidden px-2 py-2 text-center md:table-cell">Managed</th>
+                      <th className="hidden px-2 py-2 text-center md:table-cell">Literal</th>
+                      <th className="hidden px-2 py-2 text-center md:table-cell">Multiline</th>
+                      <th className="hidden px-2 py-2 text-center md:table-cell">Buildtime</th>
+                      <th className="hidden px-2 py-2 text-center md:table-cell">Runtime</th>
                       <th className="px-4 py-2 text-right"> </th>
                     </tr>
                   </thead>
@@ -198,10 +211,12 @@ export function EnvVarsPanel({
                           <td className="px-4 py-2.5">
                             <button
                               type="button"
-                              className="max-w-[18rem] truncate text-left font-mono text-[13px] text-gray-900 hover:underline dark:text-white"
+                              className="max-w-[10rem] truncate sm:max-w-[18rem] text-left font-mono text-[13px] text-gray-900 hover:underline dark:text-white"
                               onClick={() => setEditing(v)}
                             >
-                              {v.is_locked ? '🔒 ' : ''}
+                              {v.is_locked ? (
+                                <Lock className="mr-1 inline h-3.5 w-3.5 align-[-2px] text-gray-400" aria-label="Locked" />
+                              ) : null}
                               {v.key}
                             </button>
                             {needsValue ? (
@@ -493,11 +508,18 @@ function EnvVarCard({
           type="button"
           primary
           disabled={disabled || !draft.key.trim()}
+          disabledReason={
+            !draft.key.trim()
+              ? 'Enter a variable name first'
+              : locked
+                ? 'This variable is locked — unlock it to edit'
+                : 'Saving…'
+          }
           onClick={() => save.mutate()}
         >
           {save.isPending ? 'Updating…' : 'Update'}
         </Btn>
-        <Btn type="button" disabled={lock.isPending} onClick={() => lock.mutate()}>
+        <Btn type="button" disabled={lock.isPending} disabledReason="Working…" onClick={() => lock.mutate()}>
           {lock.isPending ? '…' : locked ? 'Unlock' : 'Lock'}
         </Btn>
         <button
@@ -667,7 +689,12 @@ function AddEnvVarModal({
           <Btn type="button" onClick={onClose}>
             Cancel
           </Btn>
-          <Btn primary type="submit" disabled={add.isPending || !draft.key.trim()}>
+          <Btn
+            primary
+            type="submit"
+            disabled={add.isPending || !draft.key.trim()}
+            disabledReason={add.isPending ? 'Saving…' : 'Enter a variable name first'}
+          >
             {add.isPending ? 'Saving…' : 'Save'}
           </Btn>
         </div>
@@ -678,7 +705,7 @@ function AddEnvVarModal({
 
 function Flag({ on }: { on: boolean }) {
   return (
-    <td className="px-2 py-2.5 text-center text-gray-500 dark:text-gray-400">
+    <td className="hidden px-2 py-2.5 text-center text-gray-500 md:table-cell dark:text-gray-400">
       {on ? <span className="text-emerald-500">✓</span> : '—'}
     </td>
   )

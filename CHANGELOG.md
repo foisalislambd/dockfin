@@ -8,6 +8,24 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
+## [2.7.0] - 2026-12-24
+
+### Added
+
+- **Coolify parity round.** Real per-unit compose routing (each unit its own
+  domain/port/router for applications and services), .env bulk import/export,
+  favorites, CPU/memory/container alert rules with delivery history, Gotify
+  and ntfy notification channels, named-volume backup coverage,
+  restore-from-S3, volume archive import, larger multipart database dump
+  import, and English guides (getting started, deploy types, compose,
+  domains/SSL, env/magic vars, database/volume import, backups, git
+  auto-deploy, troubleshooting, migration from Coolify/nginx/manual VPS,
+  AI agents with MCP) plus `docs/COOLIFY-PARITY.md`. Canvas is
+  intentionally excluded.
+- **UI/UX:** 1px borders, minimal shadows, domain generate appends,
+  volume-remove confirmation, OS theme on first visit, mobile tables hide
+  columns instead of sideways scroll.
+
 ## [2.6.1] - 2026-12-24
 
 ### Security

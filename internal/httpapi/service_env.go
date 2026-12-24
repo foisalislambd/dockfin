@@ -69,31 +69,49 @@ func (a *API) rewriteResourceDomainEnv(ctx context.Context, teamID uuid.UUID, re
 	if host == "" {
 		baseURL = ""
 	}
+	// Per-unit routes keep each key on its own unit's host instead of
+	// clobbering every SERVICE_URL_* to the aggregate primary.
+	var routes []services.UnitRoute
+	switch resourceType {
+	case "service":
+		if rows, err := a.Store.ListServiceDomains(ctx, teamID, resourceID); err == nil {
+			routes = services.AppendUncoveredHosts(
+				services.ServiceDomainRoutes(services.PublishedServiceDomains(rows)), domains)
+		}
+	case "application":
+		if app, err := a.Store.GetApplication(ctx, teamID, resourceID); err == nil {
+			routes = appUnitRoutes(app, parseComposeDomains(app.DockerComposeDomains))
+		}
+	}
 	vars, err := a.Store.ListEnvVars(ctx, teamID, resourceType, resourceID, true)
 	if err != nil {
 		return
 	}
 	for _, v := range vars {
+		keyURL, keyHost := baseURL, host
+		if u, h, ok := services.MagicDomainValueForKey(v.Key, routes); ok {
+			keyURL, keyHost = u, h
+		}
 		switch {
 		case strings.HasPrefix(v.Key, "SERVICE_URL_"):
-			if baseURL == "" {
+			if keyURL == "" {
 				continue
 			}
 			_, _ = a.Store.UpsertEnvVar(ctx, teamID, resourceType, resourceID, store.UpsertEnvVarInput{
 				Key:        v.Key,
-				Value:      baseURL,
+				Value:      keyURL,
 				Runtime:    true,
 				Buildtime:  true,
 				Literal:    true,
 				BypassLock: true,
 			})
 		case strings.HasPrefix(v.Key, "SERVICE_FQDN_"):
-			if host == "" {
+			if keyHost == "" {
 				continue
 			}
 			_, _ = a.Store.UpsertEnvVar(ctx, teamID, resourceType, resourceID, store.UpsertEnvVarInput{
 				Key:        v.Key,
-				Value:      host,
+				Value:      keyHost,
 				Runtime:    true,
 				Buildtime:  true,
 				Literal:    true,

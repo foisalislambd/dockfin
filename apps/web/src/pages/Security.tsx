@@ -202,7 +202,7 @@ function PrivateKeysPanel() {
             + Add
           </Btn>
           {addMenu && (
-            <div className="absolute left-0 z-20 mt-1 min-w-[200px] rounded-lg border border-gray-200 bg-white p-1 shadow-lg dark:border-gray-700 dark:bg-gray-900">
+            <div className="absolute left-0 z-20 mt-1 min-w-[200px] rounded-lg border border-gray-200 bg-white p-1 shadow-sm dark:border-gray-700 dark:bg-gray-900">
               <button
                 type="button"
                 className="block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-gray-100 dark:hover:bg-white/5"
@@ -465,7 +465,7 @@ function CloudTokensPanel() {
             + Add
           </Btn>
           {addMenu && (
-            <div className="absolute right-0 z-20 mt-1 min-w-[180px] rounded-lg border border-gray-200 bg-white p-1 shadow-lg dark:border-gray-700 dark:bg-gray-900">
+            <div className="absolute right-0 z-20 mt-1 min-w-[180px] rounded-lg border border-gray-200 bg-white p-1 shadow-sm dark:border-gray-700 dark:bg-gray-900">
               {(['hetzner', 'digitalocean', 'vultr', 'cloudflare', 'hostinger'] as const).map((p) => (
                 <button
                   key={p}

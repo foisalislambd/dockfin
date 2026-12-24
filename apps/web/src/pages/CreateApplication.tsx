@@ -148,6 +148,11 @@ export function CreateApplicationPage() {
   const [draftEnvs, setDraftEnvs] = useState<DraftEnv[]>(() =>
     simpleDockerfile ? envFromDockerfile(DEFAULT_DOCKERFILE) : [],
   )
+  // Port 80 is only a default. Warn until the user edits it or a Dockerfile
+  // EXPOSE line actually detects it — a wrong port breaks routing silently.
+  const [portTouched, setPortTouched] = useState(false)
+  // The simple-Dockerfile template ships EXPOSE 80, so its port is detected.
+  const [portDetected, setPortDetected] = useState(simpleDockerfile)
   const [composeCandidates, setComposeCandidates] = useState<string[]>([])
   const [detectError, setDetectError] = useState('')
   const [detecting, setDetecting] = useState(false)
@@ -355,6 +360,7 @@ export function CreateApplicationPage() {
 
   const applyDockerfile = (v: string) => {
     const port = portFromDockerfile(v)
+    if (port) setPortDetected(true)
     const parsed = envFromDockerfile(v)
     setForm((f) => ({
       ...f,
@@ -363,6 +369,22 @@ export function CreateApplicationPage() {
     }))
     setDraftEnvs(parsed)
   }
+
+  const showDefaultPortWarning =
+    form.build_pack !== 'dockercompose' &&
+    (form.ports_exposes || '80') === '80' &&
+    !portTouched &&
+    !portDetected
+  const defaultPortWarning = showDefaultPortWarning ? (
+    <p
+      role="alert"
+      className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-100"
+    >
+      Port 80 is the default — it was not detected from your app. If your app listens on
+      another port (Next.js/Node 3000, Go 8080, Python 8000), change it, or the domain will
+      not reach the app.
+    </p>
+  ) : null
 
   if (envs.isLoading || dests.isLoading) return <FormPageSkeleton />
 
@@ -525,13 +547,19 @@ export function CreateApplicationPage() {
 
             <section className="space-y-4">
               <div className="grid gap-4 sm:grid-cols-2">
-                <FormInput
-                  label="Port"
-                  value={form.ports_exposes || '80'}
-                  onChange={(v) => setForm({ ...form, ports_exposes: v })}
-                  placeholder="80"
-                  hint="From EXPOSE, or set manually."
-                />
+                <div className="space-y-2">
+                  <FormInput
+                    label="Port"
+                    value={form.ports_exposes || '80'}
+                    onChange={(v) => {
+                      setPortTouched(true)
+                      setForm({ ...form, ports_exposes: v })
+                    }}
+                    placeholder="80"
+                    hint="From EXPOSE, or set manually."
+                  />
+                  {defaultPortWarning}
+                </div>
                 <div className="space-y-2 sm:col-span-2">
                   <DomainsPanel
                     value={form.fqdn}
@@ -694,13 +722,19 @@ export function CreateApplicationPage() {
               />
             ) : null}
             {form.build_pack !== 'dockercompose' ? (
-              <FormInput
-                label="Port"
-                value={form.ports_exposes || '80'}
-                onChange={(v) => setForm({ ...form, ports_exposes: v })}
-                placeholder="80"
-                hint="Container listen port (Traefik routes to this)."
-              />
+              <div className="space-y-2">
+                <FormInput
+                  label="Port"
+                  value={form.ports_exposes || '80'}
+                  onChange={(v) => {
+                    setPortTouched(true)
+                    setForm({ ...form, ports_exposes: v })
+                  }}
+                  placeholder="80"
+                  hint="Container listen port (Traefik routes to this)."
+                />
+                {defaultPortWarning}
+              </div>
             ) : (
               <FormInput
                 label="Port (optional)"
@@ -768,6 +802,15 @@ export function CreateApplicationPage() {
                       detecting ||
                       !form.git_repository ||
                       (sourceType === 'private-gh-app' && !form.git_source_id)
+                    }
+                    title={
+                      detecting
+                        ? 'Detecting…'
+                        : !form.git_repository
+                          ? 'Enter a Git repository first'
+                          : sourceType === 'private-gh-app' && !form.git_source_id
+                            ? 'Select a GitHub App source first'
+                            : undefined
                     }
                     onClick={() =>
                       runDetectCompose(

@@ -37,7 +37,7 @@ export function DetailMoreMenu({ children }: { children: ReactNode }) {
       {open ? (
         <div
           role="menu"
-          className="absolute right-0 z-40 mt-1.5 min-w-[11rem] overflow-hidden rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-gray-700 dark:bg-gray-900"
+          className="absolute right-0 z-40 mt-1.5 min-w-[11rem] overflow-hidden rounded-lg border border-gray-200 bg-white py-1 shadow-sm dark:border-gray-700 dark:bg-gray-900"
         >
           <div
             onClick={() => setOpen(false)}

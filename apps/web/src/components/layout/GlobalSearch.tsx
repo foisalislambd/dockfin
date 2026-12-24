@@ -11,14 +11,17 @@ import {
   Rocket,
   Search,
   Server,
+  Star,
   Tags,
   Waypoints,
+  Zap,
   X,
 } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { navGroups } from '../../config/app.config'
 import { api, fetchAllEnvironments } from '../../lib/api'
-import { buildGlobalSearchHits, type SearchTarget } from '../../lib/global-search'
+import { buildGlobalSearchHits, type SearchHit, type SearchTarget } from '../../lib/global-search'
+import { storageGet, storageSet } from '../../lib/storage'
 
 const GROUP_ICON: Record<string, LucideIcon> = {
   Pages: LayoutDashboard,
@@ -32,6 +35,21 @@ const GROUP_ICON: Record<string, LucideIcon> = {
   Destinations: Waypoints,
   Storages: Box,
   Tags: Tags,
+  Favorites: Star,
+  Recent: Search,
+  Actions: Zap,
+}
+
+const RECENTS_KEY = 'dockfin:search-recents'
+
+function loadRecents(): SearchHit[] {
+  try {
+    const raw = storageGet(RECENTS_KEY)
+    const parsed = raw ? (JSON.parse(raw) as SearchHit[]) : []
+    return Array.isArray(parsed) ? parsed.filter((h) => h && h.id && h.name && h.target) : []
+  } catch {
+    return []
+  }
 }
 
 export function GlobalSearch() {
@@ -58,6 +76,8 @@ export function GlobalSearch() {
   const destinations = useQuery({ queryKey: ['destinations'], queryFn: api.destinations, enabled: live })
   const storages = useQuery({ queryKey: ['s3-storages'], queryFn: api.s3Storages, enabled: live })
   const tags = useQuery({ queryKey: ['tags'], queryFn: api.tags, enabled: live })
+  const favorites = useQuery({ queryKey: ['favorites'], queryFn: api.favorites, enabled: live })
+  const [recents, setRecents] = useState<SearchHit[]>(loadRecents)
 
   const resourceQueries = [
     projects,
@@ -88,6 +108,8 @@ export function GlobalSearch() {
         destinations: destinations.data?.destinations || [],
         storages: storages.data?.s3_storages || [],
         tags: tags.data?.tags || [],
+        favorites: favorites.data?.favorites || [],
+        recents,
       }),
     [
       q,
@@ -101,6 +123,8 @@ export function GlobalSearch() {
       destinations.data,
       storages.data,
       tags.data,
+      favorites.data,
+      recents,
     ],
   )
 
@@ -201,7 +225,12 @@ export function GlobalSearch() {
     return () => document.removeEventListener('mousedown', handleClick)
   }, [])
 
-  const run = (target: SearchTarget) => {
+  const run = (target: SearchTarget, hit?: SearchHit) => {
+    if (hit && hit.group !== 'Actions') {
+      const next = [hit, ...recents.filter((r) => r.id !== hit.id)].slice(0, 5)
+      setRecents(next)
+      storageSet(RECENTS_KEY, JSON.stringify(next))
+    }
     go(target)
     setQ('')
     setOpen(false)
@@ -231,7 +260,7 @@ export function GlobalSearch() {
     } else if (e.key === 'Enter') {
       e.preventDefault()
       const hit = hits[active]
-      if (hit) run(hit.target)
+      if (hit) run(hit.target, hit)
     }
   }
 
@@ -281,7 +310,7 @@ export function GlobalSearch() {
       )}
 
       {showList && (
-        <div className="absolute top-full z-50 mt-1.5 w-full overflow-hidden rounded-lg border border-gray-200 bg-white shadow-lg dark:border-gray-800 dark:bg-gray-900">
+        <div className="absolute top-full z-50 mt-1.5 w-full overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm dark:border-gray-800 dark:bg-gray-900">
           <div
             ref={listRef}
             id={listId}
@@ -314,7 +343,7 @@ export function GlobalSearch() {
                     role="option"
                     aria-selected={i === active}
                     onMouseEnter={() => setActive(i)}
-                    onClick={() => run(hit.target)}
+                    onClick={() => run(hit.target, hit)}
                     className={`flex w-full items-center gap-2.5 px-3 py-2 pr-4 text-left text-sm ${
                       i === active
                         ? 'bg-gray-50 text-gray-900 dark:bg-white/10 dark:text-white'

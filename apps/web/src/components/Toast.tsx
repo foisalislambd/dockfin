@@ -61,7 +61,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <div
               key={t.id}
               role={t.kind === 'error' ? 'alert' : 'status'}
-              className={`pointer-events-auto flex items-start gap-2 rounded-lg border px-3 py-2 text-sm break-words shadow-lg backdrop-blur ${
+              className={`pointer-events-auto flex items-start gap-2 rounded-lg border px-3 py-2 text-sm break-words shadow-sm backdrop-blur ${
                 t.kind === 'success'
                   ? 'border-success-500/30 bg-white/95 text-success-700 dark:bg-gray-900/95 dark:text-success-400'
                   : t.kind === 'error'

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { api, type AppVolume } from '../lib/api'
 import { useToast } from './Toast'
+import { useConfirm } from './ConfirmDialog'
 import { TableSkeleton } from './ui/Skeleton'
 import { Btn } from './ui/Button'
 import { Input } from './ui/Input'
@@ -146,6 +147,7 @@ function EditableVolumesPanel({
 }) {
   const qc = useQueryClient()
   const toast = useToast()
+  const confirm = useConfirm()
   const [name, setName] = useState('')
   const [mountPath, setMountPath] = useState('')
   const [hostPath, setHostPath] = useState('')
@@ -247,7 +249,14 @@ function EditableVolumesPanel({
           </label>
         )}
         <div className="sm:col-span-3">
-          <Btn primary type="submit" disabled={upsert.isPending || !name.trim() || !mountPath.trim()}>
+          <Btn
+            primary
+            type="submit"
+            disabled={upsert.isPending || !name.trim() || !mountPath.trim()}
+            disabledReason={
+              upsert.isPending ? 'Saving…' : 'Enter a name and a mount path first'
+            }
+          >
             {upsert.isPending ? 'Saving…' : 'Save mount'}
           </Btn>
         </div>
@@ -262,8 +271,8 @@ function EditableVolumesPanel({
             <tr>
               <th className="px-3 py-2">Name</th>
               <th className="px-3 py-2">Mount path</th>
-              <th className="px-3 py-2">Host path</th>
-              <th className="px-3 py-2">Type</th>
+              <th className="hidden px-3 py-2 md:table-cell">Host path</th>
+              <th className="hidden px-3 py-2 sm:table-cell">Type</th>
               <th className="px-3 py-2" />
             </tr>
           </thead>
@@ -272,10 +281,10 @@ function EditableVolumesPanel({
               <tr key={v.id} className="border-t border-gray-200 dark:border-gray-800">
                 <td className="px-3 py-2 font-mono text-xs">{v.name}</td>
                 <td className="px-3 py-2 font-mono text-xs">{v.mount_path}</td>
-                <td className="px-3 py-2 font-mono text-xs text-gray-500">
+                <td className="hidden px-3 py-2 font-mono text-xs text-gray-500 md:table-cell">
                   {v.host_path || '(default)'}
                 </td>
-                <td className="px-3 py-2 text-xs">{v.is_file ? 'File' : 'Directory'}</td>
+                <td className="hidden px-3 py-2 text-xs sm:table-cell">{v.is_file ? 'File' : 'Directory'}</td>
                 <td className="px-3 py-2 text-right">
                   <button
                     type="button"
@@ -286,9 +295,19 @@ function EditableVolumesPanel({
                   </button>
                   <button
                     type="button"
-                    className="text-xs text-error-500 hover:underline"
+                    className="text-xs text-error-500 hover:underline disabled:opacity-50"
                     disabled={remove.isPending}
-                    onClick={() => remove.mutate(v.id)}
+                    title={remove.isPending ? 'Removing…' : undefined}
+                    onClick={() => {
+                      void confirm({
+                        title: 'Remove mount',
+                        message: `Remove the "${v.name}" mount at ${v.mount_path}? The container loses this path on the next ${when}. Files already on the host are not deleted.`,
+                        confirmLabel: 'Remove',
+                        danger: true,
+                      }).then((ok) => {
+                        if (ok) remove.mutate(v.id)
+                      })
+                    }}
                   >
                     Remove
                   </button>

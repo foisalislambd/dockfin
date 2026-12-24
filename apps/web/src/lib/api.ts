@@ -190,6 +190,61 @@ export type ProvisionedInstance = {
   image: string
 }
 
+
+// Streaming multipart upload with progress (fetch cannot report upload
+// progress). Fields are appended before the file so the server knows
+// restore/confirm/target before the file bytes arrive.
+export type BackupImportResult = {
+  status: string
+  filename: string
+  size_bytes: number
+  execution_id?: string
+  kind?: string
+  volumes?: string[]
+  host_paths?: string[]
+  error?: string
+}
+
+function uploadBackup<T>(
+  path: string,
+  file: File,
+  fields: Record<string, string>,
+  onProgress?: (percent: number) => void,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData()
+    for (const [k, v] of Object.entries(fields)) form.append(k, v)
+    form.append('file', file, file.name)
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `${API_BASE}${path}`)
+    xhr.withCredentials = true
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(Math.min(100, Math.round((e.loaded / e.total) * 100)))
+      }
+    }
+    xhr.onload = () => {
+      let body: unknown = null
+      try {
+        body = JSON.parse(xhr.responseText)
+      } catch {
+        /* non-JSON */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(body as T)
+        return
+      }
+      if (xhr.status === 401) {
+        window.dispatchEvent(new CustomEvent('dockfin:unauthorized'))
+      }
+      reject(new ApiError(xhr.status, errorMessageFromBody(body, `Request failed (${xhr.status})`)))
+    }
+    xhr.onerror = () =>
+      reject(new ApiError(0, 'Could not reach the Dockfin API. Check your connection and try again.'))
+    xhr.send(form)
+  })
+}
+
 export const api = {
   health: () => request<{ status: string }>('/health'),
   version: () => request<{ version: string; name: string; license?: string }>('/api/v1/version'),
@@ -717,8 +772,35 @@ export const api = {
     request<{ containers: string[] }>(`/api/v1/applications/${encodeURIComponent(id)}/containers`),
   applicationBackups: (id: string) =>
     request<{ backup_executions: BackupExecution[] }>(`/api/v1/applications/${encodeURIComponent(id)}/backups`),
-  runApplicationBackup: (id: string) =>
-    request<BackupExecution>(`/api/v1/applications/${encodeURIComponent(id)}/backups`, { method: 'POST' }),
+  runApplicationBackup: (id: string, s3StorageIds?: string[]) =>
+    request<BackupExecution>(`/api/v1/applications/${encodeURIComponent(id)}/backups`, {
+      method: 'POST',
+      body: s3StorageIds?.length ? JSON.stringify({ s3_storage_ids: s3StorageIds }) : undefined,
+    }),
+  importApplicationBackup: (
+    id: string,
+    file: File,
+    opts: { restore: boolean; volume?: string },
+    onProgress?: (percent: number) => void,
+  ) =>
+    uploadBackup<BackupImportResult>(
+      `/api/v1/applications/${encodeURIComponent(id)}/backups/import`,
+      file,
+      {
+        restore: String(opts.restore),
+        confirm: String(opts.restore),
+        ...(opts.volume ? { volume: opts.volume } : {}),
+      },
+      onProgress,
+    ),
+  restoreApplicationBackupFromS3: (
+    id: string,
+    body: { execution_id: string; s3_storage_id: string; confirm: boolean },
+  ) =>
+    request<{ status: string; filename: string }>(
+      `/api/v1/applications/${encodeURIComponent(id)}/backups/restore-from-s3`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   additionalDestinations: (id: string) =>
     request<{ destination_ids: string[] }>(`/api/v1/applications/${encodeURIComponent(id)}/additional-destinations`),
   setAdditionalDestinations: (id: string, destination_ids: string[]) =>
@@ -785,7 +867,7 @@ export const api = {
       base_directory: string
       docker_compose_raw: string
       docker_compose: string
-      docker_compose_domains: Record<string, { domain: string }>
+      docker_compose_domains: Record<string, { domain: string; port?: number }>
       units: Array<{ name: string; image: string }>
       volumes: Array<{
         service: string
@@ -881,6 +963,24 @@ export const api = {
     }),
   deleteEnvVar: (id: string) =>
     request(`/api/v1/env-vars/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  importEnvVars: (body: EnvImportBody & { resource_type: string; resource_id: string }) =>
+    request<EnvImportResult>('/api/v1/env-vars/import', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  exportEnvVars: (resourceType: string, resourceId: string, isPreview = false) =>
+    request<EnvExportResult>(
+      `/api/v1/env-vars/export?resource_type=${encodeURIComponent(resourceType)}&resource_id=${encodeURIComponent(resourceId)}${isPreview ? '&is_preview=true' : ''}`,
+    ),
+  importSharedEnvVars: (body: EnvImportBody & { scope_type: string; scope_id?: string }) =>
+    request<EnvImportResult>('/api/v1/shared-env-vars/import', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  exportSharedEnvVars: (scopeType = 'team', scopeId?: string) =>
+    request<EnvExportResult>(
+      `/api/v1/shared-env-vars/export?scope_type=${encodeURIComponent(scopeType)}${scopeId ? `&scope_id=${encodeURIComponent(scopeId)}` : ''}`,
+    ),
   envVarValue: (id: string) =>
     request<{ id: string; key: string; value: string; has_value: boolean }>(
       `/api/v1/env-vars/${encodeURIComponent(id)}/value`,
@@ -973,10 +1073,22 @@ export const api = {
     }),
   importDatabaseBackup: (
     dbId: string,
-    body: { filename?: string; content_base64: string; restore?: boolean },
+    file: File,
+    opts: { restore: boolean },
+    onProgress?: (percent: number) => void,
   ) =>
-    request<{ status: string; filename: string; size_bytes: number }>(
+    uploadBackup<BackupImportResult>(
       `/api/v1/databases/${encodeURIComponent(dbId)}/backups/import`,
+      file,
+      { restore: String(opts.restore), confirm: String(opts.restore) },
+      onProgress,
+    ),
+  restoreDatabaseBackupFromS3: (
+    dbId: string,
+    body: { execution_id: string; s3_storage_id: string; confirm: boolean },
+  ) =>
+    request<{ status: string; filename: string }>(
+      `/api/v1/databases/${encodeURIComponent(dbId)}/backups/restore-from-s3`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
 
@@ -1158,6 +1270,35 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
+  notificationDeliveries: (limit = 50) =>
+    request<{ deliveries: NotificationDelivery[] }>(
+      `/api/v1/notifications/deliveries?limit=${limit}`,
+    ),
+  favorites: () => request<{ favorites: Favorite[] }>('/api/v1/favorites'),
+  toggleFavorite: (resourceType: string, resourceId: string, starred?: boolean) =>
+    request<{ resource_type: string; resource_id: string; starred: boolean }>(
+      '/api/v1/favorites/toggle',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          resource_type: resourceType,
+          resource_id: resourceId,
+          ...(starred === undefined ? {} : { starred }),
+        }),
+      },
+    ),
+  alertRules: () => request<{ alert_rules: AlertRule[] }>('/api/v1/alert-rules'),
+  createAlertRule: (body: AlertRuleBody) =>
+    request<AlertRule>('/api/v1/alert-rules', { method: 'POST', body: JSON.stringify(body) }),
+  updateAlertRule: (id: string, body: AlertRuleBody) =>
+    request<AlertRule>(`/api/v1/alert-rules/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteAlertRule: (id: string) =>
+    request<{ status: string }>(`/api/v1/alert-rules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   instanceSettings: () => request<{ settings: InstanceSettings }>('/api/v1/settings'),
   updaterStatus: () => request<{ updater: UpdaterInfo }>('/api/v1/settings/updater'),
@@ -1313,8 +1454,11 @@ export const api = {
     request<{ status: string }>(`/api/v1/scheduled-backups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   databaseBackups: (dbId: string) =>
     request<{ backup_executions: BackupExecution[] }>(`/api/v1/databases/${encodeURIComponent(dbId)}/backups`),
-  runDatabaseBackup: (dbId: string) =>
-    request<BackupExecution>(`/api/v1/databases/${encodeURIComponent(dbId)}/backups`, { method: 'POST' }),
+  runDatabaseBackup: (dbId: string, s3StorageIds?: string[]) =>
+    request<BackupExecution>(`/api/v1/databases/${encodeURIComponent(dbId)}/backups`, {
+      method: 'POST',
+      body: s3StorageIds?.length ? JSON.stringify({ s3_storage_ids: s3StorageIds }) : undefined,
+    }),
   restoreDatabaseBackup: (dbId: string, body: { execution_id?: string; filename?: string }) =>
     request<{ status: string; filename: string }>(`/api/v1/databases/${encodeURIComponent(dbId)}/backups/restore`, {
       method: 'POST',
@@ -1322,8 +1466,35 @@ export const api = {
     }),
   serviceBackups: (id: string) =>
     request<{ backup_executions: BackupExecution[] }>(`/api/v1/services/${encodeURIComponent(id)}/backups`),
-  runServiceBackup: (id: string) =>
-    request<BackupExecution>(`/api/v1/services/${encodeURIComponent(id)}/backups`, { method: 'POST' }),
+  runServiceBackup: (id: string, s3StorageIds?: string[]) =>
+    request<BackupExecution>(`/api/v1/services/${encodeURIComponent(id)}/backups`, {
+      method: 'POST',
+      body: s3StorageIds?.length ? JSON.stringify({ s3_storage_ids: s3StorageIds }) : undefined,
+    }),
+  importServiceBackup: (
+    id: string,
+    file: File,
+    opts: { restore: boolean; volume?: string },
+    onProgress?: (percent: number) => void,
+  ) =>
+    uploadBackup<BackupImportResult>(
+      `/api/v1/services/${encodeURIComponent(id)}/backups/import`,
+      file,
+      {
+        restore: String(opts.restore),
+        confirm: String(opts.restore),
+        ...(opts.volume ? { volume: opts.volume } : {}),
+      },
+      onProgress,
+    ),
+  restoreServiceBackupFromS3: (
+    id: string,
+    body: { execution_id: string; s3_storage_id: string; confirm: boolean },
+  ) =>
+    request<{ status: string; filename: string }>(
+      `/api/v1/services/${encodeURIComponent(id)}/backups/restore-from-s3`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   restoreServiceBackup: (id: string, body: { execution_id?: string; filename?: string }) =>
     request<{ status: string; filename: string }>(`/api/v1/services/${encodeURIComponent(id)}/backups/restore`, {
       method: 'POST',
@@ -2081,7 +2252,7 @@ export type Application = {
   dockerfile?: string
   docker_compose_raw?: string
   docker_compose?: string
-  docker_compose_domains?: Record<string, { domain: string }>
+  docker_compose_domains?: Record<string, { domain: string; port?: number; redirect?: string; noindex?: boolean; force_https?: boolean }>
   base_directory?: string
   docker_compose_custom_build_command?: string
   docker_compose_custom_start_command?: string
@@ -2162,6 +2333,7 @@ export type Application = {
     image: string
     is_database?: boolean
     domain?: string
+    port?: number
   }>
   compose_volumes?: Array<{
     service: string
@@ -2603,4 +2775,73 @@ export async function fetchAllEnvironments(): Promise<
     }),
   )
   return nested.flat()
+}
+
+export type EnvImportBody = {
+  content: string
+  mode: 'overwrite' | 'skip'
+  dry_run?: boolean
+  is_preview?: boolean
+  is_runtime?: boolean
+  is_buildtime?: boolean
+}
+export type EnvImportResult = {
+  dry_run: boolean
+  mode: string
+  total: number
+  created: number
+  updated: number
+  skipped: number
+  unchanged: number
+  skipped_locked: number
+  new_keys: string[]
+  changed_keys: string[]
+  unchanged_keys: string[]
+  locked_keys: string[]
+}
+export type EnvExportResult = { content: string; count: number; locked_skipped: number }
+export type Favorite = {
+  resource_type: 'project' | 'environment' | 'application' | 'database' | 'service' | 'server'
+  resource_id: string
+  name: string
+  status?: string
+  project_id?: string
+  environment_id?: string
+  created_at: string
+}
+export type AlertRule = {
+  id: string
+  name: string
+  kind: 'cpu' | 'memory' | 'container_down' | 'container_unhealthy'
+  threshold_percent?: number
+  server_id?: string
+  resource_type?: string
+  resource_id?: string
+  channels: string[]
+  enabled: boolean
+  cooldown_minutes: number
+  firing: boolean
+  last_fired_at?: string
+  created_at: string
+}
+export type AlertRuleBody = {
+  name: string
+  kind: AlertRule['kind']
+  threshold_percent?: number
+  server_id?: string
+  resource_type?: string
+  resource_id?: string
+  channels: string[]
+  enabled: boolean
+  cooldown_minutes: number
+}
+export type NotificationDelivery = {
+  id: string
+  channel: string
+  event_type: string
+  title: string
+  status: 'sent' | 'failed'
+  error?: string
+  alert_rule_id?: string
+  created_at: string
 }

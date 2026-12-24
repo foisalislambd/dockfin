@@ -40,8 +40,9 @@ func (a *API) handleRestoreApplicationBackup(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var body struct {
-		ExecutionID string `json:"execution_id"`
-		Filename    string `json:"filename"`
+		ExecutionID  string `json:"execution_id"`
+		Filename     string `json:"filename"`
+		TargetVolume string `json:"target_volume"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json")
@@ -100,11 +101,15 @@ func (a *API) handleRestoreApplicationBackup(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	path := backup.AppVolumeArchivePath(id.String(), filename)
-	if err := backup.UntarHostPaths(client, path); err != nil {
+	info, err := a.restoreAppVolumeArchive(r.Context(), client, app, path, body.TargetVolume)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "restored", "filename": filename})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "restored", "filename": filename,
+		"kind": string(info.Kind), "volumes": info.Volumes, "host_paths": info.HostPaths,
+	})
 }
 
 func (a *API) handleCloneApplication(w http.ResponseWriter, r *http.Request) {

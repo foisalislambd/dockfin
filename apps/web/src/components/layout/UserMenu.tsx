@@ -66,7 +66,7 @@ export function UserMenu() {
         <div
           id={menuId}
           role="menu"
-          className="absolute right-0 z-50 mt-1.5 w-56 overflow-hidden rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-gray-800 dark:bg-gray-900"
+          className="absolute right-0 z-50 mt-1.5 w-56 overflow-hidden rounded-lg border border-gray-200 bg-white py-1 shadow-sm dark:border-gray-800 dark:bg-gray-900"
         >
           <div className="border-b border-gray-100 px-3 py-2.5 dark:border-gray-800">
             <p className="truncate text-xs font-medium text-gray-800 dark:text-white/90">{user?.name}</p>

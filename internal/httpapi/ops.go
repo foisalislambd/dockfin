@@ -148,6 +148,7 @@ func (a *API) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if srv, err := a.resolveServerForDomain(r.Context(), teamID, svc.ServerID, svc.DestinationID); err == nil {
+		opts.ProxyType = srv.ProxyType
 		// Pre-assign ID so FQDN short-id is stable before insert.
 		svc.ID = uuid.New()
 		if svc.FQDN == "" {
