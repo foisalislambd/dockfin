@@ -2,10 +2,10 @@
 
 ## Install (production)
 
-Pulls the pinned **`ghcr.io/foisalislambd/dockfin:2.7.1`** image from GitHub Packages (not `latest`), then starts the stack:
+Pulls the pinned **`ghcr.io/foisalislambd/dockfin:2.7.2`** image from GitHub Packages (not `latest`), then starts the stack:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.1/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.2/scripts/install.sh | sudo bash
 ```
 
 The installer prints a one-time setup link (`https://YOUR_SERVER_IP/register?setup=…`, Let's Encrypt IP certificate; plain `http://YOUR_SERVER_IP:8000/` is the fallback while issuance is pending). The first registration must present that setup token, so a scanner that reaches the panel first cannot claim the instance. Register promptly anyway; a panel domain (Settings → Domain) is optional.
