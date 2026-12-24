@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Existing release version (e.g. 2.7.5)"
+        description: "Existing release version (e.g. 2.7.6)"
         required: true
         type: string
 
