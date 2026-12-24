@@ -422,6 +422,9 @@ EOF
 
 echo "==> Starting (local image, skip pull)…"
 unset DOCKFIN_DATABASE_URL DOCKFIN_MASTER_KEY DOCKFIN_HTTP_ADDR DOCKFIN_PUBLIC_URL DOCKFIN_DOCKER_GID DOCKFIN_UPDATER_TOKEN DOCKFIN_UPDATER_URL POSTGRES_PASSWORD COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES 2>/dev/null || true
+# COMPOSE_FILE is still needed below (seed_bootstrap_key chown/chmod);
+# re-set it unexported so compose itself does not inherit a host value.
+COMPOSE_FILE="${DOCKFIN_DIR}/docker-compose.yml"
 # Pre-authorize the bootstrap SSH key on the host and seed it into the panel
 # data volume, so the panel container never needs host /root/.ssh mounted.
 # Existing panel keys in the volume are never overwritten (upgrade path:
@@ -525,7 +528,7 @@ echo "Rebuild after code changes:"
 echo "  sudo bash ${SCRIPT_DIR}/install-dev.sh"
 echo ""
 echo "Switch to production image (GHCR):"
-echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.1/scripts/install.sh | sudo bash"
+echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.2/scripts/install.sh | sudo bash"
 echo ""
 if [[ "${ok}" -ne 1 ]]; then
   exit 1

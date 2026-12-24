@@ -19,6 +19,11 @@ for f in scripts/install.sh scripts/install-dev.sh; do
     fail "$f contains a literal backslash-quote before a variable expansion"
   fi
   grep -q 'unset .*COMPOSE_FILE' "$f" || fail "$f must unset host COMPOSE_* overrides before compose"
+  # ...but COMPOSE_FILE is referenced again later under set -u, so it
+  # must be re-set after the unset (2.7.1 shipped without this and the
+  # installer died with "COMPOSE_FILE: unbound variable" on upgrade).
+  awk '/^unset .*COMPOSE_FILE/{u=NR} /^COMPOSE_FILE=/{r=NR} END{exit !(u && r>u)}' "$f" \
+    || fail "$f must re-set COMPOSE_FILE after unsetting host COMPOSE_* overrides"
   grep -q 'umask 077; cat > "${ENV_FILE}"' "$f" || fail "$f must create .env with 0600 from the first byte"
   grep -q 'chmod 600 "${ENV_FILE}"' "$f" || fail "$f must tighten .env permissions on upgrade"
   grep -q 'openssl rand -hex' "$f" || fail "$f must generate hex secrets"

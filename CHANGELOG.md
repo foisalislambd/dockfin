@@ -8,6 +8,16 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
+## [2.7.2] - 2026-12-24
+
+### Fixed
+
+- **Installer upgrade died with `COMPOSE_FILE: unbound variable`**
+  (regression in 2.7.1): the host-override unset removed a variable
+  `seed_bootstrap_key` still uses under `set -u`, so an upgrade pulled
+  the new image but never restarted the panel. The variable is now
+  re-set unexported after the unset, and install-check guards it.
+
 ## [2.7.1] - 2026-12-24
 
 ### Security
