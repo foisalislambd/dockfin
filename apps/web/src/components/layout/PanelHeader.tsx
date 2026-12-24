@@ -23,7 +23,7 @@ export function PanelHeader() {
           {!isDesktop && isMobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
         </button>
 
-        <Link to="/dashboard" className="flex shrink-0 items-center gap-2 lg:hidden">
+        <Link to="/dashboard" className="flex shrink-0 items-center gap-2 max-[359px]:hidden lg:hidden">
           <BrandLogo className="h-8 w-8 rounded-lg" />
           <span className="hidden text-sm font-semibold text-gray-900 sm:inline dark:text-white">
             {appConfig.brand.name}

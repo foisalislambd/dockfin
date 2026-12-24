@@ -71,8 +71,8 @@ residual-risk list in [SECURITY_AUDIT.md](../SECURITY_AUDIT.md) before
 hosting other people's data.
 
 **Upgrading an existing install:** re-run the installer once from the
-v2.7.4 tag
-(`curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.4/scripts/install.sh | sudo bash`,
+v2.7.5 tag
+(`curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.5/scripts/install.sh | sudo bash`,
 or `scripts/install-dev.sh` for a local build). It rewrites the compose
 file without the socket and install-dir mounts on the panel, adds the
 `dockfin-updater` service, generates `DOCKFIN_UPDATER_TOKEN` in `.env`

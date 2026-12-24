@@ -175,14 +175,14 @@ beforeEach(() => {
 })
 
 describe('DashboardPage', () => {
-  it('renders header summary, quick actions, stats strip and deploy bar', async () => {
+  it('renders greeting without summary line, quick actions, stats strip and deploy bar', async () => {
     renderPage()
     expect(
       await screen.findByRole('heading', { name: 'Welcome, Demo Admin' }),
     ).toBeInTheDocument()
-    expect(
-      screen.getByText('2 items need attention · 11 deploys in the last 7 days'),
-    ).toBeInTheDocument()
+    // No health-summary line under the greeting (owner request).
+    expect(screen.queryByText(/items need attention/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/deploys in the last 7 days/)).not.toBeInTheDocument()
 
     expect(screen.getByRole('link', { name: /New application/ })).toHaveAttribute(
       'href',
@@ -281,9 +281,7 @@ describe('DashboardPage', () => {
     // Step title + its link share the label.
     expect(within(checklist).getAllByText('Create a project')).toHaveLength(2)
     expect(within(checklist).getByText('Deploy something')).toBeInTheDocument()
-    expect(
-      screen.getByText('Set up your first deploy · No deploys in the last 7 days'),
-    ).toBeInTheDocument()
+    expect(screen.queryByText(/Set up your first deploy/)).not.toBeInTheDocument()
     // Deploy bar hidden when the window is all zero.
     expect(screen.queryByText('Deploy activity')).not.toBeInTheDocument()
     expect(screen.getByText('No projects yet')).toBeInTheDocument()

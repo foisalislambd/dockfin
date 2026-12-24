@@ -248,36 +248,12 @@ export function DashboardPage() {
   const deployments = data?.deployments ?? []
   const frozen = data?.frozen_environments ?? []
   const deployWindow = data?.deploy_window
-  const queue = data?.queue
   const favoriteRows = favorites.data?.favorites ?? []
 
   const attentionCount = attention.length + frozen.length
   const deploys7d = deployWindow
     ? deployWindow.finished + deployWindow.failed + deployWindow.active
     : 0
-
-  const summaryParts: string[] = []
-  if (!overview.error) {
-    if (attentionCount > 0) {
-      summaryParts.push(
-        `${attentionCount} ${attentionCount === 1 ? 'item needs' : 'items need'} attention`,
-      )
-    } else if (hasProjects || hasServers) {
-      summaryParts.push('All healthy')
-    } else {
-      summaryParts.push('Set up your first deploy')
-    }
-    if (deployWindow) {
-      summaryParts.push(
-        deploys7d > 0
-          ? `${deploys7d} ${deploys7d === 1 ? 'deploy' : 'deploys'} in the last 7 days`
-          : 'No deploys in the last 7 days',
-      )
-    }
-    if (queue && (queue.queued > 0 || queue.in_progress > 0)) {
-      summaryParts.push(`Queue: ${queue.in_progress} active, ${queue.queued} waiting`)
-    }
-  }
 
   const fleetServers = fleet.data?.servers ?? []
   const reachableCount = fleetServers.filter((s) => s.reachable).length
@@ -351,42 +327,31 @@ export function DashboardPage() {
     <div className="space-y-5">
       <PendingDeletions />
 
-      {/* Header: greeting + health summary, quick actions on the right */}
-      <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
+      {/* Header: greeting, quick actions on the right (stacked on small screens) */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-x-4">
         <div className="min-w-0">
-          <h1 className="text-xl font-semibold tracking-tight text-gray-900 sm:text-2xl dark:text-white">
+          <h1 className="text-xl font-semibold tracking-tight break-words text-gray-900 sm:text-2xl dark:text-white">
             Welcome{user?.name ? `, ${user.name}` : ''}
           </h1>
-          {summaryParts.length > 0 && (
-            <p className="mt-1 flex items-start gap-2 text-sm text-gray-500 dark:text-gray-400">
-              <span
-                aria-hidden
-                className={`mt-[7px] h-2 w-2 shrink-0 rounded-full ${
-                  attentionCount > 0 ? 'bg-warning-500' : 'bg-success-500'
-                }`}
-              />
-              <span className="min-w-0">{summaryParts.join(' · ')}</span>
-            </p>
-          )}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
           <Link
             to="/applications/new"
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-brand-500 px-3.5 text-sm font-medium text-white transition-colors hover:bg-brand-600"
+            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-brand-500 px-3.5 text-sm font-medium whitespace-nowrap text-white transition-colors hover:bg-brand-600"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-4 w-4 shrink-0" />
             New application
           </Link>
           <Link
             to="/services/new"
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-50 dark:border-gray-800 dark:bg-white/[0.03] dark:text-gray-200 dark:hover:bg-white/[0.06]"
+            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3.5 text-sm font-medium whitespace-nowrap text-gray-700 transition-colors hover:bg-gray-50 dark:border-gray-800 dark:bg-white/[0.03] dark:text-gray-200 dark:hover:bg-white/[0.06]"
           >
             <Plus className="h-4 w-4 text-gray-400" />
             New service
           </Link>
           <Link
             to="/projects"
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-50 dark:border-gray-800 dark:bg-white/[0.03] dark:text-gray-200 dark:hover:bg-white/[0.06]"
+            className="col-span-2 inline-flex sm:col-auto h-9 items-center justify-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3.5 text-sm font-medium whitespace-nowrap text-gray-700 transition-colors hover:bg-gray-50 dark:border-gray-800 dark:bg-white/[0.03] dark:text-gray-200 dark:hover:bg-white/[0.06]"
           >
             <Plus className="h-4 w-4 text-gray-400" />
             New project
