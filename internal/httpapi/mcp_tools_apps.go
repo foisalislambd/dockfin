@@ -555,7 +555,7 @@ func mcpToolsApps() []mcpTool {
 			InputSchema: schemaObj(map[string]any{
 				"id": idProp("Application"), "key": propStr("Variable name"), "value": propStr("Variable value (write-only)"),
 				"is_runtime":   propBool("Available at runtime (default true)"),
-				"is_buildtime": propBool("Available at build time (default true)"),
+				"is_buildtime": propBool("Available at build time (default false; build args persist in image history)"),
 				"is_literal":   propBool("Literal value (no shared-var resolution)"),
 				"is_multiline": propBool("Multiline value"), "is_locked": propBool("Lock after setting (write-only)"),
 				"is_preview":      propBool("Preview deployment variable"),
@@ -1134,7 +1134,7 @@ func mcpAppsParseEnvSeed(args map[string]any) (map[string]store.UpsertEnvVarInpu
 			if len(val) > 32<<10 {
 				return nil, fmt.Errorf("environment variable value too large")
 			}
-			seed[key] = store.UpsertEnvVarInput{Key: key, Value: val, Runtime: true, Buildtime: true}
+			seed[key] = store.UpsertEnvVarInput{Key: key, Value: val, Runtime: true, Buildtime: isPublicBuildEnvKey(key)}
 		}
 	}
 	if raw, ok := args["environment_variables"]; ok && raw != nil {
@@ -1157,7 +1157,7 @@ func mcpAppsParseEnvSeed(args map[string]any) (map[string]store.UpsertEnvVarInpu
 			seed[key] = store.UpsertEnvVarInput{
 				Key: key, Value: mcpAppsRawStr(obj, "value"),
 				Runtime:   mcpAppsBoolDefault(obj, "is_runtime", true),
-				Buildtime: mcpAppsBoolDefault(obj, "is_buildtime", true),
+				Buildtime: mcpAppsBoolDefault(obj, "is_buildtime", isPublicBuildEnvKey(key)),
 				Literal:   argBool(obj, "is_literal"),
 				Multiline: argBool(obj, "is_multiline"),
 				Locked:    argBool(obj, "is_locked"),
@@ -1354,7 +1354,7 @@ func mcpAppsCreateApplication(ctx context.Context, b *mcpBackend, args map[strin
 	}
 	if len(envSeed) == 0 && !mcpAppsHas(args, "environment_variables") && !mcpAppsHas(args, "env_vars") && created.Dockerfile != "" {
 		for k, v := range services.EnvFromDockerfile(created.Dockerfile) {
-			envSeed[k] = store.UpsertEnvVarInput{Key: k, Value: v, Runtime: true, Buildtime: true}
+			envSeed[k] = store.UpsertEnvVarInput{Key: k, Value: v, Runtime: true, Buildtime: isPublicBuildEnvKey(k)}
 		}
 	}
 	for _, in := range envSeed {
@@ -1714,7 +1714,7 @@ func mcpAppsSetEnvVar(ctx context.Context, b *mcpBackend, args map[string]any) (
 		Key:           key,
 		Value:         mcpAppsRawStr(args, "value"),
 		Runtime:       mcpAppsBoolDefault(args, "is_runtime", true),
-		Buildtime:     mcpAppsBoolDefault(args, "is_buildtime", true),
+		Buildtime:     mcpAppsBoolDefault(args, "is_buildtime", isPublicBuildEnvKey(key)),
 		Literal:       literal,
 		Multiline:     argBool(args, "is_multiline"),
 		Locked:        argBool(args, "is_locked"),

@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -59,7 +61,26 @@ func autoUpdateDir() string {
 // updaterURL is the dockfin-updater helper base URL, e.g.
 // http://dockfin-updater:8090. Empty means legacy in-panel socket update.
 func updaterURL() string {
-	return strings.TrimRight(strings.TrimSpace(os.Getenv("DOCKFIN_UPDATER_URL")), "/")
+	raw := strings.TrimRight(strings.TrimSpace(os.Getenv("DOCKFIN_UPDATER_URL")), "/")
+	if raw == "" {
+		return ""
+	}
+	// The updater bearer token rides on every call: never send it in
+	// plaintext to a routable host. Plain http is only for the
+	// compose-internal helper (single-label service name) or loopback.
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if host != "localhost" && strings.Contains(host, ".") {
+			if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+				return ""
+			}
+		}
+	}
+	return raw
 }
 
 func updaterToken() string {
@@ -395,8 +416,14 @@ func runDockerCommand(ctx context.Context, dir string, args ...string) (string, 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	// Scrub panel secrets from the child environment and cap output:
+	// compose interpolation only needs PATH/HOME plus the project .env.
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME")}
+	var buf bytes.Buffer
+	cmd.Stdout = &cappedWriter{w: &buf, max: 1 << 20}
+	cmd.Stderr = cmd.Stdout
+	err := cmd.Run()
+	return buf.String(), err
 }
 
 func trimLog(s string) string {
@@ -405,4 +432,22 @@ func trimLog(s string) string {
 		return strings.ToValidUTF8(s[len(s)-4000:], "")
 	}
 	return s
+}
+
+// cappedWriter discards output past max bytes so a chatty docker
+// command cannot exhaust panel memory.
+type cappedWriter struct {
+	w   *bytes.Buffer
+	max int
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	if room := c.max - c.w.Len(); room > 0 {
+		if len(p) > room {
+			c.w.Write(p[:room])
+		} else {
+			c.w.Write(p)
+		}
+	}
+	return len(p), nil
 }

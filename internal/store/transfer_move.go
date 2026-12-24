@@ -290,6 +290,13 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 	}
 	// Secret-manager links point at source-team integration tokens; they
 	// must not follow the resource. Tag links point at source-team tags.
+	// Favorites/alert rules are source-team state over polymorphic ids:
+	// left behind they orphan (alerts evaluate a now-foreign resource).
+	for _, table := range []string{"user_favorites", "alert_rules"} {
+		if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE resource_id = ANY($1::uuid[]) AND team_id=$2`, all, sourceTeam); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM secret_manager_links WHERE resource_id = ANY($1::uuid[]) AND team_id=$2`, all, sourceTeam); err != nil {
 		return nil, err
 	}

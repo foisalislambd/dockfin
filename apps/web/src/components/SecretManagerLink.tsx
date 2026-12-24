@@ -111,7 +111,7 @@ export function SecretManagerLink({ resourceType, resourceId }: Props) {
         key,
         value: `{{vault.${key}}}`,
         is_runtime: true,
-        is_buildtime: true,
+        is_buildtime: false,
         comment: 'Remote secret',
       }),
     onSuccess: (_data, key) => {

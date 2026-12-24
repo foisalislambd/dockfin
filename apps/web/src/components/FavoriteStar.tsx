@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Star } from 'lucide-react'
 import type { MouseEvent } from 'react'
 import { api } from '../lib/api'
+import { useToast } from './Toast'
 
 export const FAVORITES_KEY = ['favorites'] as const
 
@@ -29,11 +30,13 @@ export function FavoriteStar({
   name?: string
 }) {
   const qc = useQueryClient()
+  const toast = useToast()
   const favorites = useFavorites()
   const starred = isStarred(favorites.data?.favorites, resourceType, resourceId)
   const toggle = useMutation({
     mutationFn: () => api.toggleFavorite(resourceType, resourceId),
     onSuccess: () => void qc.invalidateQueries({ queryKey: FAVORITES_KEY }),
+    onError: (e: Error) => toast.error(e.message || 'Could not update favorite'),
   })
   return (
     <button

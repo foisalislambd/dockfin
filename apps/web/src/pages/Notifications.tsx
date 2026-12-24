@@ -10,6 +10,7 @@ import { Header } from '../components/ui/Header'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
 import { AlertsPanel } from '../components/AlertsPanel'
+import { useAuth } from '../lib/auth'
 
 const CHANNELS = [
   { id: 'email', label: 'Email', hint: 'Team inbox', icon: Mail },
@@ -164,7 +165,16 @@ function defaultConfig(ch: ChannelId): Record<string, unknown> {
 function parseConfig(ch: ChannelId, raw: unknown): Record<string, unknown> {
   const base = defaultConfig(ch)
   if (!raw || typeof raw !== 'object') return base
-  return { ...base, ...(raw as Record<string, unknown>) }
+  // Only known keys: legacy/unknown stored keys must not be sent back
+  // (the API rejects them) or linger in form state.
+  const out = { ...base }
+  for (const k of Object.keys(base)) {
+    if (k in (raw as Record<string, unknown>)) out[k] = (raw as Record<string, unknown>)[k]
+  }
+  if (ch === 'telegram' && 'thread_ids' in (raw as Record<string, unknown>)) {
+    out.thread_ids = (raw as Record<string, unknown>).thread_ids
+  }
+  return out
 }
 
 function Switch({
@@ -232,6 +242,7 @@ function ExtLink({ href, children }: { href: string; children: React.ReactNode }
 }
 
 export function NotificationsPage() {
+  const { team } = useAuth()
   const qc = useQueryClient()
   const toast = useToast()
   const list = useQuery({ queryKey: ['notifications'], queryFn: api.notifications })
@@ -253,17 +264,20 @@ export function NotificationsPage() {
   // Sync the form from the server once per tab (when its data first arrives),
   // not on every refetch — a window-focus refetch or the post-save invalidation
   // used to wipe unsaved edits (including typed bot tokens) mid-typing.
-  const syncedTabRef = useRef<ChannelId | null>(null)
+  // Keyed by team too: switching teams while this page is mounted must
+  // re-sync, or the previous team's config could be saved into the new one.
+  const syncedTabRef = useRef<string | null>(null)
+  const syncKey = `${team?.id || ''}:${tab}`
   useEffect(() => {
-    if (syncedTabRef.current === tab) return
+    if (syncedTabRef.current === syncKey) return
     if (!list.data && !list.isError) return
-    syncedTabRef.current = tab
+    syncedTabRef.current = syncKey
     const row = byChannel[tab]
     setEnabled(!!row?.enabled)
     setEvents(row?.id ? (row.events ?? []) : DEFAULT_EVENTS)
     setConfig(parseConfig(tab, row?.config))
     setError('')
-  }, [tab, byChannel, list.data, list.isError])
+  }, [syncKey, tab, byChannel, list.data, list.isError])
 
   const savedEnabled = !!byChannel[tab]?.enabled && !!byChannel[tab]?.id
   const channel = CHANNELS.find((c) => c.id === tab)!
@@ -325,7 +339,7 @@ export function NotificationsPage() {
       />
 
       <div className="space-y-4">
-        <div className="panel-card flex flex-wrap items-center gap-3 px-5 py-4">
+        <div className="panel-card flex flex-col gap-3 px-5 py-4 sm:flex-row sm:flex-wrap sm:items-center">
             <div className="flex min-w-0 flex-1 items-center gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-brand-50 text-brand-600 dark:bg-brand-500/15 dark:text-brand-400">
                 <ChannelIcon className="h-5 w-5" strokeWidth={1.75} />
@@ -338,7 +352,7 @@ export function NotificationsPage() {
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
                 <span className="text-sm text-gray-500 dark:text-gray-400">
                   {enabled ? 'On' : 'Off'}
                 </span>
@@ -379,7 +393,11 @@ export function NotificationsPage() {
               <PushoverFields cfg={config as unknown as PushoverCfg} setCfg={setCfg} />
             )}
             {tab === 'webhook' && (
-              <WebhookFields cfg={config as unknown as WebhookCfg} setCfg={setCfg} />
+              <WebhookFields
+                cfg={config as unknown as WebhookCfg}
+                setCfg={setCfg}
+                saved={!!byChannel.webhook?.secrets_configured?.includes('url')}
+              />
             )}
             {tab === 'gotify' && (
               <GotifyFields cfg={config as unknown as GotifyCfg} setCfg={setCfg} />
@@ -711,14 +729,18 @@ function PushoverFields({
 function WebhookFields({
   cfg,
   setCfg,
+  saved,
 }: {
   cfg: WebhookCfg
   setCfg: (p: Record<string, unknown>) => void
+  saved?: boolean
 }) {
   return (
     <div className="space-y-3">
       <Input
         label="Webhook URL (POST)"
+        placeholder={saved ? 'Saved — leave blank to keep existing webhook' : 'https://example.com/hook'}
+        required={!saved}
         value={cfg.url || ''}
         onChange={(v) => setCfg({ url: v })}
         onBlur={() => {
@@ -733,7 +755,12 @@ function WebhookFields({
           Use an http:// or https:// URL.
         </p>
       ) : null}
-      <FieldHelp>Dockfin sends a POST to this URL when a selected event fires.</FieldHelp>
+      <FieldHelp>
+        Dockfin sends a POST to this URL when a selected event fires.
+        {saved
+          ? ' A webhook URL is saved; it is hidden because it may contain a secret. Leave the field blank to keep it, or paste a new URL to replace it.'
+          : ''}
+      </FieldHelp>
     </div>
   )
 }

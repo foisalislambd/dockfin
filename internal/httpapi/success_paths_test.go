@@ -261,7 +261,9 @@ func TestSuccessPaths(t *testing.T) {
 		"resource_type": "application", "resource_id": appID, "key": "PORT", "value": "8080", "is_runtime": true,
 	})
 	requireStatus("update env", code, http.StatusOK, ev, raw)
-	if field(ev, "key") != "PORT" || field(ev, "value") != "8080" {
+	// Write responses never echo the plaintext value (reveal is
+	// step-up + audited); has_value reports presence instead.
+	if field(ev, "key") != "PORT" || field(ev, "value") != "" || ev["has_value"] != true {
 		t.Fatalf("updated env: %s", raw)
 	}
 	code, listedEnv, raw := do(http.MethodGet, "/api/v1/env-vars?resource_type=application&resource_id="+appID, nil)

@@ -12,6 +12,13 @@ for f in scripts/install.sh scripts/install-dev.sh scripts/e2e-smoke.sh scripts/
 done
 
 for f in scripts/install.sh scripts/install-dev.sh; do
+  # A literal backslash-quote (\"${ENV_FILE}\") passes bash -n but
+  # makes chmod/cp operate on a filename containing quote characters,
+  # breaking the existing-.env upgrade path under set -e.
+  if grep -qF '\\"${' "$f"; then
+    fail "$f contains a literal backslash-quote before a variable expansion"
+  fi
+  grep -q 'unset .*COMPOSE_FILE' "$f" || fail "$f must unset host COMPOSE_* overrides before compose"
   grep -q 'umask 077; cat > "${ENV_FILE}"' "$f" || fail "$f must create .env with 0600 from the first byte"
   grep -q 'chmod 600 "${ENV_FILE}"' "$f" || fail "$f must tighten .env permissions on upgrade"
   grep -q 'openssl rand -hex' "$f" || fail "$f must generate hex secrets"
@@ -150,6 +157,8 @@ grep -q '9DC858229FC7DD38854AE2D88D81803C0EBFCD88' scripts/install.sh \
 if grep -q 'DOCKFIN_VERSION:-latest' scripts/install.sh; then
   fail "install.sh must default to a pinned release tag, not latest"
 fi
+grep -q 'VERIFY_REF' scripts/install.sh \
+  || fail "install.sh must cosign-verify the pulled digest, not the mutable tag"
 grep -q 'cosign verify' scripts/install.sh \
   || fail "install.sh must verify the image signature when cosign is present"
 # Panel HTTPS must come up during install, before first register: the

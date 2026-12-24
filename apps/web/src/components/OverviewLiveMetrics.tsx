@@ -617,8 +617,12 @@ export function OverviewLiveMetrics({
       </div>
       {q.isLoading && !rows.length ? (
         <div className="grid gap-px bg-gray-200 sm:grid-cols-3 dark:bg-gray-800">
-          {[0, 1, 2].map((i) => (
-            <div key={i} className="h-28 animate-pulse bg-white p-5 dark:bg-gray-950" />
+          {['CPU', 'Memory', 'Disk I/O'].map((label) => (
+            <div key={label} className="h-28 bg-white p-5 dark:bg-gray-950">
+              <div className="text-xs text-gray-500 dark:text-gray-400">{label}</div>
+              <div className="mt-2 h-6 w-20 animate-pulse rounded bg-gray-200 dark:bg-gray-800" />
+              <div className="mt-2 text-xs text-gray-400">Loading container stats…</div>
+            </div>
           ))}
         </div>
       ) : !rows.length ? (

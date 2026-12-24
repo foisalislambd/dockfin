@@ -86,7 +86,7 @@ volumes:
   pgdata:
     name: shared-pgdata
 `,
-		volumes: []string{"web-cache", "uploads", "shared-pgdata"},
+		volumes: []string{"web-cache", "uploads", "pgdata"},
 	},
 }
 
@@ -96,10 +96,9 @@ func TestMigrationShapeVolumeCandidates(t *testing.T) {
 			project := "dockfin-svc-abcd1234"
 			got := ComposeVolumeCandidates(project, shape.compose)
 			for _, key := range shape.volumes {
-				want := key
-				if !strings.Contains(key, "shared-") {
-					want = project + "_" + key
-				}
+				// Even explicit `name: shared-pgdata` in raw compose resolves
+				// to the project volume PrepareCompose actually deploys.
+				want := project + "_" + key
 				found := false
 				for _, g := range got {
 					if g == want {

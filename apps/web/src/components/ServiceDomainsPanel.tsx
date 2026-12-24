@@ -5,6 +5,7 @@ import { useToast } from './Toast'
 import { Modal } from './ui/Modal'
 import { Btn } from './ui/Button'
 import { safeExternalHref } from '../lib/url'
+import { useConfirm } from './ConfirmDialog'
 
 type Draft = {
   unit_name: string
@@ -47,6 +48,7 @@ export function ServiceDomainsPanel({
 }) {
   const qc = useQueryClient()
   const toast = useToast()
+  const confirm = useConfirm()
   const [search, setSearch] = useState('')
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<ServiceDomain | null>(null)
@@ -89,6 +91,7 @@ export function ServiceDomainsPanel({
       return api.createServiceDomain(serviceId, body)
     },
     onSuccess: (saved) => {
+      setDns({})
       setOpen(false)
       setEditing(null)
       refresh()
@@ -101,6 +104,7 @@ export function ServiceDomainsPanel({
   const remove = useMutation({
     mutationFn: (id: string) => api.deleteServiceDomain(serviceId, id),
     onSuccess: (saved) => {
+      setDns({})
       refresh()
       toast.success('Domain removed')
       if (saved.dns_warnings?.length) toast.warning(saved.dns_warnings.join(' '))
@@ -258,12 +262,12 @@ export function ServiceDomainsPanel({
                           </a>
                         </td>
                         <td className="hidden px-3 py-3 text-gray-600 lg:table-cell dark:text-gray-300">
-                          {row.scheme === 'https' && row.force_https ? 'HTTP → HTTPS' : 'Disabled'}
+                          {row.scheme === 'https' ? (row.force_https ? 'HTTPS (force)' : 'HTTPS') : 'HTTP'}
                         </td>
                         <td className="hidden px-3 py-3 text-gray-600 xl:table-cell dark:text-gray-300">
-                          {row.redirect === 'www' ? 'non-www → www' : row.redirect === 'non-www' ? 'www → non-www' : 'Disabled'}
+                          {row.redirect === 'www' ? 'non-www → www' : row.redirect === 'non-www' ? 'www → non-www' : 'Both, no redirect'}
                         </td>
-                        <td className="hidden px-3 py-3 font-mono text-xs sm:table-cell">{row.internal_port || '—'}</td>
+                        <td className="hidden px-3 py-3 font-mono text-xs sm:table-cell">{row.internal_port || 'auto'}</td>
                         <td className="hidden px-3 py-3 md:table-cell">{row.noindex ? 'Blocked' : 'Allowed'}</td>
                         <td className="px-3 py-3">
                           <button type="button" className="text-xs hover:underline" onClick={() => void checkDns([row.host])}>
@@ -277,7 +281,16 @@ export function ServiceDomainsPanel({
                           <button
                             type="button"
                             className="ml-3 text-xs text-error-500 hover:underline"
-                            onClick={() => remove.mutate(row.id)}
+                            onClick={() =>
+                              void confirm({
+                                title: 'Remove domain',
+                                message: `Remove ${row.host}? Routing for it will stop.`,
+                                confirmLabel: 'Remove',
+                                danger: true,
+                              }).then((ok) => {
+                                if (ok) remove.mutate(row.id)
+                              })
+                            }
                           >
                             Remove
                           </button>

@@ -289,7 +289,7 @@ func (r *Runner) runInstanceBackup(ctx context.Context, minute time.Time) {
 	if cfg.DBName != "" {
 		dbName = cfg.DBName
 	}
-	container, err := backup.DetectPostgresContainer(cfg.Container)
+	target, err := backup.ResolveInstanceTarget(r.DatabaseURL, cfg.Container)
 	if err != nil {
 		r.Logger.Error("instance backup container", "err", err)
 		return
@@ -315,7 +315,7 @@ func (r *Runner) runInstanceBackup(ctx context.Context, minute time.Time) {
 				_ = r.Store.FinishBackupExecution(context.Background(), execRow.ID, "failed", 0, "interrupted")
 			}
 		}()
-		_, size, err := backup.DumpInstanceLocal(r.DataDir, container, user, password, dbName, filename)
+		_, size, err := backup.DumpInstance(r.DataDir, target, user, password, dbName, filename)
 		if err != nil {
 			r.finishBackup(ctx, execRow.ID, "failed", 0, err.Error())
 			done = true

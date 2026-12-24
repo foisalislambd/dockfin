@@ -3,6 +3,7 @@ package backup
 import (
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -31,6 +32,54 @@ func ParseDatabaseURL(raw string) (user, password, dbName string, err error) {
 		dbName = "dockfin"
 	}
 	return user, password, dbName, nil
+}
+
+// ParseDatabaseTarget extracts host and port from a postgres URL.
+func ParseDatabaseTarget(raw string) (host, port string) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", ""
+	}
+	host = u.Hostname()
+	port = u.Port()
+	if port == "" {
+		port = "5432"
+	}
+	return host, port
+}
+
+// InstanceTarget is how an instance dump/restore reaches Postgres:
+// either pg_dump/psql over TCP from this process (the panel container,
+// which deliberately has no docker.sock) or docker exec into a local
+// container (host/dev installs).
+type InstanceTarget struct {
+	Label string // container name, or DB host for TCP
+	TCP   bool
+	Host  string
+	Port  string
+}
+
+// ResolveInstanceTarget picks TCP when the database URL names a
+// non-local host that answers and a local pg_dump exists — the
+// production panel has no docker socket, so docker-exec detection
+// there always failed and instance backup could never be configured
+// on a fresh install. Otherwise it falls back to the fail-closed
+// docker container detection.
+func ResolveInstanceTarget(databaseURL, configured string) (InstanceTarget, error) {
+	host, port := ParseDatabaseTarget(databaseURL)
+	if host != "" && host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		if _, err := exec.LookPath("pg_dump"); err == nil {
+			if conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 3*time.Second); err == nil {
+				_ = conn.Close()
+				return InstanceTarget{Label: host, TCP: true, Host: host, Port: port}, nil
+			}
+		}
+	}
+	container, err := DetectPostgresContainer(configured)
+	if err != nil {
+		return InstanceTarget{}, err
+	}
+	return InstanceTarget{Label: container}, nil
 }
 
 // DetectPostgresContainer finds the running postgres container for the
@@ -73,6 +122,36 @@ func DumpInstanceLocal(dataDir, container, user, password, dbName, filename stri
 	if container == "" {
 		return "", 0, fmt.Errorf("container required")
 	}
+	return dumpInstance(dataDir, user, password, dbName, filename, func(user, dbName string) *exec.Cmd {
+		return exec.Command("docker", "exec", "-e", "PGPASSWORD", container,
+			"pg_dump", "-U", user, "--no-owner", "--no-acl", dbName)
+	})
+}
+
+// DumpInstanceTCP runs pg_dump from this process against the instance
+// database host (panel container: no docker.sock, postgresql-client in
+// the image). Password rides in the environment, never argv.
+func DumpInstanceTCP(dataDir, host, port, user, password, dbName, filename string) (string, int64, error) {
+	if host == "" {
+		return "", 0, fmt.Errorf("database host required")
+	}
+	if port == "" {
+		port = "5432"
+	}
+	return dumpInstance(dataDir, user, password, dbName, filename, func(user, dbName string) *exec.Cmd {
+		return exec.Command("pg_dump", "-h", host, "-p", port, "-U", user, "--no-owner", "--no-acl", dbName)
+	})
+}
+
+// DumpInstance runs a dump via a resolved target.
+func DumpInstance(dataDir string, target InstanceTarget, user, password, dbName, filename string) (string, int64, error) {
+	if target.TCP {
+		return DumpInstanceTCP(dataDir, target.Host, target.Port, user, password, dbName, filename)
+	}
+	return DumpInstanceLocal(dataDir, target.Label, user, password, dbName, filename)
+}
+
+func dumpInstance(dataDir, user, password, dbName, filename string, makeCmd func(user, dbName string) *exec.Cmd) (absPath string, size int64, err error) {
 	if user == "" {
 		user = "dockfin"
 	}
@@ -94,8 +173,10 @@ func DumpInstanceLocal(dataDir, container, user, password, dbName, filename stri
 	}
 	absPath = filepath.Join(dir, filename)
 
-	cmd := exec.Command("docker", "exec", "-e", "PGPASSWORD="+password, container,
-		"pg_dump", "-U", user, "--no-owner", "--no-acl", dbName)
+	cmd := makeCmd(user, dbName)
+	// The password rides in this process's environment (owner-only
+	// /proc; docker exec forwards it by name), never in argv.
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+password)
 	// 0600: the dump contains every tenant's data; never world-readable.
 	f, err := os.OpenFile(absPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -131,6 +212,45 @@ func RestoreInstanceLocal(dataDir, container, user, password, dbName, filename s
 	if container == "" {
 		return fmt.Errorf("container required")
 	}
+	return restoreInstance(dataDir, user, password, dbName, filename, func(db, sql string) *exec.Cmd {
+		args := []string{"exec", "-i", "-e", "PGPASSWORD", container, "psql", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1"}
+		if sql != "" {
+			args = append(args, "-c", sql)
+		} else {
+			args = append(args, "--single-transaction")
+		}
+		return exec.Command("docker", args...)
+	})
+}
+
+// RestoreInstanceTCP is RestoreInstanceLocal over TCP from this process.
+func RestoreInstanceTCP(dataDir, host, port, user, password, dbName, filename string) error {
+	if host == "" {
+		return fmt.Errorf("database host required")
+	}
+	if port == "" {
+		port = "5432"
+	}
+	return restoreInstance(dataDir, user, password, dbName, filename, func(db, sql string) *exec.Cmd {
+		args := []string{"-h", host, "-p", port, "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1"}
+		if sql != "" {
+			args = append(args, "-c", sql)
+		} else {
+			args = append(args, "--single-transaction")
+		}
+		return exec.Command("psql", args...)
+	})
+}
+
+// RestoreInstance restores via a resolved target.
+func RestoreInstance(dataDir string, target InstanceTarget, user, password, dbName, filename string) error {
+	if target.TCP {
+		return RestoreInstanceTCP(dataDir, target.Host, target.Port, user, password, dbName, filename)
+	}
+	return RestoreInstanceLocal(dataDir, target.Label, user, password, dbName, filename)
+}
+
+func restoreInstance(dataDir, user, password, dbName, filename string, makeCmd func(db, sql string) *exec.Cmd) error {
 	if user == "" {
 		user = "dockfin"
 	}
@@ -156,9 +276,9 @@ func RestoreInstanceLocal(dataDir, container, user, password, dbName, filename s
 	}
 	defer cleanup()
 	absPath = plainPath
-	term := exec.Command("docker", "exec", "-e", "PGPASSWORD="+password, container,
-		"psql", "-U", user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c",
+	term := makeCmd("postgres",
 		fmt.Sprintf(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid();`, pqLiteral(dbName)))
+	term.Env = append(os.Environ(), "PGPASSWORD="+password)
 	var termErr strings.Builder
 	term.Stderr = &termErr
 	_ = term.Run()
@@ -168,13 +288,13 @@ func RestoreInstanceLocal(dataDir, container, user, password, dbName, filename s
 	// in the SAME single transaction as the dump load, so a dump that fails
 	// midway rolls the schema reset back instead of leaving a destroyed,
 	// half-restored live database.
-	cmd := exec.Command("docker", "exec", "-i", "-e", "PGPASSWORD="+password, container,
-		"psql", "-U", user, "-d", dbName, "-v", "ON_ERROR_STOP=1", "--single-transaction")
+	cmd := makeCmd(dbName, "")
 	f, err := os.Open(absPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+password)
 	resetSQL := `DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO PUBLIC; GRANT ALL ON SCHEMA public TO ` + pgIdent(user) + ";\n"
 	cmd.Stdin = io.MultiReader(strings.NewReader(resetSQL), f)
 	var stderr strings.Builder

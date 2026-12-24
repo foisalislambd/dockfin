@@ -138,6 +138,7 @@ type UpsertEnvVarInput struct {
 	IsBuildSecret bool
 	Comment       string
 	KeepValue     bool // when true, do not overwrite value_enc on conflict
+	PreserveFlags bool // system sync: keep existing runtime/buildtime/literal/comment on conflict
 	BypassLock    bool // system sync may update even when locked (e.g. SERVICE_URL_*)
 }
 
@@ -180,16 +181,16 @@ func (s *Store) UpsertEnvVar(ctx context.Context, teamID uuid.UUID, resourceType
 		      WHEN environment_variables.is_shown_once AND NOT $15 THEN environment_variables.value_enc
 		      ELSE EXCLUDED.value_enc
 		    END,
-		    is_runtime=CASE WHEN environment_variables.is_shown_once AND NOT $15 THEN environment_variables.is_runtime ELSE EXCLUDED.is_runtime END,
-		    is_buildtime=CASE WHEN environment_variables.is_shown_once AND NOT $15 THEN environment_variables.is_buildtime ELSE EXCLUDED.is_buildtime END,
-		    is_literal=CASE WHEN environment_variables.is_shown_once AND NOT $15 THEN environment_variables.is_literal ELSE EXCLUDED.is_literal END,
-		    is_multiline=CASE WHEN environment_variables.is_shown_once AND NOT $15 THEN environment_variables.is_multiline ELSE EXCLUDED.is_multiline END,
-		    is_build_secret=CASE WHEN environment_variables.is_shown_once AND NOT $15 THEN environment_variables.is_build_secret ELSE EXCLUDED.is_build_secret END,
-		    comment=CASE WHEN environment_variables.is_shown_once AND NOT $15 THEN environment_variables.comment ELSE EXCLUDED.comment END,
+		    is_runtime=CASE WHEN $16 OR (environment_variables.is_shown_once AND NOT $15) THEN environment_variables.is_runtime ELSE EXCLUDED.is_runtime END,
+		    is_buildtime=CASE WHEN $16 OR (environment_variables.is_shown_once AND NOT $15) THEN environment_variables.is_buildtime ELSE EXCLUDED.is_buildtime END,
+		    is_literal=CASE WHEN $16 OR (environment_variables.is_shown_once AND NOT $15) THEN environment_variables.is_literal ELSE EXCLUDED.is_literal END,
+		    is_multiline=CASE WHEN $16 OR (environment_variables.is_shown_once AND NOT $15) THEN environment_variables.is_multiline ELSE EXCLUDED.is_multiline END,
+		    is_build_secret=CASE WHEN $16 OR (environment_variables.is_shown_once AND NOT $15) THEN environment_variables.is_build_secret ELSE EXCLUDED.is_build_secret END,
+		    comment=CASE WHEN $16 OR (environment_variables.is_shown_once AND NOT $15) THEN environment_variables.comment ELSE EXCLUDED.comment END,
 		    updated_at=NOW()
 		WHERE environment_variables.team_id = EXCLUDED.team_id
 		RETURNING id, team_id, resource_type, resource_id, key, value_enc, is_preview, is_runtime, is_buildtime, is_literal, is_multiline, is_shown_once, COALESCE(is_build_secret, FALSE), comment, created_at
-	`, teamID, resourceType, resourceID, in.Key, enc, in.IsPreview, in.Runtime, in.Buildtime, in.Literal, in.Multiline, in.Locked, in.IsBuildSecret, in.Comment, in.KeepValue, bypass).Scan(
+	`, teamID, resourceType, resourceID, in.Key, enc, in.IsPreview, in.Runtime, in.Buildtime, in.Literal, in.Multiline, in.Locked, in.IsBuildSecret, in.Comment, in.KeepValue, bypass, in.PreserveFlags).Scan(
 		&v.ID, &v.TeamID, &v.ResourceType, &v.ResourceID, &v.Key, &encOut, &v.IsPreview, &v.IsRuntime, &v.IsBuildtime, &v.IsLiteral, &v.IsMultiline, &v.IsLocked, &v.IsBuildSecret, &v.Comment, &v.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -256,15 +257,22 @@ func (s *Store) DeleteEnvVar(ctx context.Context, teamID, id uuid.UUID) error {
 }
 
 func (s *Store) ResolvedEnvMap(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, projectID, envID, serverID *uuid.UUID) (map[string]string, error) {
-	return s.resolvedEnvMap(ctx, teamID, resourceType, resourceID, projectID, envID, serverID, false)
+	return s.resolvedEnvMap(ctx, teamID, resourceType, resourceID, projectID, envID, serverID, false, false)
 }
 
 // ResolvedEnvMapPreview merges production + preview overrides (preview wins).
 func (s *Store) ResolvedEnvMapPreview(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, projectID, envID, serverID *uuid.UUID) (map[string]string, error) {
-	return s.resolvedEnvMap(ctx, teamID, resourceType, resourceID, projectID, envID, serverID, true)
+	return s.resolvedEnvMap(ctx, teamID, resourceType, resourceID, projectID, envID, serverID, true, false)
 }
 
-func (s *Store) resolvedEnvMap(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, projectID, envID, serverID *uuid.UUID, forPreview bool) (map[string]string, error) {
+// ResolvedEnvMapPreviewOnly returns only is_preview variables, with no
+// shared-scope or vault expansion. Public (fork) PR previews run
+// untrusted code: production secrets must never reach them.
+func (s *Store) ResolvedEnvMapPreviewOnly(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID) (map[string]string, error) {
+	return s.resolvedEnvMap(ctx, teamID, resourceType, resourceID, nil, nil, nil, true, true)
+}
+
+func (s *Store) resolvedEnvMap(ctx context.Context, teamID uuid.UUID, resourceType string, resourceID uuid.UUID, projectID, envID, serverID *uuid.UUID, forPreview, previewOnly bool) (map[string]string, error) {
 	vars, err := s.ListEnvVars(ctx, teamID, resourceType, resourceID, true)
 	if err != nil {
 		return nil, err
@@ -292,6 +300,18 @@ func (s *Store) resolvedEnvMap(ctx context.Context, teamID uuid.UUID, resourceTy
 			literal[v.Key] = false
 			out[v.Key] = envvars.Resolve(v.Value, scopes)
 		}
+	}
+	if previewOnly {
+		// No shared-scope resolution either: a preview var referencing
+		// {{team.SECRET}} must not pull production secrets into an
+		// untrusted fork preview. Re-resolve without scopes.
+		out = map[string]string{}
+		for _, v := range vars {
+			if v.IsPreview && v.IsRuntime {
+				out[v.Key] = v.Value
+			}
+		}
+		return out, nil
 	}
 	apply(false)
 	if forPreview {

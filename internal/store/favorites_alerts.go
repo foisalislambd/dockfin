@@ -41,6 +41,23 @@ func (s *Store) ToggleFavorite(ctx context.Context, userID, teamID uuid.UUID, re
 	if err := verifyOwned(ctx, s.Pool, table, teamID, resourceID); err != nil {
 		return false, err
 	}
+	if starred == nil || *starred {
+		// Bound per-user stars so toggle spam cannot bloat the table
+		// (list already caps at 200). Re-starring an existing row is fine.
+		var n int
+		if err := s.Pool.QueryRow(ctx, `
+			SELECT count(*) FROM user_favorites WHERE user_id=$1 AND team_id=$2
+		`, userID, teamID).Scan(&n); err == nil && n >= 500 {
+			var exists bool
+			_ = s.Pool.QueryRow(ctx, `
+				SELECT EXISTS(SELECT 1 FROM user_favorites
+					WHERE user_id=$1 AND team_id=$2 AND resource_type=$3 AND resource_id=$4)
+			`, userID, teamID, resourceType, resourceID).Scan(&exists)
+			if !exists {
+				return false, ErrConflict
+			}
+		}
+	}
 	if starred == nil {
 		// Toggle: delete first; if nothing was deleted, insert.
 		tag, err := s.Pool.Exec(ctx, `
@@ -188,6 +205,14 @@ func (s *Store) CreateAlertRule(ctx context.Context, r *AlertRule) (*AlertRule, 
 	if err := s.validateAlertTarget(ctx, r); err != nil {
 		return nil, err
 	}
+	// Bound scheduler/notification fan-out per team.
+	var existing int
+	if err := s.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM alert_rules WHERE team_id=$1`, r.TeamID).Scan(&existing); err != nil {
+		return nil, err
+	}
+	if existing >= 100 {
+		return nil, ErrConflict
+	}
 	if r.Channels == nil {
 		r.Channels = []string{}
 	}
@@ -218,7 +243,8 @@ func (s *Store) UpdateAlertRule(ctx context.Context, r *AlertRule) (*AlertRule, 
 	out, err := scanAlertRule(s.Pool.QueryRow(ctx, `
 		UPDATE alert_rules SET name=$3, kind=$4, threshold_percent=$5, server_id=$6,
 			resource_type=$7, resource_id=$8, channels=$9, enabled=$10,
-			cooldown_minutes=$11, updated_at=NOW()
+			cooldown_minutes=$11, updated_at=NOW(),
+			firing=FALSE, last_fired_at=NULL
 		WHERE id=$1 AND team_id=$2
 		RETURNING `+alertRuleCols,
 		r.ID, r.TeamID, r.Name, r.Kind, r.ThresholdPercent, r.ServerID,
@@ -277,6 +303,51 @@ func (s *Store) DeleteAlertRule(ctx context.Context, teamID, id uuid.UUID) error
 		return ErrNotFound
 	}
 	return nil
+}
+
+// ClaimAlertFire atomically transitions a rule into firing (or re-stamps
+// it after cooldown) so concurrent scheduler replicas cannot both send
+// the same alert. Returns false when another replica claimed first.
+func (s *Store) ClaimAlertFire(ctx context.Context, rule AlertRule, now time.Time) (bool, error) {
+	cooldown := rule.CooldownMinutes
+	if cooldown <= 0 {
+		cooldown = 60
+	}
+	tag, err := s.Pool.Exec(ctx, `
+		UPDATE alert_rules
+		SET firing=TRUE, last_fired_at=NOW(), last_evaluated_at=NOW()
+		WHERE id=$1 AND enabled=TRUE AND (
+			firing=FALSE OR last_fired_at IS NULL
+			OR last_fired_at <= $2::timestamptz - ($3::int * INTERVAL '1 minute'))
+	`, rule.ID, now, cooldown)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// ClaimAlertResolve atomically transitions firing -> resolved; only the
+// replica that wins sends the resolved notice.
+func (s *Store) ClaimAlertResolve(ctx context.Context, id uuid.UUID) (bool, error) {
+	tag, err := s.Pool.Exec(ctx, `
+		UPDATE alert_rules SET firing=FALSE, last_evaluated_at=NOW()
+		WHERE id=$1 AND firing=TRUE
+	`, id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// TouchAlertRuleEvaluated stamps last_evaluated_at only if the firing
+// state still matches what the evaluator read, so a stale replica cannot
+// resurrect a rule another replica just resolved (or vice versa).
+func (s *Store) TouchAlertRuleEvaluated(ctx context.Context, id uuid.UUID, firing bool) error {
+	_, err := s.Pool.Exec(ctx, `
+		UPDATE alert_rules SET last_evaluated_at=NOW()
+		WHERE id=$1 AND firing=$2
+	`, id, firing)
+	return err
 }
 
 // SetAlertRuleState records an evaluation outcome. fired=true stamps
@@ -392,14 +463,10 @@ func (s *Store) InsertNotificationDelivery(ctx context.Context, d NotificationDe
 	if s == nil || s.Pool == nil {
 		return nil
 	}
-	title := d.Title
-	if len(title) > 300 {
-		title = title[:300]
-	}
-	errText := d.Error
-	if len(errText) > 500 {
-		errText = errText[:500]
-	}
+	// Byte-slicing could split a rune and make the INSERT fail on
+	// invalid UTF-8; error text is redacted like other persisted errors.
+	title := truncate(d.Title, 300)
+	errText := redactTruncate(d.Error, 500)
 	_, err := s.Pool.Exec(ctx, `
 		INSERT INTO notification_deliveries
 			(team_id, channel, event_type, title, status, error, alert_rule_id)

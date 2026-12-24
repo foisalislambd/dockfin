@@ -31,6 +31,48 @@ type DeployParams struct {
 	Emit     func(stage, line string)
 }
 
+// claimServiceHost atomically claims host for the service (preserving
+// its existing FQDN hosts) unless another resource or the panel itself
+// owns it. Deploy-time domain adoption (magic SERVICE_URL_* env,
+// generated magic FQDN) must go through this: writing svc.FQDN
+// directly would let a tenant route another tenant's domain — or the
+// panel host — to their service, bypassing the handler-side claim.
+func claimServiceHost(ctx context.Context, p DeployParams, host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" || p.Store == nil || p.Service == nil {
+		return false
+	}
+	if st, err := p.Store.GetInstanceSettings(ctx); err == nil && st != nil {
+		panelHosts := []string{strings.ToLower(strings.TrimSpace(st.PublicIPv4))}
+		if u, err := url.Parse(strings.TrimSpace(st.PublicURL)); err == nil {
+			panelHosts = append(panelHosts, strings.ToLower(u.Hostname()))
+		}
+		for _, ph := range panelHosts {
+			if ph == "" {
+				continue
+			}
+			if ph == host {
+				return false
+			}
+			// A wildcard claim covering the panel host (*.example.com
+			// vs panel.example.com) races the panel route the same way.
+			if strings.HasPrefix(host, "*.") && strings.HasSuffix(ph, host[1:]) && ph != host[2:] {
+				return false
+			}
+			if strings.HasPrefix(ph, "*.") && strings.HasSuffix(host, ph[1:]) && host != ph[2:] {
+				return false
+			}
+		}
+	}
+	hosts := []string{host}
+	for _, entry := range proxy.SplitDomainEntries(p.Service.FQDN) {
+		if h := strings.ToLower(proxy.HostFromDomainEntry(entry)); h != "" && h != host {
+			hosts = append(hosts, h)
+		}
+	}
+	return p.Store.ClaimDomains(ctx, p.TeamID, "service", p.Service.ID, hosts) == nil
+}
+
 // RunDeploy prepares compose (if needed) and runs docker compose up on the remote host.
 func RunDeploy(ctx context.Context, p DeployParams) error {
 	emit := p.Emit
@@ -61,13 +103,20 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 			magicIP := proxy.PreferMagicIP(srv.IP, srv.PublicIP)
 			if fqdn := proxy.GenerateFQDN(svc.Name, svc.ID, magicIP, srv.WildcardDomain, srv.MagicDomain); fqdn != "" {
 				fqdn = proxy.NormalizeDomains(fqdn)
-				if fqdn != svc.FQDN {
-					emit("prepare", fmt.Sprintf("Updating domain %s → %s", svc.FQDN, fqdn))
+				if !claimServiceHost(ctx, p, proxy.PrimaryHost(fqdn)) {
+					// Generated host collides with another resource's
+					// claim: deploying with it would hijack their
+					// route. Keep the old (possibly empty) domain.
+					emit("prepare", fmt.Sprintf("Warning: generated domain %s is already in use by another resource; not adopting it", fqdn))
 				} else {
-					emit("prepare", fmt.Sprintf("Assigned free domain %s", fqdn))
+					if fqdn != svc.FQDN {
+						emit("prepare", fmt.Sprintf("Updating domain %s → %s", svc.FQDN, fqdn))
+					} else {
+						emit("prepare", fmt.Sprintf("Assigned free domain %s", fqdn))
+					}
+					svc.FQDN = fqdn
+					_ = p.Store.UpdateServiceFQDN(ctx, id, fqdn)
 				}
-				svc.FQDN = fqdn
-				_ = p.Store.UpdateServiceFQDN(ctx, id, fqdn)
 			} else if proxy.FQDNUsesUnusableMagicIP(svc.FQDN) {
 				emit("prepare", "Warning: server has no public IP — domain still points at localhost. Set Public IP on the server or run Validate.")
 			}
@@ -172,13 +221,23 @@ func RunDeploy(ctx context.Context, p DeployParams) error {
 			}
 		}
 		if u, host := PreferURLFromMagicEnv(existing); u != "" && len(routes) == 0 {
+			// A SERVICE_URL_* env var is tenant-writable (UI, .env
+			// import): adopting its host as the service domain
+			// without a claim would route another tenant's domain
+			// (or the panel host) here. Only adopt on a won claim;
+			// otherwise keep the service's own domain.
+			adopted := host == "" || host == fqdnHost || claimServiceHost(ctx, p, host)
+			if !adopted {
+				emit("prepare", fmt.Sprintf("Warning: domain %s from Environment Variables is already in use by another resource; keeping %s", host, svc.FQDN))
+				u, host = "", fqdnHost
+			}
 			opts.BaseURL = u
 			if host != "" && host == fqdnHost && strings.TrimSpace(svc.FQDN) != "" {
 				opts.FQDN = svc.FQDN
 			} else {
 				opts.FQDN = host
 			}
-			if host != "" && host != fqdnHost {
+			if adopted && host != "" && host != fqdnHost {
 				svc.FQDN = proxy.NormalizeDomains(host)
 				_ = p.Store.UpdateServiceFQDN(ctx, id, svc.FQDN)
 				fqdnHost = proxy.PrimaryHost(svc.FQDN)
@@ -499,7 +558,7 @@ func syncServiceCoolifyEnv(ctx context.Context, st *store.Store, teamID, service
 			Key:        key,
 			Value:      val,
 			Runtime:    true,
-			Buildtime:  true,
+			Buildtime:  !preserve, // URL/FQDN may be buildtime; magic secrets never
 			Literal:    true,
 			Comment:    "",
 			KeepValue:  preserve,

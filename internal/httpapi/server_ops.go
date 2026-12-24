@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -15,6 +16,27 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 )
+
+// ansiEscape matches CSI/OSC terminal sequences (Traefik colour logs
+// render as raw "[90m...[31mERR[0m" tofu in the dashboard otherwise).
+var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\_-]`)
+
+func stripANSI(s string) string {
+	return ansiEscape.ReplaceAllString(s, "")
+}
+
+// containerLogsResponse renders docker logs output, turning a missing
+// container into a friendly empty state instead of the raw daemon error.
+func containerLogsResponse(out, errOut string, err error, missingMsg string) map[string]any {
+	if err != nil {
+		combined := stripANSI(strings.TrimSpace(errOut + "\n" + out))
+		if strings.Contains(combined, "No such container") || strings.Contains(err.Error(), "No such container") {
+			return map[string]any{"logs": missingMsg, "installed": false}
+		}
+		return map[string]any{"logs": combined, "error": err.Error(), "installed": true}
+	}
+	return map[string]any{"logs": stripANSI(out), "installed": true}
+}
 
 func (a *API) handleGetServerOps(w http.ResponseWriter, r *http.Request) {
 	if !requireTeamAdmin(w, r) {
@@ -499,11 +521,8 @@ func (a *API) handleSentinelLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	tail := strconv.Itoa(clampLogTail(r.URL.Query().Get("tail"), 200))
 	out, errOut, err := sshx.RunArgs(client, "docker", "logs", "--tail", tail, "dockfin-sentinel")
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]string{"logs": strings.TrimSpace(errOut + "\n" + out), "error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"logs": out})
+	writeJSON(w, http.StatusOK, containerLogsResponse(out, errOut, err,
+		"Sentinel is not installed on this server yet. Install it from the Sentinel tab to collect metrics and logs."))
 }
 
 func (a *API) handleRunDockerCleanup(w http.ResponseWriter, r *http.Request) {
@@ -709,9 +728,6 @@ func (a *API) handleProxyLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	tail := strconv.Itoa(clampLogTail(r.URL.Query().Get("tail"), 200))
 	out, errOut, err := sshx.RunArgs(client, "docker", "logs", "--tail", tail, "dockfin-proxy")
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]string{"logs": strings.TrimSpace(errOut + "\n" + out), "error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"logs": out})
+	writeJSON(w, http.StatusOK, containerLogsResponse(out, errOut, err,
+		"Proxy is not running on this server yet. Start it from the Proxy tab."))
 }

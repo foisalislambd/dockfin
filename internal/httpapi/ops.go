@@ -793,7 +793,7 @@ func (a *API) handleCreateScheduledTask(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if len(strings.Fields(body.Frequency)) != 5 {
-		writeError(w, http.StatusBadRequest, "frequency must be a 5-field cron expression")
+		writeError(w, http.StatusBadRequest, "frequency must be a 5-field cron expression (e.g. \"0 3 * * *\" for daily 03:00; \"daily\" is not accepted)")
 		return
 	}
 	task, err := a.Store.CreateScheduledTask(r.Context(), teamID, body.ResourceType, rid, body.Name, body.Command, body.Frequency, body.ContainerName)

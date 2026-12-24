@@ -218,7 +218,7 @@ func (a *API) handleCreateScheduledBackup(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if !validBackupFrequency(body.Frequency) {
-		writeError(w, http.StatusBadRequest, "frequency must be a 5-field cron expression firing at most hourly")
+		writeError(w, http.StatusBadRequest, "frequency must be a 5-field cron expression firing at most hourly (e.g. \"0 3 * * *\" for daily 03:00; \"daily\" is not accepted)")
 		return
 	}
 	if body.Retention < 0 || body.Retention > 1000 {
@@ -284,7 +284,7 @@ func (a *API) handlePatchScheduledBackup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if body.Frequency != nil && !validBackupFrequency(*body.Frequency) {
-		writeError(w, http.StatusBadRequest, "frequency must be a 5-field cron expression firing at most hourly")
+		writeError(w, http.StatusBadRequest, "frequency must be a 5-field cron expression firing at most hourly (e.g. \"0 3 * * *\" for daily 03:00; \"daily\" is not accepted)")
 		return
 	}
 	if body.Retention != nil && (*body.Retention < 0 || *body.Retention > 1000) {
@@ -610,6 +610,11 @@ func (a *API) handleImportDatabaseBackup(w http.ResponseWriter, r *http.Request)
 		}
 		storedName, dumpPath = stored, destPath
 		restore = upload.boolField("restore", true)
+		if restore && !upload.boolField("confirm", false) {
+			removeRemotePath(client, dumpPath)
+			writeError(w, http.StatusBadRequest, "confirm=true is required: restoring overwrites current data")
+			return
+		}
 		if ferr := backup.ValidateDumpFormat(db.Engine, upload.Filename, upload.Head); ferr != nil {
 			removeRemotePath(client, dumpPath)
 			writeError(w, http.StatusBadRequest, ferr.Error())
@@ -646,6 +651,10 @@ func (a *API) handleImportDatabaseBackup(w http.ResponseWriter, r *http.Request)
 		}
 		if body.Restore != nil {
 			restore = *body.Restore
+		}
+		if restore && !body.Confirm {
+			writeError(w, http.StatusBadRequest, "confirm=true is required: restoring overwrites current data")
+			return
 		}
 		leaf := sanitiseUploadFilename(body.Filename)
 		if leaf == "" {

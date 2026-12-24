@@ -73,6 +73,13 @@ func (a *API) handleRunApplicationBackup(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if has, err := appHasBackupVolumes(client, app); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	} else if !has {
+		writeError(w, http.StatusBadRequest, errNoAppVolumes.Error())
+		return
+	}
 	filename := backup.DefaultAppBackupFilename(id.String())
 	path := backup.AppVolumeArchivePath(id.String(), filename)
 	exec, err := a.Store.CreateBackupExecution(r.Context(), teamID, "application", id, filename)

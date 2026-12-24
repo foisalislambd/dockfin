@@ -130,9 +130,13 @@ export function ConfigSideNav<T extends string>({
 
   const mobileNavRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
-    mobileNavRef.current
-      ?.querySelector('[aria-current="page"]')
-      ?.scrollIntoView?.({ block: 'nearest', inline: 'center' })
+    // Scroll only the pill bar itself: scrollIntoView also scrolls
+    // every ancestor, shifting the whole page sideways on mobile.
+    const nav = mobileNavRef.current
+    const el = nav?.querySelector<HTMLElement>('[aria-current="page"]')
+    if (nav && el && typeof nav.scrollTo === 'function') {
+      nav.scrollTo({ left: el.offsetLeft - nav.clientWidth / 2 + el.clientWidth / 2, behavior: 'smooth' })
+    }
   }, [active])
 
   return (

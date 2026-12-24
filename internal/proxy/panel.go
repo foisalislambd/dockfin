@@ -84,6 +84,7 @@ func buildPanelDynamicYAML(host, panelServiceURL string, wantTLS bool) string {
 		body.WriteString("      rule: Host(`" + host + "`)\n")
 		body.WriteString("      entryPoints:\n")
 		body.WriteString("        - https\n")
+		body.WriteString("      priority: 10000\n")
 		body.WriteString("      service: dockfin-panel\n")
 		body.WriteString("      tls:\n")
 		body.WriteString("        certResolver: letsencrypt\n")
@@ -91,6 +92,7 @@ func buildPanelDynamicYAML(host, panelServiceURL string, wantTLS bool) string {
 		body.WriteString("      rule: Host(`" + host + "`)\n")
 		body.WriteString("      entryPoints:\n")
 		body.WriteString("        - http\n")
+		body.WriteString("      priority: 10000\n")
 		body.WriteString("      middlewares:\n")
 		body.WriteString("        - dockfin-panel-redirect\n")
 		body.WriteString("      service: dockfin-panel\n")
@@ -104,6 +106,7 @@ func buildPanelDynamicYAML(host, panelServiceURL string, wantTLS bool) string {
 		body.WriteString("      rule: Host(`" + host + "`)\n")
 		body.WriteString("      entryPoints:\n")
 		body.WriteString("        - http\n")
+		body.WriteString("      priority: 10000\n")
 		body.WriteString("      service: dockfin-panel\n")
 	}
 	body.WriteString("  services:\n")
@@ -317,6 +320,7 @@ func EnsurePanelHTTPSRoute(client *ssh.Client, host, acmeEmail string) error {
 		"      rule: Host(`" + host + "`)\n" +
 		"      entryPoints:\n" +
 		"        - https\n" +
+		"      priority: 10000\n" +
 		"      service: dockfin-panel-https\n" +
 		"      tls:\n" +
 		"        certResolver: " + resolver + "\n" +
@@ -324,6 +328,7 @@ func EnsurePanelHTTPSRoute(client *ssh.Client, host, acmeEmail string) error {
 		"      rule: Host(`" + host + "`)\n" +
 		"      entryPoints:\n" +
 		"        - http\n" +
+		"      priority: 10000\n" +
 		"      middlewares:\n" +
 		"        - dockfin-panel-https-redirect\n" +
 		"      service: dockfin-panel-https\n" +

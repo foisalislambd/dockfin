@@ -997,6 +997,11 @@ func opsCreateBackup(ctx context.Context, b *mcpBackend, args map[string]any) (a
 		if err != nil {
 			return nil, err
 		}
+		if has, err := appHasBackupVolumes(client, app); err != nil {
+			return nil, err
+		} else if !has {
+			return nil, errNoAppVolumes
+		}
 		filename := backup.DefaultAppBackupFilename(id.String())
 		path := backup.AppVolumeArchivePath(id.String(), filename)
 		exec, err := b.api.Store.CreateBackupExecution(ctx, b.teamID, "application", id, filename)
@@ -1463,7 +1468,7 @@ func opsCreateScheduledTask(ctx context.Context, b *mcpBackend, args map[string]
 		return nil, fmt.Errorf("invalid container_name")
 	}
 	if len(strings.Fields(frequency)) != 5 {
-		return nil, fmt.Errorf("frequency must be a 5-field cron expression")
+		return nil, fmt.Errorf("frequency must be a 5-field cron expression (e.g. \"0 3 * * *\" for daily 03:00; \"daily\" is not accepted)")
 	}
 	if err := opsRequireManage(ctx, b, kind, rid); err != nil {
 		return nil, err
@@ -1618,6 +1623,10 @@ func opsTestNotification(ctx context.Context, b *mcpBackend, args map[string]any
 	channel := strings.ToLower(strings.TrimSpace(argStr(args, "channel")))
 	if !validNotificationChannel(channel) {
 		return nil, fmt.Errorf("channel must be one of %s", strings.Join(notificationChannels, ", "))
+	}
+	// Same per-team+channel cap as the HTTP test endpoint.
+	if ok, _ := b.api.requestLimiter().allow("notify-test:"+b.teamID.String()+":"+channel, 10, time.Minute); !ok {
+		return nil, fmt.Errorf("test notification rate limit reached; try again in a minute")
 	}
 	n, err := b.api.Store.GetNotificationSetting(ctx, b.teamID, channel)
 	if err != nil {

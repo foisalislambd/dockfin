@@ -300,7 +300,12 @@ const nestedCreateSvcRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/projects/$projectId/environments/$envId/services/new',
   validateSearch: (s: Record<string, unknown>) => ({
-    empty_compose: typeof s.empty_compose === 'string' ? s.empty_compose : undefined,
+    // TanStack parses ?empty_compose=1 / =true into number/boolean;
+    // normalize instead of dropping (deep link / refresh broke).
+    empty_compose:
+      s.empty_compose === 1 || s.empty_compose === true || s.empty_compose === '1' || s.empty_compose === 'true'
+        ? '1'
+        : undefined,
     environment_id: typeof s.environment_id === 'string' ? s.environment_id : undefined,
   }),
   component: CreateServicePage,

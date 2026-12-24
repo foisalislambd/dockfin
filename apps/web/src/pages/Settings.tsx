@@ -678,7 +678,7 @@ export function SettingsPage() {
                     helper="Used for DNS checks and magic domains."
                     value={form.public_ipv4}
                     onChange={(v) => set('public_ipv4', v)}
-                    placeholder="1.2.3.4"
+                    placeholder="Not set — e.g. 203.0.113.10"
                   />
                   <SecretField
                     label="Public IPv6"
@@ -686,7 +686,7 @@ export function SettingsPage() {
                     helper="Optional IPv6 override."
                     value={form.public_ipv6}
                     onChange={(v) => set('public_ipv6', v)}
-                    placeholder="2001:db8::1"
+                    placeholder="Not set — e.g. 2001:db8::1"
                   />
                 </div>
                 <DetectPublicIP
@@ -1581,7 +1581,8 @@ function OauthCard({
 }) {
   const [clientId, setClientId] = useState(row.client_id)
   const [secret, setSecret] = useState('')
-  const [redirect, setRedirect] = useState(row.redirect_uri)
+  const defaultRedirect = `${window.location.origin}/api/v1/auth/oauth/${row.provider}/callback`
+  const [redirect, setRedirect] = useState(row.redirect_uri || defaultRedirect)
   const [tenant, setTenant] = useState(row.tenant)
   const [baseUrl, setBaseUrl] = useState(row.base_url)
   const [enabled, setEnabled] = useState(row.enabled)
@@ -1614,7 +1615,7 @@ function OauthCard({
         onChange={setSecret}
         placeholder={row.client_secret_set ? '•••••••• (unchanged)' : ''}
       />
-      <TextField label="Redirect URI" value={redirect} onChange={setRedirect} required={false} />
+      <TextField label="Redirect URI" value={redirect} onChange={setRedirect} required={false} helper="Register this exact URI with the provider. Prefilled with this panel's callback." />
       {needsTenant && <TextField label="Tenant" value={tenant} onChange={setTenant} required={false} />}
       {needsBase && (
         <TextField

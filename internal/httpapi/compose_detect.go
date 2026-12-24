@@ -277,11 +277,19 @@ func requireRepoHostMatchesSource(repo, htmlURL string) error {
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return fmt.Errorf("git repository must be an https URL on the git source host")
 	}
-	want := "github.com"
+	want, wantScheme := "github.com", "https"
 	if strings.TrimSpace(htmlURL) != "" {
 		if hu, err := url.Parse(strings.TrimSpace(htmlURL)); err == nil && hu.Host != "" {
 			want = hu.Host
+			if hu.Scheme != "" {
+				wantScheme = hu.Scheme
+			}
 		}
+	}
+	// Scheme must match too: an http:// clone URL on the right host
+	// would send the installation token in plaintext.
+	if u.Scheme != wantScheme {
+		return fmt.Errorf("git repository scheme %q does not match the git source scheme %q", u.Scheme, wantScheme)
 	}
 	if !strings.EqualFold(u.Host, want) {
 		return fmt.Errorf("git repository host %q does not match the git source host %q", u.Host, want)

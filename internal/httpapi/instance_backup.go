@@ -37,9 +37,9 @@ func (a *API) handleGetInstanceBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	container := cfg.Container
 	detected := ""
-	if d, err := backup.DetectPostgresContainer(container); err == nil {
-		detected = d
-		container = d // always the running container that dumps will use
+	if target, err := backup.ResolveInstanceTarget(a.Cfg.DatabaseURL, container); err == nil {
+		detected = target.Label
+		container = target.Label // always the target dumps will use
 	}
 	user, password, dbName, _ := backup.ParseDatabaseURL(a.Cfg.DatabaseURL)
 	if cfg.DBUser == "" {
@@ -70,12 +70,12 @@ func (a *API) handleConfigureInstanceBackup(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, "invalid database url")
 		return
 	}
-	container, err := backup.DetectPostgresContainer("")
+	target, err := backup.ResolveInstanceTarget(a.Cfg.DatabaseURL, "")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	cfg, err := a.Store.ConfigureInstanceBackup(r.Context(), container, user, dbName, "Dockfin database")
+	cfg, err := a.Store.ConfigureInstanceBackup(r.Context(), target.Label, user, dbName, "Dockfin database")
 	if err != nil {
 		mapStoreErr(w, err)
 		return
@@ -195,12 +195,12 @@ func (a *API) handleRestoreInstanceBackup(w http.ResponseWriter, r *http.Request
 	if cfg.DBName != "" {
 		dbName = cfg.DBName
 	}
-	container, err := backup.DetectPostgresContainer(cfg.Container)
+	target, err := backup.ResolveInstanceTarget(a.Cfg.DatabaseURL, cfg.Container)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := backup.RestoreInstanceLocal(a.Cfg.DataDir, container, user, password, dbName, filename); err != nil {
+	if err := backup.RestoreInstance(a.Cfg.DataDir, target, user, password, dbName, filename); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -218,7 +218,7 @@ func (a *API) executeInstanceBackup(ctx context.Context, teamID uuid.UUID, cfg *
 	if cfg.DBName != "" {
 		dbName = cfg.DBName
 	}
-	container, err := backup.DetectPostgresContainer(cfg.Container)
+	target, err := backup.ResolveInstanceTarget(a.Cfg.DatabaseURL, cfg.Container)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +235,7 @@ func (a *API) executeInstanceBackup(ctx context.Context, teamID uuid.UUID, cfg *
 		}
 	}()
 
-	_, size, err := backup.DumpInstanceLocal(a.Cfg.DataDir, container, user, password, dbName, filename)
+	_, size, err := backup.DumpInstance(a.Cfg.DataDir, target, user, password, dbName, filename)
 	if err != nil {
 		_ = a.Store.FinishBackupExecution(ctx, execRow.ID, "failed", 0, err.Error())
 		done = true

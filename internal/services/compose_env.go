@@ -12,6 +12,11 @@ type ComposeEnvRef struct {
 	Key     string
 	Value   string // default from :- / - ; empty for bare ${VAR} or :?
 	Comment string // error text from :? / ?
+	// Buildtime is true only when the reference appears in build.args.
+	// A runtime `environment` reference must not become a build arg:
+	// build args persist in image history, so a runtime secret synced
+	// as buildtime leaks to anyone who can pull the image.
+	Buildtime bool
 }
 
 // ComposeEnvForUI extracts env keys from compose `environment` and `build.args`
@@ -37,11 +42,11 @@ func ComposeEnvForUI(raw string) map[string]ComposeEnvRef {
 			continue
 		}
 		for _, entry := range environmentEntries(svc["environment"]) {
-			mergeComposeEnvEntry(out, entry)
+			mergeComposeEnvEntry(out, entry, false)
 		}
 		if build, ok := svc["build"].(map[string]any); ok {
 			for _, entry := range environmentEntries(build["args"]) {
-				mergeComposeEnvEntry(out, entry)
+				mergeComposeEnvEntry(out, entry, true)
 			}
 		}
 	}
@@ -53,17 +58,21 @@ type composeEnvEntry struct {
 	Value string // raw value string (may contain ${...})
 }
 
-func mergeComposeEnvEntry(dst map[string]ComposeEnvRef, entry composeEnvEntry) {
+func mergeComposeEnvEntry(dst map[string]ComposeEnvRef, entry composeEnvEntry, buildtime bool) {
 	val := strings.TrimSpace(entry.Value)
 	// Coolify: KEY: $SERVICE_… creates the compose KEY so the UI shows the wrapper.
 	if entry.Key != "" && strings.HasPrefix(val, "$SERVICE_") && isEnvIdent(entry.Key) && !strings.HasPrefix(entry.Key, "SERVICE_") {
-		mergeComposeEnvRefs(dst, []ComposeEnvRef{{Key: entry.Key, Value: val}})
+		mergeComposeEnvRefs(dst, []ComposeEnvRef{{Key: entry.Key, Value: val, Buildtime: buildtime}})
 	}
-	mergeComposeEnvRefs(dst, extractComposeVarRefs(val))
+	refs := extractComposeVarRefs(val)
+	for i := range refs {
+		refs[i].Buildtime = buildtime
+	}
+	mergeComposeEnvRefs(dst, refs)
 	if entry.Key != "" && (val == "" || val == "${"+entry.Key+"}" || val == "$"+entry.Key) {
 		// Bare / self-ref KEY — ensure the key exists even if value parse missed it.
 		if isEnvIdent(entry.Key) && !strings.HasPrefix(entry.Key, "SERVICE_") {
-			mergeComposeEnvRefs(dst, []ComposeEnvRef{{Key: entry.Key}})
+			mergeComposeEnvRefs(dst, []ComposeEnvRef{{Key: entry.Key, Buildtime: buildtime}})
 		}
 	}
 }
@@ -87,6 +96,9 @@ func mergeComposeEnvRefs(dst map[string]ComposeEnvRef, refs []ComposeEnvRef) {
 		}
 		if cur.Comment == "" && r.Comment != "" {
 			cur.Comment = r.Comment
+		}
+		if r.Buildtime {
+			cur.Buildtime = true
 		}
 		dst[r.Key] = cur
 	}

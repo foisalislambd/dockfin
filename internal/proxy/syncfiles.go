@@ -15,6 +15,12 @@ func SyncMaintenance(client *ssh.Client, network string, cfg MaintenanceConfig) 
 	if client == nil {
 		return fmt.Errorf("ssh client required")
 	}
+	if network == "" {
+		network = "dockfin"
+	}
+	if !ValidDestinationNetwork(network) {
+		return fmt.Errorf("invalid docker network %q", network)
+	}
 	if _, _, err := sshx.RunArgs(client, "mkdir", "-p", "/data/dockfin/proxy/traefik/dynamic", MaintenanceHTMLDir); err != nil {
 		return fmt.Errorf("mkdir proxy dir: %w", err)
 	}
@@ -101,11 +107,14 @@ func SyncEdgeWithHosts(client *ssh.Client, proxyType, network string, hosts []Ma
 }
 
 func syncMaintenanceContainer(client *ssh.Client, network string, cfg MaintenanceConfig) error {
-	if _, _, err := sshx.RunArgs(client, "mkdir", "-p", MaintenanceHTMLDir); err != nil {
-		return fmt.Errorf("mkdir proxy dir: %w", err)
-	}
 	if network == "" {
 		network = "dockfin"
+	}
+	if !ValidDestinationNetwork(network) {
+		return fmt.Errorf("invalid docker network %q", network)
+	}
+	if _, _, err := sshx.RunArgs(client, "mkdir", "-p", MaintenanceHTMLDir); err != nil {
+		return fmt.Errorf("mkdir proxy dir: %w", err)
 	}
 	if SwarmManager(client) {
 		return syncSwarmMaintenance(client, network, cfg)

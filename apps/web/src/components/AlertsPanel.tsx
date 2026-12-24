@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { api, type AlertRule, type AlertRuleBody } from '../lib/api'
 import { useToast } from './Toast'
+import { useConfirm } from './ConfirmDialog'
 import { Btn } from './ui/Button'
 import { Input } from './ui/Input'
 import { Modal } from './ui/Modal'
@@ -40,6 +41,7 @@ function ruleSummary(rule: AlertRule): string {
 export function AlertsPanel() {
   const qc = useQueryClient()
   const toast = useToast()
+  const confirm = useConfirm()
   const rules = useQuery({ queryKey: ['alert-rules'], queryFn: api.alertRules })
   const deliveries = useQuery({
     queryKey: ['notification-deliveries'],
@@ -113,7 +115,16 @@ export function AlertsPanel() {
                 <Btn
                   type="button"
                   disabled={remove.isPending}
-                  onClick={() => remove.mutate(rule.id)}
+                  onClick={() =>
+                    void confirm({
+                      title: 'Delete alert rule',
+                      message: `Delete "${rule.name}"? This cannot be undone.`,
+                      confirmLabel: 'Delete',
+                      danger: true,
+                    }).then((ok) => {
+                      if (ok) remove.mutate(rule.id)
+                    })
+                  }
                 >
                   Delete
                 </Btn>
@@ -220,6 +231,16 @@ function AlertRuleModal({
 
   const save = useMutation({
     mutationFn: () => {
+      const cd = Number(cooldown)
+      if (!Number.isInteger(cd) || cd < 1 || cd > 10080) {
+        throw new Error('Cooldown must be a whole number of minutes from 1 to 10080.')
+      }
+      if (isThreshold) {
+        const th = Number(threshold)
+        if (!Number.isFinite(th) || th < 1 || th > 100) {
+          throw new Error('Threshold must be a number from 1 to 100.')
+        }
+      }
       const [resourceType, resourceId] = resource ? resource.split(':') : ['', '']
       const body: AlertRuleBody = {
         name: name.trim(),
@@ -230,7 +251,7 @@ function AlertRuleModal({
         resource_id: !isThreshold && resourceId ? resourceId : undefined,
         channels,
         enabled,
-        cooldown_minutes: Number(cooldown) || 60,
+        cooldown_minutes: cd,
       }
       return rule ? api.updateAlertRule(rule.id, body) : api.createAlertRule(body)
     },

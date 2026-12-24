@@ -281,6 +281,24 @@ func allowedVolumesForRestore(client *ssh.Client, project string, composeDocs ..
 	return discovered, allowed
 }
 
+var errNoAppVolumes = fmt.Errorf("this application has no persistent volumes to back up — add a volume or deploy a compose stack with named volumes first")
+
+// appHasBackupVolumes reports whether a manual backup would find
+// anything, so callers can reject up front instead of recording a
+// failed execution (and a dashboard "Needs attention" entry).
+func appHasBackupVolumes(client *ssh.Client, app *store.Application) (bool, error) {
+	hostPaths := backup.FilterExistingPaths(client,
+		[]string{"/data/dockfin/applications/" + app.ID.String() + "/volumes"})
+	if len(hostPaths) > 0 {
+		return true, nil
+	}
+	volumes, err := backup.DiscoverNamedVolumes(client, appComposeProject(app.ID), app.DockerCompose, app.DockerComposeRaw)
+	if err != nil {
+		return false, err
+	}
+	return len(volumes) > 0, nil
+}
+
 // createAppVolumeBackup archives the app's host volume root plus every
 // named Docker volume of its compose project.
 func createAppVolumeBackup(client *ssh.Client, app *store.Application, archivePath string) ([]string, error) {
@@ -291,7 +309,7 @@ func createAppVolumeBackup(client *ssh.Client, app *store.Application, archivePa
 		return nil, err
 	}
 	if len(hostPaths) == 0 && len(volumes) == 0 {
-		return nil, fmt.Errorf("no volume paths or named volumes found on server — deploy first or add volumes")
+		return nil, errNoAppVolumes
 	}
 	if err := backup.CreateVolumeArchive(client, archivePath, hostPaths, volumes); err != nil {
 		return nil, err
@@ -575,6 +593,10 @@ func uniqueImportFilename(leaf string) string {
 // error the remote file is removed. Authz must happen before calling
 // this — the body is consumed here.
 func receiveMultipartUpload(r *http.Request, client *ssh.Client, destFor func(leaf string) (string, error), validateTar func(leaf string) bool) (*uploadResult, string, error) {
+	// Bound the whole body, not just the file part: non-file parts were
+	// discarded unbounded on Close, so a huge form field could stream
+	// forever past the 2 GiB file cap.
+	r.Body = http.MaxBytesReader(nil, r.Body, backup.MaxImportBytes+(1<<20))
 	ct := r.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(ct)
 	if err != nil || mediaType != "multipart/form-data" {
@@ -606,7 +628,10 @@ func receiveMultipartUpload(r *http.Request, client *ssh.Client, destFor func(le
 			return nil, "", fmt.Errorf("read multipart body: %w", err)
 		}
 		if part.FormName() != "file" {
-			value, rerr := io.ReadAll(io.LimitReader(part, 4096))
+			value, rerr := io.ReadAll(io.LimitReader(part, 4097))
+			if rerr == nil && len(value) > 4096 {
+				rerr = fmt.Errorf("form field too large")
+			}
 			_ = part.Close()
 			if rerr != nil {
 				if destPath != "" {

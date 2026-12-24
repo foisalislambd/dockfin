@@ -41,9 +41,16 @@ if ! [[ "${DOCKFIN_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "${DOCKFIN_DIR}" == *"/
   echo "DOCKFIN_DIR must be a plain absolute path (letters, digits, '.', '_', '-', '/'; no '..')" >&2; exit 1
 fi
 case "${DOCKFIN_DIR}" in
-  /|/root|/etc|/usr|/bin|/sbin|/proc|/sys|/dev|/boot|/home)
+  /|/root|/root/*|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/boot|/boot/*|/home|/home/*|/var|/var/lib|/var/lib/docker|/var/lib/docker/*|/data)
     echo "DOCKFIN_DIR must not be a system directory: ${DOCKFIN_DIR}" >&2; exit 1 ;;
 esac
+# A symlinked install dir (or .env/compose inside it) redirects root
+# writes and the updater bind mount to wherever the link points; the
+# updater owns this directory, so a planted link plus an installer
+# re-run must not become a write primitive outside it.
+if [[ -L "${DOCKFIN_DIR}" || -L "${DOCKFIN_DIR}/.env" || -L "${DOCKFIN_DIR}/docker-compose.yml" || -L "${DOCKFIN_DIR}/ssh" ]]; then
+  echo "DOCKFIN_DIR or its .env/docker-compose.yml/ssh is a symbolic link; refusing: ${DOCKFIN_DIR}" >&2; exit 1
+fi
 COMPOSE_FILE="${DOCKFIN_DIR}/docker-compose.yml"
 ENV_FILE="${DOCKFIN_DIR}/.env"
 if ! [[ "${IMAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; then
@@ -206,8 +213,8 @@ EOF
   chmod 600 "${ENV_FILE}"
   echo "==> Generated .env for development"
 else
-  chmod 600 \"${ENV_FILE}\"
-  cp -a \"${ENV_FILE}\" \"${ENV_FILE}.bak\" 2>/dev/null && chmod 600 \"${ENV_FILE}.bak\" || true
+  chmod 600 "${ENV_FILE}"
+  cp -a "${ENV_FILE}" "${ENV_FILE}.bak" 2>/dev/null && chmod 600 "${ENV_FILE}.bak" || true
   if ! grep -qE '^POSTGRES_PASSWORD=.+' "${ENV_FILE}"; then
     DBURL=$(grep '^DOCKFIN_DATABASE_URL=' "${ENV_FILE}" | cut -d= -f2-)
     DBPASS=$(echo "$DBURL" | sed -n 's#.*dockfin:\([^@]*\)@.*#\1#p')
@@ -414,7 +421,7 @@ volumes:
 EOF
 
 echo "==> Starting (local image, skip pull)…"
-unset DOCKFIN_DATABASE_URL DOCKFIN_MASTER_KEY DOCKFIN_HTTP_ADDR DOCKFIN_PUBLIC_URL DOCKFIN_DOCKER_GID DOCKFIN_UPDATER_TOKEN DOCKFIN_UPDATER_URL 2>/dev/null || true
+unset DOCKFIN_DATABASE_URL DOCKFIN_MASTER_KEY DOCKFIN_HTTP_ADDR DOCKFIN_PUBLIC_URL DOCKFIN_DOCKER_GID DOCKFIN_UPDATER_TOKEN DOCKFIN_UPDATER_URL POSTGRES_PASSWORD COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES 2>/dev/null || true
 # Pre-authorize the bootstrap SSH key on the host and seed it into the panel
 # data volume, so the panel container never needs host /root/.ssh mounted.
 # Existing panel keys in the volume are never overwritten (upgrade path:
@@ -518,7 +525,7 @@ echo "Rebuild after code changes:"
 echo "  sudo bash ${SCRIPT_DIR}/install-dev.sh"
 echo ""
 echo "Switch to production image (GHCR):"
-echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.0/scripts/install.sh | sudo bash"
+echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.1/scripts/install.sh | sudo bash"
 echo ""
 if [[ "${ok}" -ne 1 ]]; then
   exit 1

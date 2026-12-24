@@ -1090,6 +1090,9 @@ func (a *API) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if runes := []rune(body.Name); len(runes) > 120 {
+		body.Name = string(runes[:120])
+	}
 	blob, _ := json.Marshal(cred)
 	saved, err := a.Store.SavePasskey(r.Context(), user.ID, body.Name, cred.ID, blob)
 	if err != nil {
@@ -1233,8 +1236,8 @@ func (a *API) handleRenamePasskey(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name string `json:"name"`
 	}
-	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Name) == "" {
-		writeError(w, http.StatusBadRequest, "name required")
+	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Name) == "" || len(body.Name) > 120 {
+		writeError(w, http.StatusBadRequest, "name required (max 120 characters)")
 		return
 	}
 	if err := a.Store.RenamePasskey(r.Context(), currentUser(r).ID, id, body.Name); err != nil {

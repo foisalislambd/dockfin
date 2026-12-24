@@ -156,6 +156,7 @@ func isSensitiveAPIPath(path string) bool {
 		strings.Contains(p, "/cloud-init-scripts"),
 		strings.Contains(p, "/scheduled-tasks"),
 		strings.Contains(p, "/notifications"),
+		strings.Contains(p, "/alert-rules"), // admin-only destinations/channels
 		strings.Contains(p, "/s3-storages"),
 		strings.Contains(p, "/docker-registries"),
 		strings.Contains(p, "/install-url"),

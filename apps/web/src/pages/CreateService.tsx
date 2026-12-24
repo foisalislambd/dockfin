@@ -25,8 +25,15 @@ export function CreateServicePage() {
   const nav = useNavigate()
   const qc = useQueryClient()
   const params = useParams({ strict: false }) as { projectId?: string; envId?: string }
-  const search = useSearch({ strict: false }) as { environment_id?: string; empty_compose?: string }
-  const emptyCompose = search.empty_compose === '1' || search.empty_compose === 'true'
+  const search = useSearch({ strict: false }) as {
+    environment_id?: string
+    empty_compose?: string | number | boolean
+  }
+  const emptyCompose =
+    search.empty_compose === '1' ||
+    search.empty_compose === 'true' ||
+    search.empty_compose === 1 ||
+    search.empty_compose === true
   const prefillEnv = params.envId || search.environment_id || ''
   const templates = useQuery({ queryKey: ['templates'], queryFn: api.templates, enabled: !emptyCompose })
   const dests = useQuery({ queryKey: ['destinations'], queryFn: api.destinations })

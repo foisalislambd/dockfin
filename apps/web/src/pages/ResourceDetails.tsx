@@ -738,6 +738,47 @@ export function DatabaseDetailPage() {
           {(start.error || stop.error) && (
             <p className="mt-4 text-sm text-error-500">{(start.error || stop.error)?.message}</p>
           )}
+          {d.engine !== 'sqlite' && (() => {
+            const info: Record<string, { port: number; user: string; db: string; scheme: string }> = {
+              postgresql: { port: 5432, user: 'postgres', db: 'postgres', scheme: 'postgres' },
+              mysql: { port: 3306, user: 'root', db: '', scheme: 'mysql' },
+              mariadb: { port: 3306, user: 'root', db: '', scheme: 'mysql' },
+              mongodb: { port: 27017, user: 'dockfin', db: 'admin', scheme: 'mongodb' },
+              redis: { port: 6379, user: '', db: '', scheme: 'redis' },
+              keydb: { port: 6379, user: '', db: '', scheme: 'redis' },
+              dragonfly: { port: 6379, user: '', db: '', scheme: 'redis' },
+              clickhouse: { port: 8123, user: 'default', db: 'default', scheme: 'http' },
+            }
+            const c = info[(d.engine || '').toLowerCase()]
+            if (!c) return null
+            const host = `dockfin-db-${d.id}`
+            const auth = c.user ? `${c.user}:<password>@` : ':<password>@'
+            const url = `${c.scheme}://${auth}${host}:${c.port}${c.db ? `/${c.db}` : ''}`
+            return (
+              <div className="mt-6 panel-card space-y-3 p-5">
+                <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Connection</h3>
+                <p className="text-sm text-gray-500 dark:text-gray-400">
+                  Apps in the same environment reach this database at the internal host below.
+                  The password is the one set when the database was created; it is stored
+                  encrypted and never shown here — put it in your app's environment variables.
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <Meta label="Internal host" value={host} />
+                  <Meta label="Port" value={String(c.port)} />
+                  <Meta label="User" value={c.user || '—'} />
+                  <Meta label="Database" value={c.db || '—'} />
+                </div>
+                <code className="block overflow-x-auto rounded-lg bg-gray-50 px-3 py-2 font-mono text-xs break-all dark:bg-white/5">
+                  {url}
+                </code>
+                {d.is_public && d.public_port ? (
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Also published on host port {d.public_port} for external connections.
+                  </p>
+                ) : null}
+              </div>
+            )
+          })()}
 
           {d.engine === 'sqlite' ? (
             <SqliteDatabaseCard key={dbId} db={d} />
@@ -1090,7 +1131,9 @@ function ServerMetricsView({
   return (
     <div className="space-y-4">
       <p className="text-sm text-gray-500 dark:text-gray-400">
-        Recent samples from Sentinel ingest. Deploy the agent on the server to populate charts.
+        {latest
+          ? `Recent samples from Sentinel ingest. Latest ${new Date(latest.recorded_at).toLocaleString()}.`
+          : 'No Sentinel samples yet. Deploy the Sentinel agent on this server to populate charts — container stats on resource pages come from Docker directly and may already show values.'}
       </p>
       <div className="grid gap-4 sm:grid-cols-3">
         <div className="panel-card p-4">
@@ -1814,7 +1857,7 @@ export function ServerDetailPage() {
         <TabPanel>
           <div className="panel-card space-y-3 p-5">
             <h2 className="text-lg font-semibold tracking-tight text-gray-900 dark:text-white">Sentinel Logs</h2>
-            <pre className="max-h-96 overflow-auto rounded-lg bg-gray-950 p-3 font-mono text-xs text-gray-200">
+            <pre className="max-h-96 overflow-auto rounded-lg bg-gray-950 p-3 font-mono text-xs break-words whitespace-pre-wrap text-gray-200">
               {sentinelLogs.data?.logs || sentinelLogs.data?.error || 'No logs yet.'}
             </pre>
           </div>
@@ -1894,16 +1937,20 @@ export function ServerDetailPage() {
               <Meta label="Status" value={s.proxy_status || '—'} />
             </div>
             <div className="flex flex-wrap gap-2">
-              <Btn
-                primary
-                onClick={() => {
-                  if (s.proxy_type === 'none' || startProxy.isPending) return
-                  startProxy.mutate()
-                }}
-              >
-                Start proxy
-              </Btn>
-              <Btn onClick={() => stopProxy.mutate()}>Stop proxy</Btn>
+              {!(s.proxy_status || '').toLowerCase().includes('running') && (
+                <Btn
+                  primary
+                  onClick={() => {
+                    if (s.proxy_type === 'none' || startProxy.isPending) return
+                    startProxy.mutate()
+                  }}
+                >
+                  Start proxy
+                </Btn>
+              )}
+              {(s.proxy_status || '').toLowerCase().includes('running') && (
+                <Btn onClick={() => stopProxy.mutate()}>Stop proxy</Btn>
+              )}
               <Btn onClick={() => setTab('proxy-logs')}>Proxy logs</Btn>
               <Btn onClick={() => setTab('proxy-dynamic')}>Dynamic configs</Btn>
             </div>
@@ -2099,7 +2146,7 @@ export function ServerDetailPage() {
               <h2 className="text-lg font-semibold tracking-tight text-gray-900 dark:text-white">Proxy Logs</h2>
               <Btn onClick={() => void proxyLogs.refetch()}>Refresh</Btn>
             </div>
-            <pre className="max-h-96 overflow-auto rounded-lg bg-gray-950 p-3 font-mono text-xs text-gray-200">
+            <pre className="max-h-96 overflow-auto rounded-lg bg-gray-950 p-3 font-mono text-xs break-words whitespace-pre-wrap text-gray-200">
               {proxyLogs.data?.logs || proxyLogs.data?.error || 'No logs.'}
             </pre>
           </div>

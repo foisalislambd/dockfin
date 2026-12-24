@@ -153,6 +153,32 @@ func claimableHosts(fqdn string) []string {
 // migration backfill — are dropped first instead of conflicting with the
 // service itself.
 func (a *API) claimDomainsErr(ctx context.Context, teamID uuid.UUID, kind string, id uuid.UUID, fqdn string) error {
+	// Panel host reservation lives here too, not only in
+	// assertDomainAvailable: preview FQDNs (template-generated) and
+	// other non-handler paths claim through this function and must
+	// not route the panel hostname to a tenant container.
+	var panelHosts []string
+	if a.Cfg != nil {
+		panelHosts = append(panelHosts, hostsFromFQDN(a.Cfg.PublicURL)...)
+		if ip := strings.TrimSpace(a.Cfg.PublicIP); ip != "" {
+			panelHosts = append(panelHosts, strings.ToLower(ip))
+		}
+	}
+	if a.Store != nil {
+		if st, err := a.Store.GetInstanceSettings(ctx); err == nil && st != nil {
+			panelHosts = append(panelHosts, hostsFromFQDN(st.PublicURL)...)
+			if ip := strings.TrimSpace(st.PublicIPv4); ip != "" {
+				panelHosts = append(panelHosts, strings.ToLower(ip))
+			}
+		}
+	}
+	for _, have := range panelHosts {
+		for _, w := range hostsFromFQDN(fqdn) {
+			if hostsConflict(w, have) {
+				return store.ErrConflict
+			}
+		}
+	}
 	if kind == "service" {
 		if _, err := a.Store.Pool.Exec(ctx, `
 			DELETE FROM domain_claims

@@ -33,9 +33,10 @@ FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25d
 # docker-cli + compose: used ONLY by the dockfin-updater service (same
 # image, `dockfin updater`), the sole container with docker.sock mounted;
 # the panel has no socket and talks to the updater over the compose network
-# util-linux (real setpriv; the BusyBox applet lacks --reuid) + su-exec fallback:
+# postgresql-client: instance backup pg_dump/psql over TCP from the panel
+# (no docker.sock there). util-linux (real setpriv; the BusyBox applet lacks --reuid) + su-exec fallback:
 # entrypoint privilege drop
-RUN apk add --no-cache ca-certificates tzdata git openssh-client docker-cli docker-cli-compose util-linux su-exec
+RUN apk add --no-cache ca-certificates tzdata git openssh-client docker-cli docker-cli-compose util-linux su-exec postgresql-client
 # Panel and updater run as this unprivileged user. The entrypoint starts
 # as root only to migrate ownership of pre-existing root-owned /data
 # volumes, then drops to 10001 with no capabilities and no-new-privs

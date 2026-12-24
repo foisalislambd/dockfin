@@ -33,7 +33,7 @@ func (a *API) syncResourceCoolifyEnv(ctx context.Context, teamID uuid.UUID, reso
 			Key:        key,
 			Value:      val,
 			Runtime:    true,
-			Buildtime:  true,
+			Buildtime:  !preserve, // URL/FQDN may be buildtime; magic secrets never
 			Literal:    true,
 			Comment:    "",
 			KeepValue:  preserve,
@@ -134,13 +134,14 @@ func (a *API) syncResourceComposeEnvRefs(ctx context.Context, teamID uuid.UUID, 
 	}
 	for _, ref := range refs {
 		_, _ = a.Store.UpsertEnvVar(ctx, teamID, resourceType, resourceID, store.UpsertEnvVarInput{
-			Key:       ref.Key,
-			Value:     ref.Value,
-			Runtime:   true,
-			Buildtime: true,
-			Literal:   true,
-			Comment:   ref.Comment,
-			KeepValue: true, // firstOrCreate semantics
+			Key:           ref.Key,
+			Value:         ref.Value,
+			Runtime:       true,
+			Buildtime:     ref.Buildtime,
+			Literal:       true,
+			Comment:       ref.Comment,
+			KeepValue:     true, // firstOrCreate semantics
+			PreserveFlags: true,
 		})
 	}
 }

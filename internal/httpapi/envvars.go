@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -26,8 +27,10 @@ func (a *API) handleListEnvVars(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	// Coolify: once compose is loaded, Environment Variables auto-fill SERVICE_* keys.
-	if resourceType == "application" {
+	// Coolify: once compose is loaded, Environment Variables auto-fill
+	// SERVICE_* keys. That sync creates/deletes rows, so a view-only
+	// grant must not trigger it from a GET.
+	if resourceType == "application" && a.requireManageAccess(r, resourceType, rid) == nil {
 		a.ensureApplicationComposeEnv(r.Context(), teamID, rid)
 	}
 	reveal := r.URL.Query().Get("reveal") == "1"
@@ -47,6 +50,10 @@ func (a *API) handleListEnvVars(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	if reveal {
+		// Bulk plaintext reveal is audited like export/single reveal.
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	for i := range vars {
 		if vars[i].IsLocked {
 			// Locked values are write-only, even for manage reveal.
@@ -62,6 +69,17 @@ func (a *API) handleListEnvVars(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		vars = filtered
+	}
+	if reveal {
+		// Bulk plaintext reveal is audited like single reveal/export
+		// (count only, never values).
+		n := 0
+		for _, v := range vars {
+			if !v.IsLocked && v.HasValue {
+				n++
+			}
+		}
+		a.recordEnvReveal(r, resourceType, rid.String(), fmt.Sprintf("(bulk reveal of %d variables)", n))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"environment_variables": vars})
 }
@@ -125,6 +143,7 @@ func (a *API) handleRevealEnvVar(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "environment variable is locked")
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	a.recordEnvReveal(r, "env-vars", id.String(), v.Key)
 	writeJSON(w, http.StatusOK, map[string]any{"id": v.ID, "key": v.Key, "value": v.Value, "has_value": v.HasValue})
 }
@@ -150,6 +169,7 @@ func (a *API) handleRevealSharedEnvVar(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	a.recordEnvReveal(r, "shared-env-vars", id.String(), v.Key)
 	writeJSON(w, http.StatusOK, map[string]any{"id": v.ID, "key": v.Key, "value": v.Value, "has_value": v.HasValue})
 }
@@ -196,7 +216,10 @@ func (a *API) handleUpsertEnvVar(w http.ResponseWriter, r *http.Request) {
 	if body.IsRuntime != nil {
 		runtime = *body.IsRuntime
 	}
-	buildtime := true
+	// Default runtime-only: build args persist in image history, so a
+	// secret must not become buildtime unless explicitly requested
+	// (public frontend keys are the exception).
+	buildtime := isPublicBuildEnvKey(body.Key)
 	if body.IsBuildtime != nil {
 		buildtime = *body.IsBuildtime
 	}
@@ -223,11 +246,10 @@ func (a *API) handleUpsertEnvVar(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	if v.IsLocked {
-		// Locked values are write-only; never echo them back (keep_value
-		// upserts would otherwise return the stored secret).
-		v.Value = ""
-	}
+	// Never echo plaintext from a write: a keep_value upsert would
+	// otherwise return the stored secret, bypassing the step-up +
+	// audit gate on reveal/export. has_value still reports presence.
+	v.Value = ""
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -259,9 +281,8 @@ func (a *API) handleLockEnvVar(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	if v.IsLocked {
-		v.Value = ""
-	}
+	// Unlocking must not return the plaintext either (same reveal gate).
+	v.Value = ""
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -359,6 +380,20 @@ func (a *API) handleListSharedEnv(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	if reveal {
+		w.Header().Set("Cache-Control", "no-store")
+		n := 0
+		for _, v := range vars {
+			if v.HasValue {
+				n++
+			}
+		}
+		scopeRef := scope
+		if scopeID != nil {
+			scopeRef = scopeID.String()
+		}
+		a.recordEnvReveal(r, "shared-env-vars", scopeRef, fmt.Sprintf("(bulk reveal of %d shared variables)", n))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"shared_environment_variables": vars})
 }
 
@@ -400,6 +435,7 @@ func (a *API) handleUpsertSharedEnv(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	v.Value = "" // writes never echo plaintext (see handleUpsertEnvVar)
 	writeJSON(w, http.StatusOK, v)
 }
 

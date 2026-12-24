@@ -58,13 +58,29 @@ func IsEnvironmentNetwork(name string) bool {
 // projects, proxy infra). Tenant compose must never be able to claim or
 // join one of these by fixing a network `name:` — that would put the
 // tenant's containers on another tenant's (or the panel's) network.
+var stackProjectNetworkRE = regexp.MustCompile(`^dockfin-[0-9a-f]{8}([_-].*)?$`)
+
 func IsManagedNetworkName(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
 	switch n {
-	case "dockfin", "coolify", "bridge", "host", "none", "ingress", "docker_gwbridge":
+	case "dockfin", "coolify", "bridge", "host", "none", "ingress", "docker_gwbridge",
+		// The panel's own compose project default network (project
+		// "dockfin" in /data/dockfin): panel + postgres + updater live
+		// there, so a tenant fixing this name joins the control plane.
+		"dockfin_default", "coolify_default",
+		// Per-app BuildKit build network and infra container names a
+		// tenant must not claim as a network identity either.
+		"dockfin-build-net", "dockfin-updater", "dockfin-postgres",
+		"dockfin-redis", "dockfin-sentinel", "dockfin-db",
+		"dockfin-cloudflared", "dockfin-buildkit":
 		return true
 	}
 	return IsEnvironmentNetwork(n) ||
+		// Application/service compose projects are named
+		// dockfin-<id8>; their default (and any fixed) networks are
+		// dockfin-<id8>_default etc. Joining one crosses into another
+		// tenant's stack.
+		stackProjectNetworkRE.MatchString(n) ||
 		strings.HasPrefix(n, "dockfin-env-") ||
 		strings.HasPrefix(n, "dockfin-svc-") ||
 		strings.HasPrefix(n, "dockfin-proxy") ||
@@ -85,6 +101,14 @@ func ValidDestinationNetwork(name string) bool {
 	if IsEnvironmentNetwork(n) || strings.HasPrefix(n, "dockfin-env-") ||
 		strings.HasPrefix(n, "dockfin-svc-") || strings.HasPrefix(n, "dockfin-proxy") ||
 		strings.HasPrefix(n, "dockfin-maintenance") {
+		return false
+	}
+	// A compose project default network (<project>_default) is some
+	// stack's private network — for the panel project it holds the
+	// panel, its Postgres and the updater. It is never a legitimate
+	// shared ingress network. The shared network itself ("dockfin")
+	// stays valid.
+	if strings.HasSuffix(n, "_default") || stackProjectNetworkRE.MatchString(n) {
 		return false
 	}
 	return true

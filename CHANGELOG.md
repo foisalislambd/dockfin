@@ -8,6 +8,45 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
+## [2.7.1] - 2026-12-24
+
+### Security
+
+- **Deep audit round 3 (auth/authz/MCP/dashboard, deploy/SSH/compose/
+  routing/installer, store/crypto/backup/templates/scheduler).** Fixed
+  env write responses echoing stored plaintext and unaudited bulk
+  reveal, notification config arbitrary-key echo and secret wipe on
+  partial update, managed-network join and compose isolation escapes,
+  Caddy multi-host basic-auth bypass, service-domain claim adoption,
+  public fork previews inheriting production secrets, secrets baked
+  into images, installer upgrade path, cross-tenant volume access via
+  explicit compose volume names, the APISIX template default admin
+  key, database/S3 secrets in process argv, S3 endpoint re-validation,
+  unconfined archive helpers, unconfirmed DB dump import, alert
+  duplicate-fire across replicas, and delete/transfer orphans.
+
+### Fixed
+
+- **Per-unit service domains 404'd in Traefik** when two domains on
+  the same unit (one without a port, one with the inferred port)
+  created two Traefik services with no router-to-service link. Routes
+  now merge and every router carries an explicit service label.
+- **Instance backup could not be configured on a fresh install**:
+  detection used `docker inspect`, but the panel container has no
+  docker socket. Instance dump/restore now run `pg_dump`/`psql` over
+  TCP from the panel (postgresql-client in the image), falling back
+  to docker exec on host/dev installs.
+- Saved notification webhook URL now shows a "Saved — leave blank to
+  keep" state instead of looking unsaved; empty-compose and
+  shared-variables deep links work; proxy/sentinel logs strip ANSI
+  escapes and show a friendly empty state when not installed; servers
+  page folds the secret-bundle import below the list and hides
+  "Start proxy" while running; metrics, rollback, mobile tables,
+  mobile settings pills, database connection info, and audit-log
+  summaries are clearer; `GET /api/v1/projects` returns `[]` when
+  empty; manual backup of a volume-less application is rejected up
+  front instead of recording a failed execution.
+
 ## [2.7.0] - 2026-12-24
 
 ### Added

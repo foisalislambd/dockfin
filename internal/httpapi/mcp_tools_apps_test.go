@@ -196,10 +196,10 @@ func TestMCPAppsEnvSeedParsing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if seed["A"].Value != "1" || !seed["A"].Runtime {
+	if seed["A"].Value != "1" || !seed["A"].Runtime || seed["A"].Buildtime {
 		t.Fatalf("env_vars seed: %+v", seed["A"])
 	}
-	if seed["B"].Value != " 2 " || seed["B"].Runtime || !seed["B"].Buildtime {
+	if seed["B"].Value != " 2 " || seed["B"].Runtime || seed["B"].Buildtime {
 		t.Fatalf("environment_variables seed: %+v", seed["B"])
 	}
 	if _, err := mcpAppsParseEnvSeed(map[string]any{

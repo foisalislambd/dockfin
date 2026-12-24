@@ -86,6 +86,13 @@ func PrepareCompose(raw string, opts PrepareOpts) (string, map[string]string, er
 	if raw == "" {
 		return "", nil, fmt.Errorf("empty compose")
 	}
+	// Bound parser work: a multi-MB compose (or alias-expansion bomb
+	// built from one) must not OOM the panel during prepare. The
+	// load-compose path already caps files at 1 MiB; allow headroom
+	// for pasted stacks.
+	if len(raw) > 2<<20 {
+		return "", nil, fmt.Errorf("compose file is too large (max 2 MiB)")
+	}
 
 	// Auto SSL for custom domains: force https BaseURL so SERVICE_URL_* and Traefik
 	// Let's Encrypt labels stay aligned (magic domains stay http).
@@ -376,7 +383,7 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 				}
 			}
 		}
-		stripTraefikLabels(svc, name == target || routed[name])
+		stripTraefikLabels(svc, name == target || routed[name], labelScope(opts))
 		services[name] = svc
 	}
 	for _, section := range []string{"volumes", "configs", "secrets"} {
@@ -388,6 +395,28 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 			}
 			delete(entry, "external")
 			delete(entry, "name")
+			// Ownership labels on top-level objects are host-global:
+			// a tenant volume/network labelled dockfin.* or
+			// com.docker.compose.* spoofs another resource's identity
+			// for prune/backup scoping.
+			if labels, ok := entry["labels"].(map[string]any); ok {
+				for k := range labels {
+					lk := strings.ToLower(strings.TrimSpace(k))
+					if strings.HasPrefix(lk, "dockfin.") || strings.HasPrefix(lk, "com.docker.compose.") || strings.HasPrefix(lk, "coolify.") {
+						delete(labels, k)
+					}
+				}
+				entry["labels"] = labels
+			}
+			if section == "volumes" {
+				// driver_opts bind escape: a named volume with the
+				// local driver and type=none/o=bind/device=/etc is a
+				// host bind mount that bypasses every volume-source
+				// guard. NFS/CIFS driver_opts (addr=...) stay allowed.
+				if err := checkVolumeDriverOpts(key, entry); err != nil {
+					return err
+				}
+			}
 			if section != "volumes" {
 				// configs/secrets file: mounts a host file into the
 				// container; environment: copies a host env var.
@@ -411,6 +440,20 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 		}
 		_, external := entry["external"]
 		delete(entry, "external")
+		if labels, ok := entry["labels"].(map[string]any); ok {
+			for k := range labels {
+				lk := strings.ToLower(strings.TrimSpace(k))
+				if strings.HasPrefix(lk, "dockfin.") || strings.HasPrefix(lk, "com.docker.compose.") || strings.HasPrefix(lk, "coolify.") {
+					delete(labels, k)
+				}
+			}
+			entry["labels"] = labels
+		}
+		// driver_opts can pin the bridge name / host interface
+		// (com.docker.network.bridge.name=docker0) and claim host
+		// networking identity; tenant stacks do not need it.
+		delete(entry, "driver_opts")
+		delete(entry, "ipam")
 		// A fixed network name is kept when it is stack-local intent
 		// (appwrite's "runtimes", which its executor looks up by name),
 		// but never when it aliases a Dockfin-managed network: the
@@ -426,6 +469,33 @@ func sanitizeComposeDoc(doc map[string]any, opts PrepareOpts) error {
 			delete(entry, "name")
 		}
 		networks[key] = entry
+	}
+	return nil
+}
+
+// checkVolumeDriverOpts rejects local-driver bind volumes: with
+// type=none, o=bind and device=<host path> a "named" volume mounts an
+// arbitrary host directory, escaping the stack without privileged mode
+// or an explicit bind mount (which preview/trusted guards inspect).
+func checkVolumeDriverOpts(key string, entry map[string]any) error {
+	opts, ok := entry["driver_opts"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	get := func(k string) string {
+		v, _ := opts[k].(string)
+		return strings.ToLower(strings.TrimSpace(v))
+	}
+	device, _ := opts["device"].(string)
+	device = strings.TrimSpace(device)
+	bindish := get("type") == "none" || strings.Contains(get("o"), "bind")
+	if bindish && device != "" {
+		return fmt.Errorf("compose volume %q driver_opts bind device %q is not supported", key, device)
+	}
+	if strings.HasPrefix(device, "/") || strings.HasPrefix(device, "~") || strings.Contains(device, "..") {
+		if get("type") == "" || get("type") == "none" || get("type") == "bind" {
+			return fmt.Errorf("compose volume %q driver_opts device %q must not be a host path", key, device)
+		}
 	}
 	return nil
 }
@@ -452,6 +522,12 @@ var reservedNetworkAliases = map[string]bool{
 	"dockfin": true, "dockfin-proxy": true, "dockfin-maintenance": true,
 	"dockfin-updater": true, "dockfin-postgres": true, "traefik": true,
 	"caddy": true, "localhost": true,
+	// Panel-stack service names on the shared/default networks: a
+	// tenant aliasing one of these impersonates the control plane's
+	// database/cache/updater for anything resolving the name.
+	"postgres": true, "redis": true, "sentinel": true,
+	"dockfin-redis": true, "dockfin-sentinel": true, "dockfin-db": true,
+	"dockfin-cloudflared": true, "dockfin-buildkit": true,
 }
 
 // sanitizeServicePaths rejects compose features that read host files or
@@ -483,11 +559,26 @@ func sanitizeServicePaths(name string, svc map[string]any) error {
 			}
 		}
 	}
+	if buildStr, ok := svc["build"].(string); ok {
+		// Short form `build: <context>` is a context path/URL exactly
+		// like build.context; it must not bypass the stack check
+		// (build: /etc, build: ../other-tenant, build: git@...).
+		v := strings.TrimSpace(buildStr)
+		if v != "" && ((!safeComposeRelPath(v) &&
+			!strings.HasPrefix(v, "https://") && !strings.HasPrefix(v, "git://")) ||
+			strings.Contains(v, "@") || strings.HasPrefix(v, "ssh://")) {
+			// git@host:path / ssh:// contexts would build with the
+			// host's SSH identity; https/git remote contexts stay.
+			return fmt.Errorf("compose service %q build context %q must stay inside the stack directory", name, v)
+		}
+	}
 	if build, ok := svc["build"].(map[string]any); ok {
 		for _, field := range []string{"context", "dockerfile"} {
-			if v, _ := build[field].(string); v != "" && !safeComposeRelPath(v) {
-				// A remote git context is a URL, not a host path.
-				if field == "context" && (strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "git://")) {
+			if v, _ := build[field].(string); v != "" && (!safeComposeRelPath(v) ||
+				(field == "context" && (strings.Contains(v, "@") || strings.HasPrefix(v, "ssh://")))) {
+				// A remote git context is a URL, not a host path;
+				// ssh forms would use the host's SSH identity.
+				if field == "context" && (strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "git://")) && !strings.Contains(v, "@") {
 					continue
 				}
 				return fmt.Errorf("compose service %q build %s %q must stay inside the stack directory", name, field, v)
@@ -502,11 +593,25 @@ func sanitizeServicePaths(name string, svc map[string]any) error {
 				return fmt.Errorf("compose service %q build network %q is not supported", name, netMode)
 			}
 		}
-		if ac, ok := build["additional_contexts"].(map[string]any); ok {
+		switch ac := build["additional_contexts"].(type) {
+		case map[string]any:
 			for k, v := range ac {
 				if vs, _ := v.(string); vs != "" && !safeComposeRelPath(vs) &&
 					!strings.HasPrefix(vs, "docker-image://") {
 					return fmt.Errorf("compose service %q build additional_contexts %q must stay inside the stack directory", name, k)
+				}
+			}
+		case []any:
+			// List form: ["name=path", ...] — same host-path risk.
+			for _, item := range ac {
+				vs, _ := item.(string)
+				if _, path, ok := strings.Cut(vs, "="); ok {
+					vs = path
+				}
+				vs = strings.TrimSpace(vs)
+				if vs != "" && !safeComposeRelPath(vs) &&
+					!strings.HasPrefix(vs, "docker-image://") {
+					return fmt.Errorf("compose service %q build additional_contexts %q must stay inside the stack directory", name, vs)
 				}
 			}
 		}
@@ -567,10 +672,38 @@ func sanitizeServicePaths(name string, svc map[string]any) error {
 
 var reTraefikEntrypointsLabel = regexp.MustCompile(`^traefik\.(tcp|udp)\.routers\.[^.]+\.entrypoints$`)
 
+// labelScope is the per-resource prefix Traefik object names must
+// carry: router/middleware names are global in Traefik, so an
+// unscoped name (mosquitto's "mqtt") collides across tenants and
+// lets one tenant rewrite another's router.
+func labelScope(opts PrepareOpts) string {
+	base := strings.TrimSpace(opts.RouterName)
+	if base == "" {
+		base = strings.TrimSpace(opts.ServiceID)
+	}
+	return sanitizeRouter(base)
+}
+
+// scopeEntrypointsKey rewrites traefik.tcp.routers.<name>.entrypoints
+// to carry the resource scope: traefik.tcp.routers.<scope>-<name>.entrypoints.
+func scopeEntrypointsKey(key, scope string) string {
+	parts := strings.Split(key, ".")
+	if len(parts) != 5 || scope == "" {
+		return key
+	}
+	name := parts[3]
+	if name == scope || strings.HasPrefix(name, scope+"-") {
+		return key
+	}
+	parts[3] = scope + "-" + name
+	return strings.Join(parts, ".")
+}
+
 // stripTraefikLabels drops user-supplied traefik.* labels from a service
 // (and its swarm deploy.labels). On the proxy service, tcp/udp router
-// entrypoints labels are preserved for templates like mosquitto.
-func stripTraefikLabels(svc map[string]any, isTarget bool) {
+// entrypoints labels are preserved for templates like mosquitto, with
+// the router name scoped to this resource.
+func stripTraefikLabels(svc map[string]any, isTarget bool, scope string) {
 	keep := func(key string) bool {
 		k := strings.ToLower(strings.TrimSpace(key))
 		// Caddy site labels (incl. indexed caddy_0 groups) claim
@@ -587,13 +720,20 @@ func stripTraefikLabels(svc map[string]any, isTarget bool) {
 		}
 		return isTarget && reTraefikEntrypointsLabel.MatchString(k)
 	}
+	rewrite := func(key string) string {
+		k := strings.ToLower(strings.TrimSpace(key))
+		if reTraefikEntrypointsLabel.MatchString(k) {
+			return scopeEntrypointsKey(k, scope)
+		}
+		return key
+	}
 	filter := func(labels any) any {
 		switch cur := labels.(type) {
 		case map[string]any:
 			out := map[string]any{}
 			for k, v := range cur {
 				if keep(k) {
-					out[k] = v
+					out[rewrite(k)] = v
 				}
 			}
 			return out
@@ -603,12 +743,15 @@ func stripTraefikLabels(svc map[string]any, isTarget bool) {
 				s, ok := item.(string)
 				if ok {
 					key := s
+					val := ""
 					if i := strings.IndexByte(s, '='); i > 0 {
 						key = s[:i]
+						val = s[i:]
 					}
 					if !keep(strings.TrimSpace(key)) {
 						continue
 					}
+					item = rewrite(strings.TrimSpace(key)) + val
 				}
 				out = append(out, item)
 			}
@@ -772,11 +915,14 @@ func collectAndGenerateMagic(doc map[string]any, opts PrepareOpts) map[string]st
 		if suffix == "" {
 			continue
 		}
-		env["SERVICE_URL_"+suffix] = r.baseURL
-		env["SERVICE_FQDN_"+suffix] = r.fqdn
+		// Set-if-absent: declared keys already resolved through
+		// domainValue, and two units whose names collapse to one
+		// suffix (api-server vs api_server) or one unit routed on the
+		// same port to two hosts must not silently overwrite each
+		// other's URL — first route wins deterministically.
+		ensureMagicPair(env, suffix, "", r.baseURL, r.fqdn)
 		if r.port != "" {
-			env["SERVICE_URL_"+suffix+"_"+r.port] = r.baseURL
-			env["SERVICE_FQDN_"+suffix+"_"+r.port] = r.fqdn
+			ensureMagicPair(env, suffix, r.port, r.baseURL, r.fqdn)
 		}
 	}
 
@@ -1860,7 +2006,13 @@ func traefikRouteLabels(r resolvedRoute, opts PrepareOpts, svc map[string]any) m
 	}
 	// Legacy single-route stacks also took TLS from an https BaseURL.
 	useHTTPS := r.useHTTPS() || (r.primary && len(opts.Routes) == 0 && proxy.WantAutoHTTPS(opts.BaseURL))
+	// Explicit router->service link: Traefik only auto-links a router
+	// when the container defines exactly one service. Two domains on
+	// the same unit define two services and every router 404s with
+	// "cannot be linked automatically with multiple Services".
+	labels[fmt.Sprintf("traefik.http.routers.%s.service", router)] = router
 	if useHTTPS {
+		labels[fmt.Sprintf("traefik.http.routers.%s-http.service", router)] = router
 		labels[fmt.Sprintf("traefik.http.routers.%s.rule", router)] = rule
 		labels[fmt.Sprintf("traefik.http.routers.%s.entrypoints", router)] = "https"
 		labels[fmt.Sprintf("traefik.http.routers.%s.tls", router)] = "true"
@@ -1963,21 +2115,34 @@ func caddyRouteLabels(r resolvedRoute, opts PrepareOpts) map[string]string {
 			labels[pair[:i]] = pair[i+1:]
 		}
 	}
-	if users := strings.TrimSpace(opts.BasicAuthUsers); users != "" {
-		// Traefik htpasswd form user:hash -> Caddy form "user hash".
-		if i := strings.IndexByte(users, ':'); i > 0 {
-			labels["caddy.basicauth"] = users[:i] + " " + users[i+1:]
-		}
-	}
-	if (r.Redirect == "www" || r.Redirect == "non-www") && !proxy.IsMagicDomainHost(r.fqdn) {
-		for _, pair := range proxy.CaddyWWWRedirectLabels(r.Unit, r.fqdn, r.Redirect, r.RedirectPermanent) {
+	// Directives must land in the same label group(s) as the site
+	// labels: with multiple hosts CaddyLabels emits indexed groups
+	// (caddy_0, caddy_1, ...) and a bare caddy.basicauth would be
+	// orphaned — the route would serve without authentication.
+	addDirective := func(directive string, all bool) {
+		for _, pair := range proxy.CaddyDirectiveLabels(pairs, directive, all) {
 			if i := strings.IndexByte(pair, '='); i > 0 {
 				labels[pair[:i]] = pair[i+1:]
 			}
 		}
 	}
+	if users := strings.TrimSpace(opts.BasicAuthUsers); users != "" {
+		// Traefik htpasswd form user:hash -> Caddy form "user hash".
+		if i := strings.IndexByte(users, ':'); i > 0 {
+			addDirective("basicauth="+users[:i]+" "+users[i+1:], true)
+		}
+	}
+	if (r.Redirect == "www" || r.Redirect == "non-www") && !proxy.IsMagicDomainHost(r.fqdn) {
+		for _, pair := range proxy.CaddyWWWRedirectLabels(r.Unit, r.fqdn, r.Redirect, r.RedirectPermanent) {
+			if i := strings.IndexByte(pair, '='); i > 0 {
+				// Strip the bare "caddy." prefix and re-home the
+				// redirect on the primary site group.
+				addDirective(strings.TrimPrefix(pair[:i], "caddy.")+"="+pair[i+1:], false)
+			}
+		}
+	}
 	if r.NoIndex {
-		labels["caddy.header.X-Robots-Tag"] = "noindex"
+		addDirective("header.X-Robots-Tag=noindex", true)
 	}
 	if r.primary {
 		for _, raw := range opts.ExtraLabels {
@@ -2184,14 +2349,25 @@ func extraLabelAllowed(key, router string) bool {
 		if i := strings.IndexByte(rest, '.'); i >= 0 {
 			name = rest[:i]
 		}
-		for _, suffix := range []string{"-redirect", "-basicauth", "-to-www", "-to-non-www", "-noindex"} {
+		// Middleware names are global in Traefik: only this resource's
+		// own scoped names may be defined, never another tenant's
+		// (defining a victim's -basicauth name could replace their
+		// auth middleware), and never the generated ones.
+		if router == "" || !strings.HasPrefix(name, router+"-") {
+			return false
+		}
+		for _, suffix := range []string{"-redirect", "-basicauth", "-to-www", "-to-non-www", "-noindex", "-gzip", "-stripprefix"} {
 			if name == router+suffix {
 				return false
 			}
 		}
 		return true
 	}
-	return reTraefikEntrypointsLabel.MatchString(key)
+	if reTraefikEntrypointsLabel.MatchString(key) {
+		name := strings.Split(key, ".")[3]
+		return router != "" && strings.HasPrefix(name, router+"-")
+	}
+	return false
 }
 
 func mergeLabels(svc map[string]any, add map[string]string) {
@@ -2336,4 +2512,107 @@ func randomAlnum(n int) string {
 		}
 	}
 	return string(out)
+}
+
+// CheckPreviewComposeSafety rejects host-escaping compose features for
+// public (fork) PR previews. Trusted compose authors may use
+// privileged/cap_add/host mounts (shipped templates need them), but a
+// fork preview is untrusted code: those features are host root.
+func CheckPreviewComposeSafety(raw string) error {
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		return fmt.Errorf("parse compose: %w", err)
+	}
+	// Top-level driver_opts: a local-driver bind volume (or a network
+	// bridge-name claim) is a host escape even with clean services.
+	for _, section := range []string{"volumes", "networks", "configs", "secrets"} {
+		entries, _ := doc[section].(map[string]any)
+		for key, entryAny := range entries {
+			entry, ok := entryAny.(map[string]any)
+			if !ok {
+				continue
+			}
+			if _, ok := entry["driver_opts"]; ok {
+				return fmt.Errorf("compose %s %q uses driver_opts, which is disabled for public PR previews", section, key)
+			}
+		}
+	}
+	services, _ := doc["services"].(map[string]any)
+	for name, svcAny := range services {
+		svc, ok := svcAny.(map[string]any)
+		if !ok {
+			continue
+		}
+		reject := func(what string) error {
+			return fmt.Errorf("compose service %q uses %s, which is disabled for public PR previews", name, what)
+		}
+		if v, ok := svc["privileged"].(bool); ok && v {
+			return reject("privileged mode")
+		}
+		for _, key := range []string{"cap_add", "devices", "device_cgroup_rules", "security_opt", "sysctls", "volumes_from", "external_links", "cgroup", "cgroup_parent", "runtime", "gpus"} {
+			if _, ok := svc[key]; ok {
+				return reject(key)
+			}
+		}
+		for _, key := range []string{"network_mode", "pid", "ipc", "uts", "userns_mode"} {
+			if v, ok := svc[key].(string); ok {
+				m := strings.ToLower(strings.TrimSpace(v))
+				if m == "host" || strings.HasPrefix(m, "container:") || strings.HasPrefix(m, "ns:") {
+					return reject(key + ": " + v)
+				}
+			}
+		}
+		// Host bind mounts: absolute or parent-escaping volume sources,
+		// and the docker socket in any form.
+		volRefs := composeFileRefs(svc["volumes"])
+		if vols, ok := svc["volumes"].([]any); ok {
+			for _, item := range vols {
+				if m, ok := item.(map[string]any); ok {
+					if src, _ := m["source"].(string); src != "" {
+						volRefs = append(volRefs, src)
+					}
+				}
+			}
+		}
+		for _, vol := range volRefs {
+			src := vol
+			if i := strings.Index(vol, ":"); i >= 0 {
+				src = vol[:i]
+			}
+			src = strings.TrimSpace(src)
+			if strings.Contains(src, "docker.sock") || strings.HasPrefix(src, "/") ||
+				strings.HasPrefix(src, "~") || src == ".." || strings.HasPrefix(src, "../") {
+				return reject("host bind mount " + src)
+			}
+		}
+		// GPU/device reservations under deploy.resources are the
+		// swarm spelling of gpus/devices.
+		if deploy, ok := svc["deploy"].(map[string]any); ok {
+			if res, ok := deploy["resources"].(map[string]any); ok {
+				if _, ok := res["reservations"]; ok {
+					if rsv, ok := res["reservations"].(map[string]any); ok {
+						if _, ok := rsv["devices"]; ok {
+							return reject("deploy.resources.reservations.devices")
+						}
+					}
+				}
+			}
+		}
+		if buildStr, ok := svc["build"].(string); ok {
+			v := strings.TrimSpace(buildStr)
+			if v != "" && !safeComposeRelPath(v) &&
+				!strings.HasPrefix(v, "https://") && !strings.HasPrefix(v, "git://") {
+				return reject("build context outside the stack")
+			}
+		}
+		if build, ok := svc["build"].(map[string]any); ok {
+			if _, ok := build["ssh"]; ok {
+				return reject("build ssh")
+			}
+			if v, ok := build["network"].(string); ok && strings.EqualFold(strings.TrimSpace(v), "host") {
+				return reject("build network: host")
+			}
+		}
+	}
+	return nil
 }

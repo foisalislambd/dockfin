@@ -7,6 +7,7 @@ export function Input({
   type = 'text',
   autoComplete,
   disabled,
+  placeholder,
 }: {
   label: string
   value: string
@@ -16,6 +17,7 @@ export function Input({
   type?: string
   autoComplete?: string
   disabled?: boolean
+  placeholder?: string
 }) {
   return (
     <label className="block text-sm">
@@ -24,6 +26,7 @@ export function Input({
         type={type}
         autoComplete={autoComplete}
         disabled={disabled}
+        placeholder={placeholder}
         required={required}
         value={value}
         onChange={(e) => onChange(e.target.value)}

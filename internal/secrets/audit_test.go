@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -160,5 +161,16 @@ func TestFetchTotalTimeout(t *testing.T) {
 		Settings{ProjectID: "p", Environment: "prod"})
 	if err == nil {
 		t.Fatal("fetch exceeded total timeout budget")
+	}
+}
+
+func TestBlockedIPNAT64Metadata(t *testing.T) {
+	for _, s := range []string{"64:ff9b::a9fe:a9fe", "64:ff9b:1::a9fe:a9fe", "169.254.169.254", "fd00:ec2::254"} {
+		if !blockedIP(net.ParseIP(s)) {
+			t.Errorf("blockedIP(%s) = false, want true", s)
+		}
+	}
+	if _, err := ValidateBaseURL("https://[64:ff9b::a9fe:a9fe]"); err == nil {
+		t.Error("NAT64 metadata base URL accepted")
 	}
 }

@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"fmt"
+	"net/url"
+	"os"
 	"strings"
 
 	"github.com/dockfin/dockfin/internal/sshx"
@@ -27,7 +29,7 @@ func safeStackToken(s string) bool {
 		return false
 	}
 	for _, r := range s {
-		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' || r == '/' || r == ':'
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' || r == '/' || r == ':' || r == '@'
 		if !ok {
 			return false
 		}
@@ -92,8 +94,21 @@ func TraefikStackCompose(image, network, acmeEmail string) (string, error) {
 	if acmeEmail == "" {
 		acmeEmail = "admin@sslip.io"
 	}
-	if !safeStackToken(image) || !safeStackToken(network) || !validACMEEmail(acmeEmail) {
+	if !safeStackToken(image) || !safeStackToken(network) || strings.Contains(network, "@") || !validACMEEmail(acmeEmail) {
 		return "", fmt.Errorf("invalid swarm traefik settings")
+	}
+	// Match standalone Traefik: a configured ACME directory override
+	// (staging) must reach the swarm stack too, or panel HTTPS sync
+	// sees a permanent caserver mismatch and redeploys forever.
+	caserver := ""
+	if dir := strings.TrimSpace(os.Getenv("DOCKFIN_ACME_DIRECTORY")); dir != "" {
+		u, err := url.Parse(dir)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
+			u.User != nil || strings.ContainsAny(dir, " \t\r\n\"'`") {
+			return "", fmt.Errorf("invalid DOCKFIN_ACME_DIRECTORY")
+		}
+		caserver = "      - --certificatesresolvers.letsencrypt.acme.caserver=" + dir + "\n" +
+			"      - --certificatesresolvers.letsencrypt-ip.acme.caserver=" + dir + "\n"
 	}
 	return fmt.Sprintf(`services:
   traefik:
@@ -117,7 +132,7 @@ func TraefikStackCompose(image, network, acmeEmail string) (string, error) {
       - --certificatesresolvers.letsencrypt-ip.acme.storage=/letsencrypt/acme-ip.json
       - --certificatesresolvers.letsencrypt-ip.acme.profile=shortlived
       - --certificatesresolvers.letsencrypt-ip.acme.disablecommonname=true
-      - --api.dashboard=false
+%s      - --api.dashboard=false
     ports:
       - target: 80
         published: 80
@@ -141,7 +156,7 @@ func TraefikStackCompose(image, network, acmeEmail string) (string, error) {
 networks:
   %s:
     external: true
-`, image, network, acmeEmail, acmeEmail, network, network), nil
+`, image, network, acmeEmail, acmeEmail, caserver, network, network), nil
 }
 
 func deploySwarmStack(client *ssh.Client, compose string) error {
@@ -151,11 +166,15 @@ func deploySwarmStack(client *ssh.Client, compose string) error {
 	if err := sshx.WriteFile(client, swarmStackFile, []byte(compose)); err != nil {
 		return err
 	}
-	_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", ProxyContainer)
 	_, errOut, err := sshx.RunArgs(client, "docker", "stack", "deploy", "--detach=true", "-c", swarmStackFile, "dockfin-proxy")
 	if err != nil {
+		// Standalone proxy (if any) is still serving: a failed stack
+		// deploy must not take the proxy down with it.
 		return fmt.Errorf("swarm proxy: %v %s", err, strings.TrimSpace(errOut))
 	}
+	// Only now drop a pre-swarm standalone proxy container; the swarm
+	// task takes over :80/:443 once it is gone.
+	_, _, _ = sshx.RunArgs(client, "docker", "rm", "-f", ProxyContainer)
 	return nil
 }
 
@@ -189,15 +208,21 @@ func syncSwarmMaintenance(client *ssh.Client, network string, cfg MaintenanceCon
 }
 
 func reloadSwarmCaddy(client *ssh.Client) {
-	// Swarm names tasks dockfin-proxy_<service>.1.<id>; a bare substring
-	// filter could exec into an unrelated tenant container.
-	out, _, err := sshx.RunArgs(client, "docker", "ps", "-q", "--filter", "name=dockfin-proxy_")
+	// Filter by the swarm service label, never by name substring: a
+	// tenant container named dockfin-proxy_evil must not receive this
+	// exec. Validate the id shape before use.
+	out, _, err := sshx.RunArgs(client, "docker", "ps", "-q", "--filter", "label=com.docker.swarm.service.name=dockfin-proxy_caddy")
 	if err != nil {
 		return
 	}
 	id := strings.TrimSpace(strings.Split(out, "\n")[0])
-	if id == "" {
+	if len(id) < 12 || len(id) > 64 {
 		return
+	}
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return
+		}
 	}
 	_, _, _ = sshx.RunArgs(client, "docker", "exec", id, "caddy", "reload", "--config", "/etc/caddy/Caddyfile")
 }

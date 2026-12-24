@@ -1798,7 +1798,6 @@ export function ApplicationDetailPage() {
                   </div>
                 ) : (
                   <div className="panel-card space-y-3 p-4">
-                    <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Domains</h3>
                     <DomainsPanel key={appId}
                       value={cfg.fqdn}
                       onChange={(v) => setCfg({ ...cfg, fqdn: v })}
@@ -3135,18 +3134,22 @@ export function ApplicationDetailPage() {
                     </thead>
                     <tbody>
                       {(deps.data?.deployments || [])
-                        .filter((d) => d.status === 'finished' && d.commit_sha)
+                        .filter((d) => d.status === 'finished')
                         .slice(0, 15)
                         .map((d, idx) => (
                           <tr key={d.id} className="border-t border-gray-200 dark:border-gray-800">
-                            <td className="px-3 py-2 font-mono text-xs">{(d.commit_sha || '').slice(0, 8)}</td>
-                            <td className="px-3 py-2">{d.commit_message || (idx === 0 ? 'Latest' : '—')}</td>
+                            <td className="px-3 py-2 font-mono text-xs">{d.commit_sha ? d.commit_sha.slice(0, 8) : '— (no commit)'}</td>
+                            <td className="px-3 py-2">{d.commit_message || (idx === 0 ? 'Latest finished deployment' : 'Finished deployment')}</td>
                             <td className="px-3 py-2 text-xs text-gray-500">
                               {d.created_at || ''}
                             </td>
                             <td className="px-3 py-2 text-right">
                               {idx === 0 ? (
                                 <span className="text-xs text-gray-400">current</span>
+                              ) : !d.commit_sha ? (
+                                <span className="text-xs text-gray-400" title="Rollback redeploys a git commit; image/compose deployments have no commit to roll back to. Redeploy a previous image tag instead.">
+                                  no commit
+                                </span>
                               ) : (
                                 <Btn
                                   type="button"
@@ -3172,10 +3175,11 @@ export function ApplicationDetailPage() {
                             </td>
                           </tr>
                         ))}
-                      {!((deps.data?.deployments || []).filter((d) => d.status === 'finished' && d.commit_sha).length) && (
+                      {!((deps.data?.deployments || []).filter((d) => d.status === 'finished').length) && (
                         <tr>
                           <td colSpan={4} className="px-4 py-8 text-center text-gray-500 dark:text-gray-400">
-                            No finished deployments yet.
+                            No finished deployments yet. Rollback redeploys a previous finished git
+                            commit, so it appears here after a successful git deployment.
                           </td>
                         </tr>
                       )}

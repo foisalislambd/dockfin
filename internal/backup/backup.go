@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"time"
@@ -9,17 +10,31 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// secretStdin encodes a secret for readSecretPrefix. Secrets travel on
+// the SSH session's stdin, never in the remote command string, so they
+// do not appear in the host process list (ps) or docker argv.
+func secretStdin(secret string) []byte {
+	return []byte(base64.StdEncoding.EncodeToString([]byte(secret)) + "\n")
+}
+
+// readSecretPrefix is a shell prefix that reads one base64 line from
+// stdin into the named exported variable. docker exec/run then pass it
+// by name only (-e VAR), keeping the value out of every argv.
+func readSecretPrefix(varName string) string {
+	return "umask 077; IFS= read -r __df_b64; " + varName + `=$(printf %s "$__df_b64" | base64 -d); export ` + varName + "; unset __df_b64; "
+}
+
 // DumpPostgres runs pg_dump -Fc (custom format) inside a database container.
 func dumpPostgresCmd(container, password, outPath string) string {
-	return fmt.Sprintf(
-		`umask 077 && mkdir -p /data/dockfin/backups && docker exec -e PGPASSWORD=%s %s pg_dump -Fc -U dockfin dockfin > %s && test -s %s`,
-		shellQuote(password), shellQuote(container), shellQuote(outPath), shellQuote(outPath),
+	return readSecretPrefix("PGPASSWORD") + fmt.Sprintf(
+		`umask 077 && mkdir -p /data/dockfin/backups && docker exec -e PGPASSWORD %s pg_dump -Fc -U dockfin dockfin > %s && test -s %s`,
+		shellQuote(container), shellQuote(outPath), shellQuote(outPath),
 	)
 }
 
 func DumpPostgres(client *ssh.Client, container, password, outPath string) error {
 	cmd := dumpPostgresCmd(container, password, outPath)
-	_, errOut, err := sshx.Run(client, cmd)
+	_, errOut, err := sshx.RunWithStdin(client, cmd, secretStdin(password))
 	if err != nil {
 		return fmt.Errorf("pg_dump: %v %s", err, errOut)
 	}
@@ -28,15 +43,15 @@ func DumpPostgres(client *ssh.Client, container, password, outPath string) error
 
 // DumpMySQL runs mysqldump inside a MySQL/MariaDB container.
 func dumpMySQLCmd(container, password, outPath string) string {
-	return fmt.Sprintf(
-		`umask 077 && mkdir -p /data/dockfin/backups && docker exec -e MYSQL_PWD=%s %s mysqldump -uroot --single-transaction --routines --triggers --events dockfin > %s && test -s %s`,
-		shellQuote(password), shellQuote(container), shellQuote(outPath), shellQuote(outPath),
+	return readSecretPrefix("MYSQL_PWD") + fmt.Sprintf(
+		`umask 077 && mkdir -p /data/dockfin/backups && docker exec -e MYSQL_PWD %s mysqldump -uroot --single-transaction --routines --triggers --events dockfin > %s && test -s %s`,
+		shellQuote(container), shellQuote(outPath), shellQuote(outPath),
 	)
 }
 
 func DumpMySQL(client *ssh.Client, container, password, outPath string) error {
 	cmd := dumpMySQLCmd(container, password, outPath)
-	_, errOut, err := sshx.Run(client, cmd)
+	_, errOut, err := sshx.RunWithStdin(client, cmd, secretStdin(password))
 	if err != nil {
 		return fmt.Errorf("mysqldump: %v %s", err, errOut)
 	}
@@ -47,14 +62,16 @@ func dumpRedisCmd(container, password, outPath string) string {
 	c := shellQuote(container)
 	out := shellQuote(outPath)
 	auth := ""
+	prefix := ""
 	if password != "" {
-		auth = fmt.Sprintf("-e REDISCLI_AUTH=%s ", shellQuote(password))
+		auth = "-e REDISCLI_AUTH "
+		prefix = readSecretPrefix("REDISCLI_AUTH")
 	}
 	// BGSAVE must actually start and finish: ignoring its result and
 	// sleeping 1s copies whatever stale dump.rdb was already there and
 	// reports it as a fresh backup. Poll INFO persistence until the
 	// save completes successfully (bounded), then copy the RDB.
-	return fmt.Sprintf(
+	return prefix + fmt.Sprintf(
 		`umask 077 && mkdir -p /data/dockfin/backups && `+
 			`cli=$(docker exec %s sh -c 'command -v redis-cli || command -v keydb-cli') && test -n "$cli" && `+
 			`docker exec %s%s $cli BGSAVE | grep -Eq 'Background saving started|OK' && `+
@@ -71,7 +88,7 @@ func dumpRedisCmd(container, password, outPath string) string {
 // DumpRedis copies the Redis RDB (or AOF) from the container data dir via docker cp.
 func DumpRedis(client *ssh.Client, container, password, outPath string) error {
 	cmd := dumpRedisCmd(container, password, outPath)
-	_, errOut, err := sshx.Run(client, cmd)
+	_, errOut, err := sshx.RunWithStdin(client, cmd, secretStdin(password))
 	if err != nil {
 		return fmt.Errorf("redis dump: %v %s", err, errOut)
 	}
@@ -128,15 +145,20 @@ func RestoreSupported(engine string) bool {
 
 // DumpMongo writes a mongodump archive to outPath.
 func DumpMongo(client *ssh.Client, container, password, outPath string) error {
-	auth := ""
+	inner := "exec mongodump --archive"
+	prefix, envFlag := "", ""
 	if password != "" {
-		auth = fmt.Sprintf(" --username=dockfin --password=%s --authenticationDatabase=admin", shellQuote(password))
+		// Password via name-only env; it still appears in mongodump's
+		// argv inside its own container, never on the host.
+		inner = `exec mongodump --username=dockfin --password="$MONGO_PW" --authenticationDatabase=admin --archive`
+		prefix = readSecretPrefix("MONGO_PW")
+		envFlag = "-e MONGO_PW "
 	}
-	cmd := fmt.Sprintf(
-		`umask 077 && mkdir -p /data/dockfin/backups && docker exec %s mongodump%s --archive > %s && test -s %s`,
-		shellQuote(container), auth, shellQuote(outPath), shellQuote(outPath),
+	cmd := prefix + fmt.Sprintf(
+		`umask 077 && mkdir -p /data/dockfin/backups && docker exec %s%s sh -c %s > %s && test -s %s`,
+		envFlag, shellQuote(container), shellQuote(inner), shellQuote(outPath), shellQuote(outPath),
 	)
-	_, errOut, err := sshx.Run(client, cmd)
+	_, errOut, err := sshx.RunWithStdin(client, cmd, secretStdin(password))
 	if err != nil {
 		return fmt.Errorf("mongodump: %v %s", err, errOut)
 	}
@@ -232,22 +254,22 @@ func filepathBase(p string) string {
 // Custom-format files (.dump / .backup / .pgdump) use pg_restore; everything else uses psql.
 func restorePostgresCmd(container, password, dumpPath string) string {
 	if PostgresCustomFormat(dumpPath) {
-		return fmt.Sprintf(
-			`docker exec -i -e PGPASSWORD=%s %s pg_restore -U dockfin -d dockfin --no-owner --no-acl --clean --if-exists --exit-on-error < %s`,
-			shellQuote(password), shellQuote(container), shellQuote(dumpPath),
+		return readSecretPrefix("PGPASSWORD") + fmt.Sprintf(
+			`docker exec -i -e PGPASSWORD %s pg_restore -U dockfin -d dockfin --no-owner --no-acl --clean --if-exists --exit-on-error < %s`,
+			shellQuote(container), shellQuote(dumpPath),
 		)
 	}
 	// Without ON_ERROR_STOP psql exits 0 even when every statement failed,
 	// so a broken restore would be reported as success.
-	return fmt.Sprintf(
-		`docker exec -i -e PGPASSWORD=%s %s psql -v ON_ERROR_STOP=1 -U dockfin dockfin < %s`,
-		shellQuote(password), shellQuote(container), shellQuote(dumpPath),
+	return readSecretPrefix("PGPASSWORD") + fmt.Sprintf(
+		`docker exec -i -e PGPASSWORD %s psql -v ON_ERROR_STOP=1 -U dockfin dockfin < %s`,
+		shellQuote(container), shellQuote(dumpPath),
 	)
 }
 
 func RestorePostgres(client *ssh.Client, container, password, dumpPath string) error {
 	cmd := restorePostgresCmd(container, password, dumpPath)
-	_, errOut, err := sshx.Run(client, cmd)
+	_, errOut, err := sshx.RunWithStdin(client, cmd, secretStdin(password))
 	if err != nil {
 		if PostgresCustomFormat(dumpPath) {
 			return fmt.Errorf("pg_restore: %v %s", err, errOut)
@@ -265,11 +287,11 @@ func PostgresCustomFormat(dumpPath string) bool {
 
 // RestoreMySQL pipes a SQL dump into MySQL/MariaDB.
 func RestoreMySQL(client *ssh.Client, container, password, dumpPath string) error {
-	cmd := fmt.Sprintf(
-		`docker exec -i -e MYSQL_PWD=%s %s mysql -uroot dockfin < %s`,
-		shellQuote(password), shellQuote(container), shellQuote(dumpPath),
+	cmd := readSecretPrefix("MYSQL_PWD") + fmt.Sprintf(
+		`docker exec -i -e MYSQL_PWD %s mysql -uroot dockfin < %s`,
+		shellQuote(container), shellQuote(dumpPath),
 	)
-	_, errOut, err := sshx.Run(client, cmd)
+	_, errOut, err := sshx.RunWithStdin(client, cmd, secretStdin(password))
 	if err != nil {
 		return fmt.Errorf("mysql restore: %v %s", err, errOut)
 	}
@@ -348,15 +370,18 @@ func restoreDatabasePlain(client *ssh.Client, engine, container, password, dumpP
 
 // RestoreMongo pipes a mongodump archive into mongorestore.
 func RestoreMongo(client *ssh.Client, container, password, dumpPath string) error {
-	auth := ""
+	inner := "exec mongorestore --archive --drop"
+	prefix, envFlag := "", ""
 	if password != "" {
-		auth = fmt.Sprintf(" --username=dockfin --password=%s --authenticationDatabase=admin", shellQuote(password))
+		inner = `exec mongorestore --username=dockfin --password="$MONGO_PW" --authenticationDatabase=admin --archive --drop`
+		prefix = readSecretPrefix("MONGO_PW")
+		envFlag = "-e MONGO_PW "
 	}
-	cmd := fmt.Sprintf(
-		`docker exec -i %s mongorestore%s --archive --drop < %s`,
-		shellQuote(container), auth, shellQuote(dumpPath),
+	cmd := prefix + fmt.Sprintf(
+		`docker exec -i %s%s sh -c %s < %s`,
+		envFlag, shellQuote(container), shellQuote(inner), shellQuote(dumpPath),
 	)
-	_, errOut, err := sshx.Run(client, cmd)
+	_, errOut, err := sshx.RunWithStdin(client, cmd, secretStdin(password))
 	if err != nil {
 		return fmt.Errorf("mongorestore: %v %s", err, errOut)
 	}

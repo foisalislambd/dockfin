@@ -274,11 +274,20 @@ func PrimaryPublicURL(domains string) string {
 }
 
 // TraefikHostRule builds Host(`a`) or Host(`a`) || Host(`b`) for multi-domain.
+// A wildcard host (*.example.com) becomes HostRegexp: Traefik's Host()
+// matcher is exact, so Host(`*.example.com`) would never match a real
+// subdomain while Caddy's wildcard site does — the claim system treats
+// the wildcard as covering subdomains at any depth, so the rule does too.
 func TraefikHostRule(hosts []string) string {
 	var parts []string
 	for _, h := range hosts {
 		h = HostFromDomainEntry(h)
 		if !safeTraefikHost(h) {
+			continue
+		}
+		if strings.HasPrefix(h, "*.") {
+			suffix := strings.ReplaceAll(h[2:], ".", `\.`)
+			parts = append(parts, fmt.Sprintf("HostRegexp(`^.+\\.%s$`)", suffix))
 			continue
 		}
 		parts = append(parts, fmt.Sprintf("Host(`%s`)", h))
@@ -420,8 +429,22 @@ func WantAutoHTTPS(domains string) bool {
 		return false
 	}
 	for _, h := range hosts {
-		if h == "" || h == "localhost" || h == "127.0.0.1" || strings.HasPrefix(h, "*.") {
+		h = strings.ToLower(strings.TrimSuffix(h, "."))
+		if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+			strings.HasPrefix(h, "*.") {
 			return false
+		}
+		// IP literals, single-label and private-use suffixes cannot get
+		// a classic Let's Encrypt certificate; asking Traefik for one
+		// only produces a permanently failing resolver (and, with
+		// force-HTTPS redirect, an unreachable site).
+		if net.ParseIP(h) != nil || !strings.Contains(h, ".") {
+			return false
+		}
+		for _, suffix := range []string{".local", ".internal", ".intranet", ".home", ".lan", ".corp", ".invalid", ".test", ".example"} {
+			if strings.HasSuffix(h, suffix) {
+				return false
+			}
 		}
 		if IsMagicDomainHost(h) {
 			return false
@@ -562,6 +585,7 @@ func TraefikComposeLabels(routerName, fqdn, port, dockerNetwork string) map[stri
 		"traefik.enable": "true",
 		fmt.Sprintf("traefik.http.routers.%s.rule", router):                      rule,
 		fmt.Sprintf("traefik.http.routers.%s.entrypoints", router):               "http",
+		fmt.Sprintf("traefik.http.routers.%s.service", router):                   router,
 		fmt.Sprintf("traefik.http.services.%s.loadbalancer.server.port", router): port,
 	}
 	if dockerNetwork != "" && validDockerNetworkName(dockerNetwork) {

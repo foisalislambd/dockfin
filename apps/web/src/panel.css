@@ -143,6 +143,25 @@
   color: #98a2b3;
 }
 
+/* Mobile: tables scroll sideways inside their card (with a visible
+   scrollbar affordance) instead of clipping columns or squeezing
+   status text word-per-line. */
+@media (max-width: 767px) {
+  .panel-table {
+    display: block;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+  }
+  .panel-table th,
+  .panel-table td {
+    white-space: nowrap;
+  }
+  .panel-table .panel-table-empty {
+    white-space: normal;
+  }
+}
+
 /* Full-viewport overlay — above sidebar (z-50) so nav sits under the dimmer */
 .panel-modal-backdrop {
   position: fixed;

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { EnvSecretCell, SecretInput } from '../components/SecretValue'
 import { EnvImportExport } from '../components/EnvImportExport'
 import { CreatePageShell, FormActions, FormInput } from '../components/ui/forms'
@@ -148,6 +148,11 @@ export function SharedVariablesPage({
       ? 'server'
       : 'team'
   const [serverId, setServerId] = useState(search.server_id || '')
+  // Deep links / back-forward can change ?server_id after mount; the
+  // dropdown must follow the URL instead of the first-render value.
+  useEffect(() => {
+    if (!usingProps) setServerId(search.server_id || '')
+  }, [search.server_id, usingProps])
   const effectiveScopeId = usingProps ? scopeId : effectiveScopeType === 'server' ? serverId || undefined : undefined
 
   const servers = useQuery({
@@ -256,6 +261,7 @@ export function SharedVariablesPage({
         <>
           <div className="flex flex-wrap gap-2">
             <EnvImportExport
+              key={`${effectiveScopeType}:${effectiveScopeId || ''}`}
               showFlags={false}
               onImport={(body) =>
                 api.importSharedEnvVars({
