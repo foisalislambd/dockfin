@@ -34,11 +34,11 @@
 Dockfin is a central control plane. The browser talks to a Go API; the API keeps desired state in PostgreSQL and runs builds and lifecycle actions on your servers over SSH. There is no long-lived deploy agent on the target machine. One production image serves both the API and the dashboard.
 
 <p align="center">
-  <img src="docs/screenshots/demo.gif" alt="Dockfin demo: install, sign in, dashboard, deploy, domains, env import, catalog, MCP and panel HTTPS" width="960" />
+  <img src="docs/screenshots/demo.gif" alt="Dockfin demo: sign in, dashboard, deploy, domains, env import, catalog, MCP and panel HTTPS" width="960" />
 </p>
 
 <p align="center">
-  <a href="docs/screenshots/demo.mp4">Watch the MP4</a> (about 28 seconds)
+  <a href="docs/screenshots/demo.mp4">Watch the MP4</a> (about 26 seconds)
 </p>
 
 The clip is a real v2.7.6 panel: the one-command install with HTTPS on the server IP, sign-in, the dashboard, a project with a running application, database, and service, a live redeploy with streaming logs, domains, `.env` import, the one-click catalog, the MCP page for AI agents, and panel HTTPS with self-update in Settings.
