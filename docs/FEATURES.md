@@ -168,9 +168,9 @@ Remote writes are best-effort: if SSH is unavailable the settings still save and
 carries a `warnings` array.
 
 ## MCP & auto-update (wave 3)
-- [x] HTTP JSON-RPC MCP endpoint (`POST /api/v1/mcp`, `GET` probe) gated on `is_mcp_server_enabled`
-- [x] Bearer API-token auth (same path as the REST API — abilities and IP allowlist still apply)
-- [x] Tools: `list_servers`, `list_projects`, `list_applications`, `get_application`, `deploy_application`, `stop_application`, `list_databases`, `list_services`, `deploy_service`
+- [x] MCP server (`POST /mcp` with scoped `dfmcp_` tokens, `POST /api/v1/mcp` session/API-token back-compat) gated on `is_mcp_server_enabled`; see [MCP.md](MCP.md)
+- [x] Scoped MCP tokens (read/write/deploy/destructive/admin), expiry, revocation, per-token rate limit, `confirm=true` for destructive tools, full `mcp` audit category
+- [x] Tool groups: servers, projects, applications, databases, services, backups, deployments, scheduled tasks, notifications, teams, audit, system; `dockfin mcp` stdio bridge for stdio-only clients
 - [x] Scheduler auto-update tick (`is_auto_update_enabled` + `auto_update_frequency` cron)
 - [x] Channel → tag mapping (stable→`latest`, next→`next`, nightly→`nightly`) on `ghcr.io/foisalislambd/dockfin`, honouring `docker_registry_url`. Note: only `latest`/`X.Y.Z`/`X.Y` are published by the release workflow today, so `next`/`nightly` channels have no image to pull yet
 - [x] Rewrites the install compose image tag, then runs `docker compose pull` + `up -d` in `DOCKFIN_DIR`

@@ -45,7 +45,7 @@ jobs:
           grep -q 'rel="canonical" href="https://dockfin.foisal.org/"' dist/index.html
           grep -q 'https://dockfin.foisal.org/og.jpg' dist/index.html
           grep -q 'SoftwareApplication' dist/index.html
-          grep -q 'curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.5.2/scripts/install.sh | sudo bash' dist/index.html
+          grep -q 'curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.0/scripts/install.sh | sudo bash' dist/index.html
           grep -q 'Sitemap: https://dockfin.foisal.org/sitemap-index.xml' dist/robots.txt
           if grep -RInE -e 'trusted by' -e 'testimonial' -e 'customers love' dist --include='*.html'; then
             echo 'Landing page includes invented social proof.' >&2

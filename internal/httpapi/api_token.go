@@ -143,6 +143,8 @@ func isSensitiveAPIPath(path string) bool {
 		strings.Contains(p, "/integration-tokens"),
 		strings.Contains(p, "/secret-manager"),
 		strings.Contains(p, "/api-tokens"),
+		strings.Contains(p, "/mcp-tokens"),
+		strings.Contains(p, "/mcp/activity"),
 		strings.Contains(p, "/webhook-secret"),
 		strings.Contains(p, "/settings"),
 		strings.Contains(p, "/instance/backup"),

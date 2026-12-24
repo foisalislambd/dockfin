@@ -83,6 +83,12 @@ func (a *API) Router() http.Handler {
 		MaxAge:           300,
 	}))
 
+	// MCP Streamable HTTP endpoint (dedicated dfmcp_ token auth, gated by
+	// the IsMCPServerEnabled instance setting). Stateless: POST only.
+	r.Post("/mcp", a.handleMCPRoot)
+	r.Get("/mcp", a.handleMCPRootMethodNotAllowed)
+	r.Delete("/mcp", a.handleMCPRootMethodNotAllowed)
+
 	r.Get("/health", a.handleHealth)
 	r.Get("/ready", a.handleReady)
 	r.Get("/api/v1/version", func(w http.ResponseWriter, r *http.Request) {
@@ -451,6 +457,13 @@ func (a *API) Router() http.Handler {
 
 			r.Get("/mcp", a.handleMCPProbe)
 			r.Post("/mcp", a.handleMCP)
+			// MCP token management + catalog/activity are browser-session
+			// only: a leaked API/MCP token must not mint or inspect tokens.
+			r.With(a.requireSession).Get("/mcp/tools", a.handleMCPToolsCatalog)
+			r.With(a.requireSession).Get("/mcp/activity", a.handleMCPActivity)
+			r.With(a.requireSession).Get("/mcp-tokens", a.handleListMCPTokens)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Post("/mcp-tokens", a.handleCreateMCPToken)
+			r.With(a.requireSession, a.requireStepUpMiddleware).Delete("/mcp-tokens/{id}", a.handleRevokeMCPToken)
 
 			r.Route("/s3-storages", func(r chi.Router) {
 				r.Get("/", a.handleListS3Storages)

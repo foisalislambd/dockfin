@@ -1267,6 +1267,20 @@ export const api = {
   rollApiToken: (id: string) =>
     request<{ api_token: ApiToken; token: string }>(`/api/v1/api-tokens/${encodeURIComponent(id)}/roll`, { method: 'POST' }),
 
+  // MCP (Model Context Protocol) access for AI agents. Token create/revoke
+  // are sensitive actions: a 403 step_up_required is handled by the mounted
+  // StepUpPrompt + request() retry, same as API tokens.
+  mcpTokens: () => request<{ tokens: McpToken[] }>('/api/v1/mcp-tokens'),
+  createMcpToken: (body: { name: string; scopes: McpScope[]; expires_days: number | null }) =>
+    request<{ token: McpToken; plaintext: string }>('/api/v1/mcp-tokens', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deleteMcpToken: (id: string) =>
+    request<void>(`/api/v1/mcp-tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  mcpTools: () => request<{ tools: McpTool[]; count: number }>('/api/v1/mcp/tools'),
+  mcpActivity: () => request<{ activity: McpActivity[] }>('/api/v1/mcp/activity'),
+
   scheduledBackups: () => request<{ scheduled_backups: ScheduledBackup[] }>('/api/v1/scheduled-backups'),
   createScheduledBackup: (body: {
     resource_type: string
@@ -2325,6 +2339,31 @@ export type ApiToken = {
   expires_at?: string | null
   paused_at?: string | null
   created_at: string
+}
+export type McpScope = 'read' | 'write' | 'deploy' | 'destructive' | 'admin'
+export type McpToken = {
+  id: string
+  name: string
+  scopes: string[]
+  expires_at?: string | null
+  last_used_at?: string | null
+  created_at: string
+  revoked_at?: string | null
+}
+export type McpTool = {
+  name: string
+  description: string
+  group: string
+  scope: string
+  destructive: boolean
+}
+export type McpActivity = {
+  id: string
+  created_at: string
+  tool: string
+  success: boolean
+  resource_id?: string | null
+  user_name?: string | null
 }
 export type ScheduledBackup = {
   id: string
