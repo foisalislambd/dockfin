@@ -403,7 +403,7 @@ func ValidateVolumeArchive(r io.Reader, opts ValidateOptions) (*ArchiveInfo, err
 		}
 		// Drain the entry so a truncated/corrupt stream fails here,
 		// not halfway through extraction.
-		if _, err := io.Copy(io.Discard, tr); err != nil {
+		if _, err := io.CopyN(io.Discard, tr, hdr.Size+1); err != nil && err != io.EOF {
 			return nil, fmt.Errorf("read archive entry %q: %w", name, err)
 		}
 

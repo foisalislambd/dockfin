@@ -417,8 +417,9 @@ func (a *API) handleExportEnvVars(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename=".env"`)
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(content))
+		_, _ = w.Write([]byte(content)) // #nosec G705 -- text/plain attachment download with nosniff, never rendered as HTML
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -497,8 +498,9 @@ func (a *API) handleExportSharedEnvVars(w http.ResponseWriter, r *http.Request) 
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename=".env"`)
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(content))
+		_, _ = w.Write([]byte(content)) // #nosec G705 -- text/plain attachment download with nosniff, never rendered as HTML
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
