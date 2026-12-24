@@ -507,24 +507,39 @@ export function EnvResourcesSkeleton({ labelled = true }: { labelled?: boolean }
   )
 }
 
-/** Dashboard welcome + stat tiles. */
+/** Dashboard header + unified stats strip + project list / status rail. */
 export function DashboardSkeleton({ labelled = true }: { labelled?: boolean }) {
   return (
-    <div className="space-y-6" {...loadingRegion(labelled, 'Loading page')}>
-      <Skeleton className="h-7 w-56 max-w-full" />
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+    <div className="space-y-5" {...loadingRegion(labelled, 'Loading page')}>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="space-y-2">
+          <Skeleton className="h-7 w-56 max-w-full" />
+          <Skeleton className="h-4 w-72 max-w-full" />
+        </div>
+        <Skeleton className="h-9 w-64 max-w-full rounded-lg" />
+      </div>
+      <div className="panel-card grid grid-cols-2 overflow-hidden sm:grid-cols-3 lg:grid-cols-5">
         {Array.from({ length: 5 }).map((_, i) => (
-          <div key={i} className="panel-card p-4">
+          <div key={i} className="space-y-2 p-4">
             <Skeleton className="h-3 w-16" />
-            <Skeleton className="mt-2 h-6 w-12" />
+            <Skeleton className="h-7 w-12" />
+            <Skeleton className="h-3 w-20 max-w-full" />
           </div>
         ))}
       </div>
-      <div className="panel-card space-y-3 p-5">
-        <Skeleton className="h-4 w-32" />
-        {Array.from({ length: 3 }).map((_, i) => (
-          <Skeleton key={i} className="h-10 w-full rounded-md" />
-        ))}
+      <div className="grid items-start gap-5 lg:grid-cols-3">
+        <div className="panel-card space-y-3 p-4 lg:col-span-2">
+          <Skeleton className="h-4 w-24" />
+          {Array.from({ length: 3 }).map((_, i) => (
+            <Skeleton key={i} className="h-11 w-full rounded-md" />
+          ))}
+        </div>
+        <div className="panel-card space-y-3 p-4">
+          <Skeleton className="h-4 w-32" />
+          {Array.from({ length: 3 }).map((_, i) => (
+            <Skeleton key={i} className="h-9 w-full rounded-md" />
+          ))}
+        </div>
       </div>
     </div>
   )
