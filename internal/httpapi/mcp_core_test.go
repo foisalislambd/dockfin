@@ -346,7 +346,7 @@ func TestMCPTokenLifecycleIntegration(t *testing.T) {
 		t.Fatalf("initialize %d %s", code, raw)
 	}
 	code, raw = rpc(readToken, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
-	if !strings.Contains(raw, "list_projects") || strings.Contains(raw, "deploy_application") {
+	if code != http.StatusOK || !strings.Contains(raw, "list_projects") || strings.Contains(raw, "deploy_application") {
 		t.Fatalf("tools/list for read token: %s", raw)
 	}
 	code, raw = rpc(readToken, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}`)
@@ -357,7 +357,7 @@ func TestMCPTokenLifecycleIntegration(t *testing.T) {
 	_, raw = rpc(readToken, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_application","arguments":{"id":"`+uuid.NewString()+`","note":"audit-secret-value"}}}`)
 	_ = raw
 	code, raw = rpc(readToken, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"deploy_application","arguments":{"id":"`+uuid.NewString()+`"}}}`)
-	if !strings.Contains(raw, "insufficient scope") {
+	if code != http.StatusOK || !strings.Contains(raw, "insufficient scope") {
 		t.Fatalf("deploy with read token: %s", raw)
 	}
 	// Notification => 202 empty; batch; unknown method; parse error; oversized.
