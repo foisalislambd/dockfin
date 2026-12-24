@@ -7,7 +7,7 @@ uses them); the panel itself listens on 8000.
 ## 1. Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.5/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.6/scripts/install.sh | sudo bash
 ```
 
 The installer installs Docker if needed, starts Dockfin under `/data/dockfin`,

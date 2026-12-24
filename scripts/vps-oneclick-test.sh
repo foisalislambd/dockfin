@@ -13,7 +13,7 @@
 # (same fields as a manually added remote server — not 127.0.0.1).
 #
 # Usage (as root on the VPS):
-#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.5/scripts/vps-oneclick-test.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.6/scripts/vps-oneclick-test.sh | bash
 #
 # Or from a cloned repo:
 #   sudo bash scripts/vps-oneclick-test.sh

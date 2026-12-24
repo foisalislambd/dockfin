@@ -118,7 +118,7 @@ Both scripts share `/data/dockfin` and the same Docker volumes so switching prod
 ### Production (GHCR)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.5/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.6/scripts/install.sh | sudo bash
 
 # Pin a version
 sudo DOCKFIN_VERSION=1.0.9 bash -c 'curl -fsSL …/install.sh | bash'
@@ -291,7 +291,7 @@ docker compose down -v          # wipes dockfin-pg + dockfin-data
 cd /root/dockfin && sudo bash scripts/install-dev.sh
 
 # Or production (GHCR pull):
-curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.5/scripts/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.6/scripts/install.sh | sudo bash
 ```
 
 ### Reset control-plane database (hot-reload Postgres volume)

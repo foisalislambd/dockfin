@@ -8,6 +8,22 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
+## [2.7.6] - 2026-12-24
+
+### Added
+
+- **Release assets:** every GitHub Release now carries the pinned
+  `dockfin-<version>-install.sh`, the production
+  `dockfin-<version>-docker-compose.yml`, and `checksums.txt`
+  (SHA-256) so installs can be fetched and verified from the
+  release page. A backfill workflow attaches the same assets to
+  older releases.
+
+### Changed
+
+- Base Alpine image digest refreshed and the release-publishing
+  action updated (Dependabot).
+
 ## [2.7.5] - 2026-12-24
 
 ### Changed
