@@ -911,12 +911,10 @@ func (a *API) handleMCPActivity(w http.ResponseWriter, r *http.Request) {
 	// audit_logs must be filtered exactly like activity: returning the raw
 	// page leaked every team member's MCP rows (IP, user agent, summaries)
 	// to any member, and total disclosed the unfiltered count.
-	logs := make([]store.AuditLog, 0, len(page.Logs))
 	for _, row := range page.Logs {
 		if !admin && (row.UserID == nil || *row.UserID != me) {
 			continue
 		}
-		logs = append(logs, row)
 		activity = append(activity, map[string]any{
 			"id": row.ID, "created_at": row.CreatedAt, "tool": row.Action,
 			"success": row.StatusCode < 400, "resource_id": row.ResourceID,
