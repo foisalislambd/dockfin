@@ -58,7 +58,7 @@ func TestPrimaryRunNetworkPrefersEnvironment(t *testing.T) {
 
 func TestDockerRunBaseArgsOnEnvironmentNetworkWithAliases(t *testing.T) {
 	p := &Pipeline{}
-	args, err := p.dockerRunBaseArgs(context.Background(), nil, netTestReq(netTestApp()))
+	args, _, err := p.dockerRunBaseArgs(context.Background(), nil, netTestReq(netTestApp()))
 	if err != nil {
 		t.Fatal(err)
 	}

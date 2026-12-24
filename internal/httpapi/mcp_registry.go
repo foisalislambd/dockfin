@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 )
@@ -66,9 +68,14 @@ func mcpDedupeTools(tools []mcpTool) []mcpTool {
 // mcpDispatchTools is what tools/list and tools/call actually serve: the
 // registry plus the legacy core tools as a fallback, so the original nine
 // tools keep working even if a group file does not redefine them. Registry
-// definitions win on name collisions.
-func mcpDispatchTools() []mcpTool {
+// definitions win on name collisions. Built once: constructing ~75 tool
+// schemas on every call was a needless CPU amplifier for read tokens.
+var mcpDispatchToolsOnce = sync.OnceValue(func() []mcpTool {
 	return mcpDedupeTools(append(mcpAllTools(), mcpCoreTools()...))
+})
+
+func mcpDispatchTools() []mcpTool {
+	return mcpDispatchToolsOnce()
 }
 
 func mcpFindTool(name string) (mcpTool, bool) {
@@ -155,8 +162,7 @@ func argInt(args map[string]any, key string, def int) int {
 	case int64:
 		return int(v)
 	case string:
-		var n int
-		if _, err := fmt.Sscanf(strings.TrimSpace(v), "%d", &n); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
 			return n
 		}
 	}
@@ -254,6 +260,11 @@ func mcpToolDescriptor(t mcpTool) map[string]any {
 	return map[string]any{
 		"name":        t.Name,
 		"description": t.Description,
+		// Top-level mirrors of the annotations: the dashboard catalog
+		// contract reads scope/group/destructive directly.
+		"scope":       string(t.Scope),
+		"group":       t.Group,
+		"destructive": t.Destructive,
 		"inputSchema": schema,
 		"annotations": map[string]any{
 			"scope":           string(t.Scope),

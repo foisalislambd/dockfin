@@ -42,6 +42,9 @@ func (a *API) handleListServices(w http.ResponseWriter, r *http.Request) {
 	filtered := list[:0]
 	for _, svc := range list {
 		if keep(svc.EnvironmentID) {
+			// Prepared compose embeds generated magic secrets; the list
+			// view (read grant) must not carry them. See opsSvcView.
+			svc.DockerCompose = ""
 			filtered = append(filtered, svc)
 		}
 	}
@@ -197,6 +200,13 @@ func (a *API) handleGetService(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		mapStoreErr(w, err)
 		return
+	}
+	// Prepared compose embeds generated magic secrets; only a manage
+	// grant (the same bar as env-var reveal) may read it.
+	if err := a.requireManageAccess(r, "service", id); err != nil {
+		cp := *svc
+		cp.DockerCompose = ""
+		svc = &cp
 	}
 	writeJSON(w, http.StatusOK, serviceWithLinks(svc))
 }
@@ -676,7 +686,7 @@ func (a *API) handleSentinelMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	// sentinel_token is encrypted at rest; legacy plaintext rows are
 	// tolerated by DecryptStoredServerToken. Fail closed on any error.
-	expectedToken, err = a.Store.DecryptStoredServerToken(expectedToken)
+	expectedToken, err = a.Store.DecryptStoredServerSecret(serverID, "sentinel_token", expectedToken)
 	if err != nil || expectedToken == "" || body.Token == "" || !secureTokenEqual(expectedToken, body.Token) {
 		writeError(w, http.StatusUnauthorized, "invalid server or token")
 		return

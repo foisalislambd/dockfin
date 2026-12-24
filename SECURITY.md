@@ -13,7 +13,7 @@ Dockfin is under active development. Security fixes are applied to the `main` br
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
-Instead, email the maintainers (or use GitHub Security Advisories when enabled for this repository) with:
+Instead, use [GitHub Security Advisories](https://github.com/foisalislambd/dockfin/security/advisories/new) for this repository (private report) with:
 
 - A description of the issue
 - Steps to reproduce

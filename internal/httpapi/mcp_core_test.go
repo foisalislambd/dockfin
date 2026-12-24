@@ -144,7 +144,7 @@ func TestMCPAuditResourceIDRedaction(t *testing.T) {
 
 func TestMCPDispatchProtocol(t *testing.T) {
 	api := &API{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	backend := &mcpBackend{api: api, scopes: []string{"read"}, tokenID: uuid.New()}
+	backend := &mcpBackend{api: api, teamID: uuid.New(), userID: uuid.New(), scopes: []string{"read"}, tokenID: uuid.New()}
 	meta := mcpAuditMeta{path: "/mcp"}
 	dispatch := func(method, params string) *mcp.Response {
 		req := mcp.Request{JSONRPC: "2.0", ID: json.RawMessage(`1`), Method: method}
@@ -215,14 +215,14 @@ func TestMCPDispatchProtocol(t *testing.T) {
 func TestMCPDestructiveConfirmAndRateLimit(t *testing.T) {
 	api := &API{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	meta := mcpAuditMeta{path: "/mcp"}
-	destructive := &mcpBackend{api: api, scopes: []string{"destructive"}, tokenID: uuid.New()}
+	destructive := &mcpBackend{api: api, teamID: uuid.New(), userID: uuid.New(), scopes: []string{"destructive"}, tokenID: uuid.New()}
 	res := api.mcpCallTool(context.Background(), destructive, "delete_project",
 		map[string]any{"id": uuid.NewString()}, meta)
 	if res["isError"] != true || !strings.Contains(res["content"].([]map[string]any)[0]["text"].(string), "confirm=true") {
 		t.Fatalf("destructive without confirm: %v", res)
 	}
 
-	limited := &mcpBackend{api: api, scopes: []string{"read"}, tokenID: uuid.New()}
+	limited := &mcpBackend{api: api, teamID: uuid.New(), userID: uuid.New(), scopes: []string{"read"}, tokenID: uuid.New()}
 	for i := 0; i < mcpRatePerMinute; i++ {
 		res := api.mcpCallTool(context.Background(), limited, "get_version", map[string]any{}, meta)
 		if res["isError"] != false {

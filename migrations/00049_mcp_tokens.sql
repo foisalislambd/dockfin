@@ -19,11 +19,12 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
 CREATE INDEX IF NOT EXISTS mcp_tokens_team_user_idx
     ON mcp_tokens (team_id, user_id, created_at DESC);
 
--- MCP is token-gated (dfmcp_ bearer + scopes); enable by default so the
--- sidebar MCP page works out of the box. Instance admins can disable it
--- in Settings.
+-- MCP is token-gated (dfmcp_ bearer + scopes); default it on for NEW
+-- instance_settings rows so the sidebar MCP page works out of the box.
+-- Deliberately no UPDATE of existing rows: an admin who explicitly
+-- disabled MCP must not have that security setting silently re-enabled
+-- by an upgrade.
 ALTER TABLE instance_settings ALTER COLUMN is_mcp_server_enabled SET DEFAULT TRUE;
-UPDATE instance_settings SET is_mcp_server_enabled = TRUE;
 
 -- +goose Down
 DROP TABLE IF EXISTS mcp_tokens;

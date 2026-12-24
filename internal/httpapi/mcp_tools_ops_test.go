@@ -72,7 +72,7 @@ func TestMCPToolsOpsRegistryShape(t *testing.T) {
 		"start_database": scopeDeploy, "delete_database": scopeDestructive,
 		"deploy_template": scopeDeploy, "delete_service": scopeDestructive,
 		"create_backup": scopeWrite, "restore_backup": scopeDestructive,
-		"delete_backup": scopeDestructive, "cancel_deployment": scopeWrite,
+		"delete_backup": scopeDestructive, "cancel_deployment": scopeDeploy,
 		"run_scheduled_task_now": scopeDeploy, "test_notification": scopeWrite,
 		"list_audit_logs": scopeRead, "get_instance_settings": scopeAdmin,
 		"update_instance_settings": scopeAdmin, "update_now": scopeAdmin,

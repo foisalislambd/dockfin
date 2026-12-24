@@ -3,6 +3,7 @@ import { Check, Copy, RefreshCw } from 'lucide-react'
 import { useState } from 'react'
 import { api, ApiError, type UpdaterInfo } from '../lib/api'
 import { Btn } from './ui/Button'
+import { useConfirm } from './ConfirmDialog'
 
 export const UPDATER_REPAIR_COMMAND = 'cd /data/dockfin && docker compose up -d dockfin-updater'
 
@@ -130,6 +131,7 @@ export function UpdaterStatusView({
 
 export function UpdaterStatusPanel({ canEdit }: { canEdit: boolean }) {
   const qc = useQueryClient()
+  const confirm = useConfirm()
   const [updateNote, setUpdateNote] = useState('')
   const status = useQuery({
     queryKey: ['updater-status'],
@@ -163,7 +165,21 @@ export function UpdaterStatusPanel({ canEdit }: { canEdit: boolean }) {
       updateNote={updateNote}
       canEdit={canEdit}
       onCheck={() => void status.refetch()}
-      onUpdate={() => update.mutate()}
+      onUpdate={() => {
+        void (async () => {
+          if (
+            await confirm({
+              title: 'Update Dockfin now',
+              message:
+                'Pull the latest Dockfin image and recreate the panel? The dashboard will restart and be briefly unavailable.',
+              confirmLabel: 'Update now',
+              danger: true,
+            })
+          ) {
+            update.mutate()
+          }
+        })()
+      }}
     />
   )
 }

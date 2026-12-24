@@ -1,3 +1,6 @@
+# Dev-only Postgres/Redis: known password, loopback-only ports.
+# Any local process can connect; never publish these ports or reuse
+# this file on a production host.
 services:
   postgres:
     image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
@@ -19,6 +22,7 @@ services:
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     ports:
       - "127.0.0.1:6379:6379"
+    restart: unless-stopped
 
 volumes:
   dockfin-pg-dev:

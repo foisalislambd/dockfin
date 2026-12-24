@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { api } from '../lib/api'
 import { Btn } from './ui/Button'
 import { useConfirm } from './ConfirmDialog'
+import { MaskedSecret } from './SecretValue'
 import { PanelSkeleton, Skeleton } from './ui/Skeleton'
 
 type Props = {
@@ -20,6 +21,11 @@ export function ServiceWebhooksPanel({ serviceId }: Props) {
   const [secret, setSecret] = useState<string | null>(null)
   const [copied, setCopied] = useState('')
   const [copyError, setCopyError] = useState('')
+  useEffect(() => {
+    setSecret(null)
+    setCopied('')
+    setCopyError('')
+  }, [serviceId])
 
   const gen = useMutation({
     mutationFn: () => api.setServiceWebhookSecret(serviceId),
@@ -42,7 +48,7 @@ export function ServiceWebhooksPanel({ serviceId }: Props) {
 
   const deployUrl = info.data?.deploy_url || ''
   const webhookUrl = info.data?.deploy_webhook_url || ''
-  const tokenHint = secret || '<DEPLOY_TOKEN>'
+  const tokenHint = '<DEPLOY_TOKEN>'
 
   const curlApi = deployUrl
     ? `curl --request GET '${deployUrl}' \\\n  --header 'Authorization: Bearer <API_TOKEN_WITH_DEPLOY>'`
@@ -144,7 +150,7 @@ export function ServiceWebhooksPanel({ serviceId }: Props) {
             <p className="text-xs font-medium text-amber-800 dark:text-amber-200">
               Copy this token now. It will not be shown again.
             </p>
-            <code className="mt-2 block break-all font-mono text-xs sm:text-sm">{secret}</code>
+            <MaskedSecret value={secret} label="deploy token" className="mt-2 w-full" />
             <div className="mt-3 flex flex-wrap gap-2">
               <Btn type="button" onClick={() => void copy('secret', secret)}>
                 {copied === 'secret' ? 'Copied' : 'Copy token'}

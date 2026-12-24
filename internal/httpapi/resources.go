@@ -317,6 +317,7 @@ func (a *API) handleListApplications(w http.ResponseWriter, r *http.Request) {
 	filtered := apps[:0]
 	for _, app := range apps {
 		if keep(app.EnvironmentID) {
+			app.DockerCompose = ""
 			filtered = append(filtered, app)
 		}
 	}
@@ -594,6 +595,11 @@ func (a *API) handleGetApplication(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		mapStoreErr(w, err)
 		return
+	}
+	if err := a.requireManageAccess(r, "application", id); err != nil {
+		cp := *app
+		cp.DockerCompose = ""
+		app = &cp
 	}
 	writeJSON(w, http.StatusOK, appWithLinks(app))
 }

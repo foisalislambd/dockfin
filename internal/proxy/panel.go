@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -8,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/dockfin/dockfin/internal/sshx"
 	"golang.org/x/crypto/ssh"
@@ -47,12 +50,13 @@ func SyncPanelRoute(client *ssh.Client, publicURL, panelServiceURL string) error
 	if err := ensurePanelOnProxyNetwork(client); err != nil {
 		return err
 	}
-	_, _, _ = sshx.Run(client, "mkdir -p /data/dockfin/proxy/traefik/dynamic")
-	b64 := base64.StdEncoding.EncodeToString([]byte(body))
-	cmd := fmt.Sprintf("echo '%s' | base64 -d > %s", b64, panelDynamicPath)
-	_, errOut, err := sshx.Run(client, cmd)
-	if err != nil {
-		return fmt.Errorf("write panel route: %v %s", err, errOut)
+	if _, _, err := sshx.RunArgs(client, "mkdir", "-p", "/data/dockfin/proxy/traefik/dynamic"); err != nil {
+		return err
+	}
+	// WriteFile (stdin + random temp + rename), never echo > path: a
+	// pre-planted symlink at the target must not redirect the write.
+	if err := sshx.WriteFile(client, panelDynamicPath, []byte(body)); err != nil {
+		return fmt.Errorf("write panel route: %w", err)
 	}
 	return nil
 }
@@ -122,13 +126,29 @@ func ensureTraefikFileProvider(client *ssh.Client) error {
 // ensurePanelOnProxyNetwork attaches the compose Dockfin container to the proxy
 // network with alias "dockfin" so Traefik can reach http://dockfin:8000.
 func ensurePanelOnProxyNetwork(client *ssh.Client) error {
-	idOut, _, err := sshx.Run(client, `docker ps -qf 'label=com.docker.compose.service=dockfin' | head -1`)
-	id := strings.TrimSpace(idOut)
-	if err != nil || id == "" {
-		idOut, _, _ = sshx.Run(client, `docker ps -qf 'name=dockfin-dockfin' | head -1`)
-		id = strings.TrimSpace(idOut)
+	// The compose service label alone is tenant-spoofable (a service
+	// named "dockfin" in any stack carries it), and so is a container
+	// NAME. Attaching the wrong container with alias "dockfin" would
+	// route the panel hostname to a tenant. Verify each candidate's
+	// compose project / working directory before trusting it.
+	idOut, _, _ := sshx.RunArgs(client, "docker", "ps", "-q", "-f", "label=com.docker.compose.service=dockfin")
+	id := ""
+	for _, cand := range strings.Fields(idOut) {
+		if isDockerID(cand) && isPanelContainer(client, cand) {
+			id = cand
+			break
+		}
 	}
-	if id == "" || !isDockerID(id) {
+	if id == "" {
+		idOut, _, _ = sshx.RunArgs(client, "docker", "ps", "-q", "-f", "name=^/dockfin-dockfin-1$")
+		for _, cand := range strings.Fields(idOut) {
+			if isDockerID(cand) && isPanelContainer(client, cand) {
+				id = cand
+				break
+			}
+		}
+	}
+	if id == "" {
 		return fmt.Errorf("dockfin panel container not found on host")
 	}
 
@@ -153,6 +173,39 @@ func ensurePanelOnProxyNetwork(client *ssh.Client) error {
 		return fmt.Errorf("network connect: %v %s", connErr, errOut)
 	}
 	return nil
+}
+
+// isPanelContainer verifies a candidate really is the control-plane
+// compose service: project "dockfin" or working dir /data/dockfin, and
+// never a tenant stack project (dockfin-<id8>, dockfin-svc-<id8>).
+func isPanelContainer(client *ssh.Client, id string) bool {
+	out, _, err := sshx.RunArgs(client, "docker", "inspect", "-f",
+		`{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.service"}}`, id)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(strings.TrimSpace(out), "|")
+	if len(parts) != 3 || parts[2] != "dockfin" {
+		return false
+	}
+	project, workdir := parts[0], parts[1]
+	if strings.HasPrefix(project, "dockfin-svc-") || isTenantProjectName(project) {
+		return false
+	}
+	return project == "dockfin" || workdir == "/data/dockfin"
+}
+
+func isTenantProjectName(project string) bool {
+	rest, ok := strings.CutPrefix(project, "dockfin-")
+	if !ok || len(rest) != 8 {
+		return false
+	}
+	for _, c := range rest {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func isDockerID(id string) bool {
@@ -205,11 +258,11 @@ func SyncPanelACMEChallenge(client *ssh.Client, host string) error {
 		"      loadBalancer:\n" +
 		"        servers:\n" +
 		"          - url: http://dockfin:8000\n"
-	_, _, _ = sshx.Run(client, "mkdir -p /data/dockfin/proxy/traefik/dynamic")
-	b64 := base64.StdEncoding.EncodeToString([]byte(body))
-	_, errOut, err := sshx.Run(client, fmt.Sprintf("echo '%s' | base64 -d > %s", b64, panelACMEDynamicPath))
-	if err != nil {
-		return fmt.Errorf("write panel acme route: %v %s", err, errOut)
+	if _, _, err := sshx.RunArgs(client, "mkdir", "-p", "/data/dockfin/proxy/traefik/dynamic"); err != nil {
+		return err
+	}
+	if err := sshx.WriteFile(client, panelACMEDynamicPath, []byte(body)); err != nil {
+		return fmt.Errorf("write panel acme route: %w", err)
 	}
 	return nil
 }
@@ -284,11 +337,11 @@ func EnsurePanelHTTPSRoute(client *ssh.Client, host, acmeEmail string) error {
 		"      loadBalancer:\n" +
 		"        servers:\n" +
 		"          - url: http://dockfin:8000\n"
-	_, _, _ = sshx.Run(client, "mkdir -p /data/dockfin/proxy/traefik/dynamic")
-	b64 := base64.StdEncoding.EncodeToString([]byte(body))
-	_, errOut, err := sshx.Run(client, fmt.Sprintf("echo '%s' | base64 -d > %s", b64, panelHTTPSDynamicPath))
-	if err != nil {
-		return fmt.Errorf("write panel https route: %v %s", err, errOut)
+	if _, _, err := sshx.RunArgs(client, "mkdir", "-p", "/data/dockfin/proxy/traefik/dynamic"); err != nil {
+		return err
+	}
+	if err := sshx.WriteFile(client, panelHTTPSDynamicPath, []byte(body)); err != nil {
+		return fmt.Errorf("write panel https route: %w", err)
 	}
 	// The old challenge-only route is obsolete (Traefik answers its own
 	// challenges); remove it so it cannot shadow anything.
@@ -337,6 +390,13 @@ func SyncPanelHTTPSDefaultCert(client *ssh.Client, host string) (bool, error) {
 	if err := json.Unmarshal([]byte(raw), &store); err != nil {
 		return false, nil
 	}
+	// Pick the newest currently-valid certificate for this host whose
+	// key actually matches. Installing an expired or mismatched pair as
+	// the default cert breaks every no-SNI request; a stale record for a
+	// previous IP must not keep being served either.
+	var bestCert, bestKey []byte
+	var bestNotAfter time.Time
+	now := time.Now()
 	for _, c := range store.Resolver.Certificates {
 		if c.Domain.Main != host || c.Certificate == "" || c.Key == "" {
 			continue
@@ -344,36 +404,56 @@ func SyncPanelHTTPSDefaultCert(client *ssh.Client, host string) (bool, error) {
 		certPEM, err1 := base64.StdEncoding.DecodeString(c.Certificate)
 		keyPEM, err2 := base64.StdEncoding.DecodeString(c.Key)
 		if err1 != nil || err2 != nil {
-			return false, fmt.Errorf("decode stored panel certificate")
+			continue
 		}
-		dir := "/data/dockfin/proxy/traefik/dynamic"
-		write := func(name string, data []byte, mode string) error {
-			b64 := base64.StdEncoding.EncodeToString(data)
-			_, errOut, err := sshx.Run(client, fmt.Sprintf(
-				"mkdir -p %s && echo '%s' | base64 -d > %s/%s.tmp && chmod %s %s/%s.tmp && mv %s/%s.tmp %s/%s",
-				dir, b64, dir, name, mode, dir, name, dir, name, dir, name))
-			if err != nil {
-				return fmt.Errorf("write %s: %v %s", name, err, errOut)
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil || len(pair.Certificate) == 0 {
+			continue
+		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil || now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+			continue
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			matched := false
+			for _, san := range leaf.IPAddresses {
+				if san.Equal(ip) {
+					matched = true
+				}
 			}
-			return nil
+			if !matched {
+				continue
+			}
 		}
-		if err := write("panel-https-cert.pem", certPEM, "644"); err != nil {
-			return false, err
+		if bestCert == nil || leaf.NotAfter.After(bestNotAfter) {
+			bestCert, bestKey, bestNotAfter = certPEM, keyPEM, leaf.NotAfter
 		}
-		if err := write("panel-https-key.pem", keyPEM, "600"); err != nil {
-			return false, err
-		}
-		tlsYAML := "# Generated by Dockfin — panel IP cert as Traefik default (no SNI for IP literals)\n" +
-			"tls:\n" +
-			"  stores:\n" +
-			"    default:\n" +
-			"      defaultCertificate:\n" +
-			"        certFile: /dynamic/panel-https-cert.pem\n" +
-			"        keyFile: /dynamic/panel-https-key.pem\n"
-		if err := write("panel-https-tls.yml", []byte(tlsYAML), "644"); err != nil {
-			return false, err
-		}
-		return true, nil
 	}
-	return false, nil
+	if bestCert == nil {
+		return false, nil
+	}
+	dir := "/data/dockfin/proxy/traefik/dynamic"
+	if _, _, err := sshx.RunArgs(client, "mkdir", "-p", dir); err != nil {
+		return false, err
+	}
+	// Content goes over stdin via WriteFile/WriteFilePrivate: the private
+	// key must never ride in the remote shell argv (ps) as base64, and a
+	// predictable .tmp name must not be pre-plantable as a symlink.
+	if err := sshx.WriteFile(client, dir+"/panel-https-cert.pem", bestCert); err != nil {
+		return false, err
+	}
+	if err := sshx.WriteFilePrivate(client, dir+"/panel-https-key.pem", bestKey); err != nil {
+		return false, err
+	}
+	tlsYAML := "# Generated by Dockfin — panel IP cert as Traefik default (no SNI for IP literals)\n" +
+		"tls:\n" +
+		"  stores:\n" +
+		"    default:\n" +
+		"      defaultCertificate:\n" +
+		"        certFile: /dynamic/panel-https-cert.pem\n" +
+		"        keyFile: /dynamic/panel-https-key.pem\n"
+	if err := sshx.WriteFile(client, dir+"/panel-https-tls.yml", []byte(tlsYAML)); err != nil {
+		return false, err
+	}
+	return true, nil
 }

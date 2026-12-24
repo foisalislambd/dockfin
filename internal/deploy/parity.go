@@ -355,9 +355,9 @@ func swarmNetworkArgs(req Request) []string {
 	return args
 }
 
-func (p *Pipeline) dockerRunBaseArgs(ctx context.Context, client *ssh.Client, req Request) ([]string, error) {
+func (p *Pipeline) dockerRunBaseArgs(ctx context.Context, client *ssh.Client, req Request) ([]string, map[string]string, error) {
 	if req.Destination == nil || req.Destination.Network == "" {
-		return nil, fmt.Errorf("destination network is required")
+		return nil, nil, fmt.Errorf("destination network is required")
 	}
 	network := primaryRunNetwork(req)
 	args := []string{
@@ -373,20 +373,20 @@ func (p *Pipeline) dockerRunBaseArgs(ctx context.Context, client *ssh.Client, re
 	args = append(args, p.stopTimeoutArgs(req.App)...)
 	volArgs, err := p.volumeArgs(ctx, client, req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	args = append(args, volArgs...)
-	envArgs, err := p.runtimeEnvArgs(ctx, req)
+	envArgs, exports, err := p.runtimeEnvArgs(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	args = append(args, envArgs...)
 	custom, err := p.customDockerRunArgs(req.App)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	args = append(args, custom...)
-	return args, nil
+	return args, exports, nil
 }
 
 func (p *Pipeline) shouldSkipRebuild(client *ssh.Client, req Request, imageTag string) bool {
@@ -658,7 +658,7 @@ func (p *Pipeline) runSwarmService(ctx context.Context, client *ssh.Client, req 
 		}
 		args = append(args, a)
 	}
-	envArgs, err := p.runtimeEnvArgs(ctx, req)
+	envArgs, exports, err := p.runtimeEnvArgs(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -674,7 +674,7 @@ func (p *Pipeline) runSwarmService(ctx context.Context, client *ssh.Client, req 
 		}
 	}
 	args = append(args, image)
-	_, errOut, err := sshx.RunArgs(client, args...)
+	_, errOut, err := runWithEnv(client, exports, args...)
 	if err != nil {
 		return fmt.Errorf("docker service create: %v %s", err, errOut)
 	}

@@ -210,7 +210,7 @@ func Handle(ctx context.Context, b Backend, req Request, serverName, serverVersi
 		out["structuredContent"] = result
 		return reply(out, nil)
 	default:
-		return reply(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method " + req.Method})
+		return reply(nil, &RPCError{Code: CodeMethodNotFound, Message: "unknown method"})
 	}
 }
 

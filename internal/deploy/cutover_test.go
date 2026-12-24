@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/dockfin/dockfin/internal/store"
+	"github.com/google/uuid"
 )
 
 func TestContainerNameCandidateSuffix(t *testing.T) {

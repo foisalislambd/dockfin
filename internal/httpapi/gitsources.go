@@ -615,10 +615,27 @@ func (a *API) handleGitHubAppEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing installation target id")
 		return
 	}
-	gs, sec, err := a.Store.GetGitSourceByAppID(r.Context(), appIDHeader)
-	if err != nil {
-		mapStoreErr(w, err)
-		return
+	// Route by (app_id, installation_id) first: several teams can register
+	// sources for the same GitHub App ID, and picking the newest source by
+	// app_id alone would verify the signature against the wrong team's
+	// secret (breaking the legitimate team's deliveries and letting a
+	// later registrant shadow them). Fall back to app_id only when the
+	// payload carries no installation or none is registered yet.
+	var gs *store.GitSource
+	var sec *store.GitSourceSecrets
+	if instID := installationIDFromWebhook(body); instID != "" {
+		gs, sec, err = a.Store.GetGitSourceByInstallation(r.Context(), appIDHeader, instID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			mapStoreErr(w, err)
+			return
+		}
+	}
+	if gs == nil {
+		gs, sec, err = a.Store.GetGitSourceByAppID(r.Context(), appIDHeader)
+		if err != nil {
+			mapStoreErr(w, err)
+			return
+		}
 	}
 	whSecret := ""
 	if sec.WebhookSecretEnc != "" {
@@ -642,9 +659,6 @@ func (a *API) handleGitHubAppEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if eventName == "workflow_job" {
-		if matched, matchedSec, err := a.Store.GetGitSourceByInstallation(r.Context(), appIDHeader, installationIDFromWebhook(body)); err == nil {
-			gs, sec = matched, matchedSec
-		}
 		a.handleWorkflowJob(w, r, gs, sec, body)
 		return
 	}

@@ -2,6 +2,7 @@ package backup
 
 import (
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -32,37 +33,29 @@ func ParseDatabaseURL(raw string) (user, password, dbName string, err error) {
 	return user, password, dbName, nil
 }
 
-// DetectPostgresContainer finds a running postgres container for the instance DB.
+// DetectPostgresContainer finds the running postgres container for the
+// instance DB. It fails closed: a configured-but-not-running container is
+// an error, never a reason to guess another one, and auto-detection only
+// accepts known Dockfin/Coolify compose names. Picking an arbitrary
+// tenant postgres container would dump the wrong database — and on
+// restore, DROP SCHEMA in it.
 func DetectPostgresContainer(preferred string) (string, error) {
+	running := func(name string) bool {
+		out, err := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", name).Output()
+		return err == nil && strings.TrimSpace(string(out)) == "true"
+	}
 	if preferred = strings.TrimSpace(preferred); preferred != "" {
-		out, err := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", preferred).Output()
-		if err == nil && strings.TrimSpace(string(out)) == "true" {
+		if running(preferred) {
 			return preferred, nil
 		}
-		// Preferred exists but is not running — fall through to auto-detect.
+		return "", fmt.Errorf("configured postgres container %q is not running", preferred)
 	}
-	candidates := []string{"compose-postgres-1", "dockfin-postgres-1", "postgres", "coolify-db"}
-	for _, name := range candidates {
-		out, err := exec.Command("docker", "inspect", "-f", "{{.State.Running}}", name).Output()
-		if err == nil && strings.TrimSpace(string(out)) == "true" {
+	for _, name := range []string{"compose-postgres-1", "dockfin-postgres-1", "coolify-db"} {
+		if running(name) {
 			return name, nil
 		}
 	}
-	// Fallback: first running container with postgres in the image name.
-	out, err := exec.Command("docker", "ps", "--format", "{{.Names}}\t{{.Image}}").Output()
-	if err != nil {
-		return "", fmt.Errorf("detect postgres container: %w", err)
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		parts := strings.Split(line, "\t")
-		if len(parts) < 2 {
-			continue
-		}
-		if strings.Contains(strings.ToLower(parts[1]), "postgres") {
-			return strings.TrimSpace(parts[0]), nil
-		}
-	}
-	return "", fmt.Errorf("no running postgres container found")
+	return "", fmt.Errorf("no running postgres container found (configure the instance backup container explicitly)")
 }
 
 // InstanceDumpDir returns the local directory for instance DB dumps.
@@ -171,24 +164,19 @@ func RestoreInstanceLocal(dataDir, container, user, password, dbName, filename s
 	_ = term.Run()
 
 	// Dumps from DumpInstanceLocal are plain SQL without DROP/CREATE, so a live
-	// Dockfin database already has colliding tables. Recreate public first.
-	reset := exec.Command("docker", "exec", "-e", "PGPASSWORD="+password, container,
-		"psql", "-U", user, "-d", dbName, "-v", "ON_ERROR_STOP=1", "-c",
-		`DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO PUBLIC; GRANT ALL ON SCHEMA public TO `+pgIdent(user))
-	var resetErr strings.Builder
-	reset.Stderr = &resetErr
-	if err := reset.Run(); err != nil {
-		return fmt.Errorf("reset schema: %v %s", err, strings.TrimSpace(resetErr.String()))
-	}
-
+	// Dockfin database already has colliding tables. Recreate public first —
+	// in the SAME single transaction as the dump load, so a dump that fails
+	// midway rolls the schema reset back instead of leaving a destroyed,
+	// half-restored live database.
 	cmd := exec.Command("docker", "exec", "-i", "-e", "PGPASSWORD="+password, container,
-		"psql", "-U", user, "-d", dbName, "-v", "ON_ERROR_STOP=1")
+		"psql", "-U", user, "-d", dbName, "-v", "ON_ERROR_STOP=1", "--single-transaction")
 	f, err := os.Open(absPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	cmd.Stdin = f
+	resetSQL := `DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO PUBLIC; GRANT ALL ON SCHEMA public TO ` + pgIdent(user) + ";\n"
+	cmd.Stdin = io.MultiReader(strings.NewReader(resetSQL), f)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

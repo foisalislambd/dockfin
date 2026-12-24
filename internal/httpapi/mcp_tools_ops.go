@@ -20,7 +20,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/mail"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/dockfin/dockfin/internal/backup"
 	"github.com/dockfin/dockfin/internal/crypto"
@@ -107,7 +111,7 @@ func opsRequireInstanceAdmin(b *mcpBackend) error {
 // unrestricted members pass; project-restricted members need a manage grant.
 func opsRequireManage(ctx context.Context, b *mcpBackend, kind string, id uuid.UUID) error {
 	if b.userID == uuid.Nil {
-		return nil
+		return fmt.Errorf("unauthenticated")
 	}
 	if role, err := opsRole(ctx, b); err == nil && (role == "owner" || role == "admin") {
 		return nil
@@ -133,7 +137,7 @@ func opsRequireManage(ctx context.Context, b *mcpBackend, kind string, id uuid.U
 // ACL (unrestricted callers see everything).
 func opsEnvFilter(ctx context.Context, b *mcpBackend) (func(uuid.UUID) bool, error) {
 	if b.userID == uuid.Nil {
-		return func(uuid.UUID) bool { return true }, nil
+		return nil, fmt.Errorf("unauthenticated")
 	}
 	scope, err := b.api.Store.MemberAccess(ctx, b.teamID, b.userID, "")
 	if err != nil {
@@ -454,8 +458,11 @@ func opsCreateDatabase(ctx context.Context, b *mcpBackend, args map[string]any) 
 		}
 		publicPort = &p
 	}
+	if len(name) > 255 || len(argStr(args, "description")) > 2000 {
+		return nil, fmt.Errorf("name or description too large")
+	}
 	image := strings.TrimSpace(argStr(args, "image"))
-	if image != "" && (len(image) > 255 || strings.ContainsAny(image, " \t\n\r;|&$`\"'<>")) {
+	if image != "" && (len(image) > 255 || strings.HasPrefix(image, "-") || strings.ContainsAny(image, " \t\n\r;|&$`\"'<>")) {
 		return nil, fmt.Errorf("invalid image")
 	}
 	password := argStr(args, "password")
@@ -536,7 +543,7 @@ func opsDatabaseLogs(ctx context.Context, b *mcpBackend, args map[string]any) (a
 	container := database.ContainerName(db.ID.String())
 	lines, err := opsDockerLogs(ctx, client, container, opsTail(args))
 	if err != nil {
-		return map[string]any{"id": db.ID, "container": container, "logs": []string{}, "note": err.Error()}, nil
+		return map[string]any{"id": db.ID, "container": container, "logs": []string{}, "note": redact.Secrets(err.Error())}, nil
 	}
 	return map[string]any{"id": db.ID, "container": container, "logs": lines}, nil
 }
@@ -641,6 +648,11 @@ func opsFindTemplate(slugOrName string) (services.Template, error) {
 // (unless deploy=false). A deploy failure after creation is reported in
 // deploy_error instead of hiding the created service.
 func opsDeployTemplate(ctx context.Context, b *mcpBackend, args map[string]any) (any, error) {
+	// Creating a service is a write, not just a deploy: a deploy-only
+	// token must not mint new resources (with public domains) .
+	if !b.hasScope(scopeWrite) {
+		return nil, fmt.Errorf("insufficient scope: deploy_template requires the write and deploy scopes")
+	}
 	envID, err := argUUID(args, "environment_id")
 	if err != nil {
 		return nil, err
@@ -756,7 +768,7 @@ func opsServiceLogs(ctx context.Context, b *mcpBackend, args map[string]any) (an
 	}
 	serverID, _, err := b.api.resolveServiceTarget(ctx, b.teamID, svc)
 	if err != nil {
-		return map[string]any{"id": svc.ID, "logs": []string{}, "note": err.Error()}, nil
+		return map[string]any{"id": svc.ID, "logs": []string{}, "note": redact.Secrets(err.Error())}, nil
 	}
 	client, err := opsDialServer(ctx, b, serverID)
 	if err != nil {
@@ -779,7 +791,7 @@ func opsServiceLogs(ctx context.Context, b *mcpBackend, args map[string]any) (an
 	}
 	lines, err := opsDockerLogs(ctx, client, container, opsTail(args))
 	if err != nil {
-		return map[string]any{"id": svc.ID, "container": container, "logs": []string{}, "note": err.Error()}, nil
+		return map[string]any{"id": svc.ID, "container": container, "logs": []string{}, "note": redact.Secrets(err.Error())}, nil
 	}
 	return map[string]any{"id": svc.ID, "container": container, "containers": names, "logs": lines}, nil
 }
@@ -909,7 +921,9 @@ func opsCreateBackup(ctx context.Context, b *mcpBackend, args map[string]any) (a
 		return opsBackupView(out), nil
 	}
 	fail := func(exec *store.BackupExecution, err error) (any, error) {
-		_ = b.api.Store.FinishBackupExecution(ctx, exec.ID, "failed", 0, err.Error())
+		// Redact before persisting: the stored message is shown in the
+		// panel and may embed dump credentials/connection strings.
+		_ = b.api.Store.FinishBackupExecution(ctx, exec.ID, "failed", 0, redact.Secrets(err.Error()))
 		return nil, fmt.Errorf("%s", redact.Secrets(err.Error()))
 	}
 	switch kind {
@@ -1029,6 +1043,26 @@ func opsRestoreBackup(ctx context.Context, b *mcpBackend, args map[string]any) (
 	}
 	if !safeBackupFilename(filename) {
 		return nil, fmt.Errorf("execution_id or a safe filename is required")
+	}
+	if _, hasExec := args["execution_id"]; !hasExec || argStr(args, "execution_id") == "" {
+		// Filename-only restore must name a finished execution OF THIS
+		// resource. Database dumps share one directory, so an unbound
+		// filename could restore another resource's (or team's, via a
+		// guessed name on a shared server) dump over this one.
+		execs, err := b.api.Store.ListBackupExecutions(ctx, b.teamID, kind, id)
+		if err != nil {
+			return nil, err
+		}
+		found := false
+		for _, ex := range execs {
+			if ex.Filename == filename && ex.Status == "finished" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("no finished backup with that filename for this resource; use execution_id from list_backups")
+		}
 	}
 	if err := opsRequireManage(ctx, b, kind, id); err != nil {
 		return nil, err
@@ -1290,6 +1324,16 @@ func opsGetDeployment(ctx context.Context, b *mcpBackend, args map[string]any) (
 		return nil, err
 	}
 	view := opsDeploymentView(dep)
+	// Build logs routinely echo env values; redact this resource's own
+	// env values (fetched only for redaction) like application_logs.
+	var secretValues []string
+	if dep.ApplicationID != nil {
+		if vars, err := b.api.Store.ListEnvVars(ctx, b.teamID, "application", *dep.ApplicationID, true); err == nil {
+			for _, v := range vars {
+				secretValues = append(secretValues, v.Value)
+			}
+		}
+	}
 	var entries []map[string]any
 	if len(dep.Logs) > 0 {
 		_ = json.Unmarshal(dep.Logs, &entries)
@@ -1303,7 +1347,7 @@ func opsGetDeployment(ctx context.Context, b *mcpBackend, args map[string]any) (
 	for _, e := range entries {
 		line, _ := e["line"].(string)
 		stage, _ := e["stage"].(string)
-		line = redact.Secrets(line)
+		line = mcpAppsRedactLog(line, secretValues)
 		if len(line) > 2000 {
 			line = line[:2000] + "…"
 		}
@@ -1353,6 +1397,11 @@ func opsListScheduledTasks(ctx context.Context, b *mcpBackend, args map[string]a
 		return nil, err
 	}
 	kind := strings.ToLower(strings.TrimSpace(argStr(args, "resource_type")))
+	switch kind {
+	case "", "application", "database", "service":
+	default:
+		return nil, fmt.Errorf("unsupported resource_type %q", kind)
+	}
 	if resID != nil {
 		if kind == "" {
 			kind = "application"
@@ -1382,6 +1431,11 @@ func opsListScheduledTasks(ctx context.Context, b *mcpBackend, args map[string]a
 }
 
 func opsCreateScheduledTask(ctx context.Context, b *mcpBackend, args map[string]any) (any, error) {
+	// A cron command executes inside the container on schedule, so
+	// creating one is code execution: require deploy as well as write.
+	if !b.hasScope(scopeDeploy) {
+		return nil, fmt.Errorf("insufficient scope: create_scheduled_task requires the write and deploy scopes")
+	}
 	kind := strings.ToLower(strings.TrimSpace(argStr(args, "resource_type")))
 	if kind == "" {
 		kind = "application"
@@ -1396,6 +1450,9 @@ func opsCreateScheduledTask(ctx context.Context, b *mcpBackend, args map[string]
 	container := strings.TrimSpace(argStr(args, "container_name"))
 	if name == "" || command == "" || frequency == "" {
 		return nil, fmt.Errorf("resource_id, name, command and frequency are required")
+	}
+	if len(name) > 255 || len(command) > 8192 || len(frequency) > 128 {
+		return nil, fmt.Errorf("name, command or frequency too large")
 	}
 	switch kind {
 	case "application", "database", "service":
@@ -1477,21 +1534,41 @@ func opsMaskNotificationConfig(channel, cfgJSON string) map[string]any {
 	if err := json.Unmarshal([]byte(redactNotificationConfig(channel, cfgJSON)), &m); err != nil {
 		return map[string]any{}
 	}
-	for k, v := range m {
-		s, ok := v.(string)
-		if !ok || s == "" {
-			continue
-		}
-		lk := strings.ToLower(k)
-		switch {
-		case strings.Contains(lk, "password"), strings.Contains(lk, "token"),
-			strings.Contains(lk, "secret"), strings.Contains(lk, "api_key"),
-			strings.Contains(lk, "user_key"), strings.Contains(lk, "webhook"),
-			lk == "url", lk == "recipients", lk == "chat_id",
-			strings.Contains(lk, "username"), strings.Contains(lk, "from_address"):
-			m[k] = mcpMask(s)
+	var mask func(m map[string]any)
+	mask = func(m map[string]any) {
+		for k, v := range m {
+			switch val := v.(type) {
+			case map[string]any:
+				mask(val)
+				continue
+			case []any:
+				for i, item := range val {
+					if sub, ok := item.(map[string]any); ok {
+						mask(sub)
+						val[i] = sub
+					}
+				}
+				continue
+			}
+			s, ok := v.(string)
+			if !ok || s == "" {
+				continue
+			}
+			lk := strings.ToLower(k)
+			switch {
+			case strings.Contains(lk, "password"), strings.Contains(lk, "token"),
+				strings.Contains(lk, "secret"), strings.Contains(lk, "api_key"),
+				strings.Contains(lk, "user_key"), strings.Contains(lk, "webhook"),
+				strings.Contains(lk, "credential"), strings.Contains(lk, "auth"),
+				lk == "url", lk == "recipients", lk == "chat_id", lk == "channel_id",
+				lk == "guild_id", lk == "phone", lk == "device", lk == "topic",
+				lk == "from", lk == "to", lk == "host", lk == "smtp_host",
+				strings.Contains(lk, "username"), strings.Contains(lk, "from_address"):
+				m[k] = mcpMask(s)
+			}
 		}
 	}
+	mask(m)
 	if _, ok := m["headers"]; ok {
 		m["headers"] = map[string]any{}
 	}
@@ -1558,6 +1635,12 @@ func opsTestNotification(ctx context.Context, b *mcpBackend, args map[string]any
 	}
 	if channel == "email" {
 		if email := strings.TrimSpace(argStr(args, "email")); email != "" {
+			// Single bare address only: the override must not turn the
+			// panel's SMTP identity into a multi-recipient mail relay.
+			addr, err := mail.ParseAddress(email)
+			if err != nil || addr.Address != email || len(email) > 254 {
+				return nil, fmt.Errorf("email must be a single valid address")
+			}
 			var cfg notify.EmailConfig
 			_ = json.Unmarshal([]byte(cfgJSON), &cfg)
 			cfg.Recipients = email
@@ -1664,7 +1747,7 @@ func opsListAuditLogs(ctx context.Context, b *mcpBackend, args map[string]any) (
 		ResourceType: strings.TrimSpace(argStr(args, "resource_type")),
 		Query:        strings.TrimSpace(argStr(args, "q")),
 		Limit:        mcpPage(args),
-		Offset:       argInt(args, "offset", 0),
+		Offset:       min(max(argInt(args, "offset", 0), 0), 100000),
 		// Unscoped auth rows are never widened into a team (store enforces).
 		IncludeUnscopedAuth: false,
 	})
@@ -1788,6 +1871,9 @@ func opsUpdateInstanceSettings(ctx context.Context, b *mcpBackend, args map[stri
 			return nil, fmt.Errorf("field %q is not updatable via MCP (safe allowlist only; use the panel)", key)
 		}
 	}
+	if err := opsValidateSettingsPatch(&patch); err != nil {
+		return nil, err
+	}
 	prev, _ := b.api.Store.GetInstanceSettings(ctx)
 	st, err := b.api.Store.UpdateInstanceSettings(ctx, patch)
 	if err != nil {
@@ -1801,6 +1887,50 @@ func opsUpdateInstanceSettings(ctx context.Context, b *mcpBackend, args map[stri
 		}
 	}
 	return out, nil
+}
+
+// opsValidateSettingsPatch validates allowlisted fields. public_url in
+// particular feeds the CORS/MCP Origin allowlists and the panel route,
+// so it must be a clean http(s) origin — no userinfo, query or fragment.
+func opsValidateSettingsPatch(patch *store.InstanceSettingsPatch) error {
+	if patch.PublicURL != nil && *patch.PublicURL != "" {
+		u, err := url.Parse(strings.TrimSpace(*patch.PublicURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.User != nil || u.RawQuery != "" || u.Fragment != "" || len(*patch.PublicURL) > 512 {
+			return fmt.Errorf("public_url must be an http(s) URL without credentials")
+		}
+	}
+	if patch.InstanceName != nil && len(*patch.InstanceName) > 255 {
+		return fmt.Errorf("instance_name too long")
+	}
+	if patch.InstanceTimezone != nil && *patch.InstanceTimezone != "" {
+		if _, err := time.LoadLocation(*patch.InstanceTimezone); err != nil {
+			return fmt.Errorf("instance_timezone must be an IANA timezone")
+		}
+	}
+	if patch.PublicIPv4 != nil && *patch.PublicIPv4 != "" {
+		if ip := net.ParseIP(*patch.PublicIPv4); ip == nil || ip.To4() == nil {
+			return fmt.Errorf("public_ipv4 must be an IPv4 address")
+		}
+	}
+	if patch.PublicIPv6 != nil && *patch.PublicIPv6 != "" {
+		if ip := net.ParseIP(*patch.PublicIPv6); ip == nil || ip.To4() != nil {
+			return fmt.Errorf("public_ipv6 must be an IPv6 address")
+		}
+	}
+	if patch.UpdateChannel != nil {
+		switch *patch.UpdateChannel {
+		case "stable", "next", "nightly":
+		default:
+			return fmt.Errorf("update_channel must be stable, next or nightly")
+		}
+	}
+	for _, f := range []*string{patch.AutoUpdateFrequency, patch.UpdateCheckFrequency} {
+		if f != nil && (len(*f) > 128 || strings.ContainsAny(*f, "\r\n;|&$`")) {
+			return fmt.Errorf("invalid update frequency")
+		}
+	}
+	return nil
 }
 
 func opsSystemHealth(ctx context.Context, b *mcpBackend, _ map[string]any) (any, error) {
@@ -2068,7 +2198,7 @@ func mcpToolsOps() []mcpTool {
 			Description: "Get one deployment with its recent logs (capped, secrets redacted).",
 			InputSchema: opsSchema(map[string]any{"id": idProp("Deployment"), "tail": opsTailProp()}, "id"),
 			Handler:     opsGetDeployment},
-		{Name: "cancel_deployment", Group: "deployments", Scope: scopeWrite,
+		{Name: "cancel_deployment", Group: "deployments", Scope: scopeDeploy,
 			Description: "Cancel a queued or in-progress deployment.",
 			InputSchema: opsSchema(map[string]any{"id": idProp("Deployment")}, "id"),
 			Handler:     opsCancelDeployment},
@@ -2090,9 +2220,9 @@ func mcpToolsOps() []mcpTool {
 				"container_name": propStr("Optional container name."),
 			}, "resource_id", "name", "command", "frequency"),
 			Handler: opsCreateScheduledTask},
-		{Name: "delete_scheduled_task", Group: "scheduled_tasks", Scope: scopeWrite,
-			Description: "Delete a scheduled task (manage grant required).",
-			InputSchema: opsSchema(map[string]any{"id": idProp("Scheduled task")}, "id"),
+		{Name: "delete_scheduled_task", Group: "scheduled_tasks", Scope: scopeDestructive, Destructive: true,
+			Description: "Delete a scheduled task (manage grant required). Requires confirm=true.",
+			InputSchema: opsDestructiveSchema(map[string]any{"id": idProp("Scheduled task")}, "id"),
 			Handler:     opsDeleteScheduledTask},
 		{Name: "run_scheduled_task_now", Group: "scheduled_tasks", Scope: scopeDeploy,
 			Description: "Run a scheduled task immediately (manage grant required).",
@@ -2168,21 +2298,21 @@ func mcpToolsOps() []mcpTool {
 			Handler: func(_ context.Context, _ *mcpBackend, _ map[string]any) (any, error) {
 				return map[string]any{"name": "Dockfin", "version": version.Version, "license": "MIT"}, nil
 			}},
-		{Name: "updater_status", Group: "system", Scope: scopeRead,
-			Description: "Status of the dockfin-updater helper (no tokens are exposed).",
+		{Name: "updater_status", Group: "system", Scope: scopeAdmin,
+			Description: "Status of the dockfin-updater helper (instance admin only, like the API; no tokens are exposed).",
 			InputSchema: opsSchema(nil),
 			Handler:     opsUpdaterStatus},
 		{Name: "update_now", Group: "system", Scope: scopeAdmin, Destructive: true,
 			Description: "Start a panel update now via the updater helper (instance admin only). Requires confirm=true.",
 			InputSchema: opsDestructiveSchema(nil),
 			Handler:     opsUpdateNow},
-		{Name: "panel_https_status", Group: "system", Scope: scopeRead,
-			Description: "Panel HTTPS certificate status (enabled/state/expiry).",
+		{Name: "panel_https_status", Group: "system", Scope: scopeAdmin,
+			Description: "Panel HTTPS certificate status (instance admin only, like the API; enabled/state/expiry).",
 			InputSchema: opsSchema(nil),
 			Handler:     opsPanelHTTPSStatus},
-		{Name: "renew_panel_https", Group: "system", Scope: scopeAdmin,
-			Description: "Force panel HTTPS certificate renewal in the background (instance admin only); poll panel_https_status.",
-			InputSchema: opsSchema(nil),
+		{Name: "renew_panel_https", Group: "system", Scope: scopeAdmin, Destructive: true,
+			Description: "Force panel HTTPS certificate renewal in the background (instance admin only); poll panel_https_status. Requires confirm=true.",
+			InputSchema: opsDestructiveSchema(nil),
 			Handler:     opsRenewPanelHTTPS},
 	}
 }

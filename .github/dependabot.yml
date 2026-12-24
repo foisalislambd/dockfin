@@ -26,6 +26,17 @@ updates:
       docker-minor-patch:
         update-types: [minor, patch]
 
+  # Digest-pinned postgres/redis in the compose files (the docker
+  # ecosystem above only scans Dockerfiles, not compose services).
+  - package-ecosystem: docker-compose
+    directory: /deploy/compose
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      compose-minor-patch:
+        update-types: [minor, patch]
+
   - package-ecosystem: npm
     directory: /apps/web
     schedule:

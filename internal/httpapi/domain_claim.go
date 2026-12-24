@@ -62,15 +62,40 @@ func (a *API) assertDomainAvailable(r *http.Request, fqdn, excludeKind string, e
 	if len(want) == 0 {
 		return nil
 	}
+	// The panel's own hostname/IP is not in the claims table, but a
+	// tenant router for the same Host would race the panel route in
+	// Traefik and could intercept panel logins. Reserve it here.
+	var panelHosts []string
+	if a.Cfg != nil {
+		panelHosts = append(panelHosts, hostsFromFQDN(a.Cfg.PublicURL)...)
+		if ip := strings.TrimSpace(a.Cfg.PublicIP); ip != "" {
+			panelHosts = append(panelHosts, strings.ToLower(ip))
+		}
+	}
+	if st, err := a.Store.GetInstanceSettings(r.Context()); err == nil && st != nil {
+		panelHosts = append(panelHosts, hostsFromFQDN(st.PublicURL)...)
+		if ip := strings.TrimSpace(st.PublicIPv4); ip != "" {
+			panelHosts = append(panelHosts, strings.ToLower(ip))
+		}
+	}
+	for _, have := range panelHosts {
+		for _, w := range want {
+			if hostsConflict(w, have) {
+				return errDomainClaimed
+			}
+		}
+	}
 	// Duplicates within the request itself are fine (same resource).
 	rows, err := a.Store.Pool.Query(r.Context(), `
 		SELECT 'application', id, COALESCE(fqdn,'') FROM applications WHERE deleted_at IS NULL AND COALESCE(fqdn,'') <> ''
 		UNION ALL
 		SELECT 'service', id, COALESCE(fqdn,'') FROM services WHERE deleted_at IS NULL AND COALESCE(fqdn,'') <> ''
 		UNION ALL
-		SELECT 'service_domain', id, COALESCE(host,'') FROM service_domains WHERE COALESCE(host,'') <> ''
+		SELECT 'service_domain', sd.id, COALESCE(sd.host,'') FROM service_domains sd
+		  JOIN services sv ON sv.id = sd.service_id AND sv.deleted_at IS NULL
+		  WHERE COALESCE(sd.host,'') <> ''
 		UNION ALL
-		SELECT 'preview', id, COALESCE(fqdn,'') FROM application_previews WHERE COALESCE(fqdn,'') <> ''`)
+		SELECT 'preview', id, COALESCE(fqdn,'') FROM application_previews WHERE deleted_at IS NULL AND COALESCE(fqdn,'') <> ''`)
 	if err != nil {
 		return err
 	}

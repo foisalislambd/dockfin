@@ -37,7 +37,7 @@ func (a *API) handleCreateApiToken(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, ability := range body.Abilities {
 		switch strings.ToLower(strings.TrimSpace(ability)) {
-		case "read", "read:sensitive", "deploy", "write", "root", "*":
+		case "read", "read:sensitive", "deploy", "write", "root":
 		default:
 			writeError(w, http.StatusBadRequest, "unknown ability: "+ability)
 			return

@@ -142,6 +142,23 @@ func requireStepUp(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// requireStepUpForSession gates secret-export/reveal handlers: a browser
+// session must have fresh strong auth, so a hijacked cookie alone cannot
+// exfiltrate plaintext secrets or a sealed bundle. API tokens pass: they
+// are already ability-gated (read:sensitive/write/root) at the policy
+// layer and cannot step up.
+func requireStepUpForSession(w http.ResponseWriter, r *http.Request) bool {
+	sess, _ := r.Context().Value(ctxSession).(*store.Session)
+	if sess == nil || sess.ID == uuid.Nil {
+		return true
+	}
+	if !strongAuthFresh(r) {
+		writeStepUpRequired(w)
+		return false
+	}
+	return true
+}
+
 // requireStepUpMiddleware is the route-level form for handlers outside
 // the auth files (API-token minting, passkey register/delete, instance
 // settings mutations). Wire it in api.go after requireSession.
@@ -378,9 +395,16 @@ func (a *API) handleLogin2FA(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid code")
 		return
 	}
-	// One-time use: consume the login challenge regardless of code vs recovery code path.
-	if _, err := a.Store.ConsumeAuthChallenge(r.Context(), challengeID); err != nil && a.Logger != nil {
-		a.Logger.Warn("consume auth challenge failed", "error", err.Error())
+	// One-time use: consume the login challenge regardless of code vs
+	// recovery code path. Fail closed if it was already consumed (a
+	// concurrent request won the race): issuing a session anyway would
+	// let one challenge mint two sessions with two valid codes.
+	if _, err := a.Store.ConsumeAuthChallenge(r.Context(), challengeID); err != nil {
+		if a.Logger != nil {
+			a.Logger.Warn("consume auth challenge failed", "error", err.Error())
+		}
+		writeError(w, http.StatusUnauthorized, "invalid or expired challenge")
+		return
 	}
 	globalTOTPGuard.challengeDone(challengeID)
 	throttle.clear(r.Context(), acct)
@@ -431,6 +455,14 @@ func (a *API) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := currentUser(r)
+	// Code guessing against the pending secret is throttled like a login;
+	// step-up alone does not bound attempts inside its window.
+	enableKey := "totp-enable:" + user.ID.String()
+	throttle := a.loginThrottle()
+	if !throttle.allow(r.Context(), enableKey) {
+		writeError(w, http.StatusTooManyRequests, "too many attempts")
+		return
+	}
 	var body struct {
 		Code string `json:"code"`
 	}
@@ -438,9 +470,14 @@ func (a *API) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "code required")
 		return
 	}
-	secret, _, err := a.Store.GetUserTOTPSecret(r.Context(), user.ID)
+	secret, enabled, err := a.Store.GetUserTOTPSecret(r.Context(), user.ID)
 	if err != nil {
 		mapStoreErr(w, err)
+		return
+	}
+	if enabled {
+		// Re-enabling would silently rotate recovery codes.
+		writeError(w, http.StatusConflict, "2fa already enabled; disable first")
 		return
 	}
 	if secret == "" {
@@ -448,9 +485,11 @@ func (a *API) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !totp.Validate(strings.TrimSpace(body.Code), secret) {
+		throttle.fail(r.Context(), enableKey)
 		writeError(w, http.StatusUnauthorized, "invalid code")
 		return
 	}
+	throttle.clear(r.Context(), enableKey)
 	codes, err := generateRecoveryCodes(8)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -678,6 +717,17 @@ func (a *API) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		if _, err := a.Store.Pool.Exec(r.Context(),
 			`DELETE FROM api_tokens WHERE user_id = $1`, user.ID); err != nil && a.Logger != nil {
 			a.Logger.Warn("revoke api tokens after password reset failed", "error", err.Error())
+		}
+		// MCP tokens (2.6.1) are the same class of bearer credential and
+		// can carry destructive/admin scopes; a reset must revoke them too.
+		if _, err := a.Store.Pool.Exec(r.Context(),
+			`DELETE FROM mcp_tokens WHERE user_id = $1`, user.ID); err != nil && a.Logger != nil {
+			a.Logger.Warn("revoke mcp tokens after password reset failed", "error", err.Error())
+		}
+		// Pending 2FA challenges were minted under the old password.
+		if _, err := a.Store.Pool.Exec(r.Context(),
+			`DELETE FROM auth_challenges WHERE user_id = $1`, user.ID); err != nil && a.Logger != nil {
+			a.Logger.Warn("delete auth challenges after password reset failed", "error", err.Error())
 		}
 	}
 	a.recordAuth(r, user, user.Email, "password_reset", "Password reset", http.StatusOK)

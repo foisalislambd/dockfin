@@ -111,7 +111,7 @@ func TestJobClaimIsExclusiveAndReclaimsCrashes(t *testing.T) {
 		t.Fatalf("final status %q", final.Status)
 	}
 
-	if err := st.FinishJob(ctx, job.ID, []byte(`{"ok":true}`)); err != nil {
+	if err := st.FinishJob(ctx, job.ID, job.Attempts, []byte(`{"ok":true}`)); err != nil {
 		t.Fatal(err)
 	}
 	still, err := st.GetJob(ctx, team.ID, job.ID)

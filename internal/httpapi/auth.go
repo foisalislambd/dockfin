@@ -149,6 +149,12 @@ func (a *API) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "valid email, name, and password (min 8) required")
 		return
 	}
+	// Cheap pre-check so a closed instance does not burn argon2 work on
+	// unauthenticated requests; the authoritative check repeats in the lock.
+	if enabled, err := a.Store.RegistrationEnabled(r.Context()); err == nil && !enabled {
+		writeError(w, http.StatusForbidden, "registration disabled")
+		return
+	}
 	// Hash before taking the lock: argon2 is deliberately slow and must not
 	// serialize (or stall) concurrent registrations behind it.
 	hash, err := crypto.HashPassword(body.Password)

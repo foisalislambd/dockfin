@@ -86,10 +86,24 @@ const (
 	maxHashLen      = 64
 )
 
+// argonSem bounds concurrent Argon2 work: each hash/verify allocates
+// 64 MiB and spawns 4 lanes, and the auth endpoints are reachable
+// unauthenticated, so unbounded concurrency is a memory DoS. Excess
+// callers queue (bounded by HTTP timeouts/rate limits) instead of
+// allocating.
+var argonSem = make(chan struct{}, 4)
+
+const maxPasswordLen = 1024
+
 func HashPassword(password string) (string, error) {
 	if password == "" {
 		return "", fmt.Errorf("password must not be empty")
 	}
+	if len(password) > maxPasswordLen {
+		return "", fmt.Errorf("password too long")
+	}
+	argonSem <- struct{}{}
+	defer func() { <-argonSem }()
 	salt := make([]byte, saltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return "", err
@@ -103,6 +117,9 @@ func HashPassword(password string) (string, error) {
 }
 
 func VerifyPassword(encoded, password string) bool {
+	if len(password) > maxPasswordLen {
+		return false
+	}
 	// $argon2id$v=19$m=65536,t=1,p=4$salt$hash
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" || parts[2] != "v=19" {
@@ -120,7 +137,9 @@ func VerifyPassword(encoded, password string) bool {
 	if err != nil || len(want) < minHashLen || len(want) > maxHashLen {
 		return false
 	}
+	argonSem <- struct{}{}
 	got := argon2.IDKey([]byte(password), salt, time, memory, threads, uint32(len(want)))
+	<-argonSem
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

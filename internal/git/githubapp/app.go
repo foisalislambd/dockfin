@@ -44,6 +44,9 @@ func (a *App) httpClient() *http.Client {
 		if len(via) >= 10 {
 			return fmt.Errorf("too many redirects")
 		}
+		if git.BlockedFetchHost(req.URL.Hostname()) {
+			return fmt.Errorf("redirect to a blocked host")
+		}
 		last := via[len(via)-1]
 		if !strings.EqualFold(req.URL.Host, last.URL.Host) ||
 			(last.URL.Scheme == "https" && req.URL.Scheme != "https") {
@@ -326,7 +329,7 @@ func ConvertManifest(apiURL, code string) (*ManifestConversion, error) {
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := (&App{}).httpClient().Do(req)
 	if err != nil {
 		return nil, err
 	}

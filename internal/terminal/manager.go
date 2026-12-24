@@ -32,6 +32,7 @@ type liveSession struct {
 	Client     *ssh.Client
 	CreatedAt  time.Time
 	cancel     context.CancelFunc
+	attached   atomic.Bool
 	lastActive atomic.Int64 // unix nanos, for idle timeout
 }
 
@@ -52,8 +53,12 @@ type CreateOpts struct {
 }
 
 // maxSessions bounds concurrent browser terminals so one user cannot exhaust
-// SSH channels / goroutines on the control plane.
-const maxSessions = 128
+// SSH channels / goroutines on the control plane. maxSessionsPerUser stops
+// a single user from taking the whole global budget.
+const (
+	maxSessions        = 128
+	maxSessionsPerUser = 16
+)
 
 func (m *Manager) Create(opts CreateOpts) (uuid.UUID, error) {
 	if opts.Client == nil {
@@ -61,6 +66,15 @@ func (m *Manager) Create(opts CreateOpts) (uuid.UUID, error) {
 	}
 	m.mu.Lock()
 	full := len(m.sessions) >= maxSessions
+	if !full {
+		mine := 0
+		for _, ls := range m.sessions {
+			if ls.UserID == opts.UserID {
+				mine++
+			}
+		}
+		full = mine >= maxSessionsPerUser
+	}
 	m.mu.Unlock()
 	if full {
 		return uuid.Nil, fmt.Errorf("too many terminal sessions")
@@ -161,6 +175,12 @@ type wsMsg struct {
 }
 
 func (m *Manager) ServeWS(ctx context.Context, conn *websocket.Conn, ls *liveSession) {
+	// Single attach: two sockets on one PTY split output between them
+	// and either close kills the session for the other.
+	if !ls.attached.CompareAndSwap(false, true) {
+		_ = conn.Close(websocket.StatusPolicyViolation, "session already attached")
+		return
+	}
 	defer m.Close(ls.ID)
 	conn.SetReadLimit(1 << 20)
 

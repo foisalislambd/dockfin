@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Copy, Mail, Plus, Users } from 'lucide-react'
+import { Check, Mail, Plus, Users } from 'lucide-react'
 import { useState } from 'react'
 import { useConfirm } from '../components/ConfirmDialog'
 import { useToast } from '../components/Toast'
@@ -7,6 +7,7 @@ import { PageSkeleton } from '../components/ui/Skeleton'
 import { api, type Team } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { Btn } from '../components/ui/Button'
+import { MaskedSecret } from '../components/SecretValue'
 
 function initials(name: string, email: string) {
   const src = (name || email || '?').trim()
@@ -429,21 +430,13 @@ export function TeamPage() {
             ) : null}
             {createdInvite ? (
               <div className="mt-3 flex items-start gap-2 rounded-lg border border-brand-200 bg-brand-50 px-3 py-2 dark:border-brand-500/30 dark:bg-brand-500/10">
-                <code className="min-w-0 flex-1 break-all font-mono text-xs text-gray-800 dark:text-gray-200">
-                  {createdInvite}
-                </code>
+                <MaskedSecret value={createdInvite} label="invite link" className="min-w-0 flex-1 text-gray-800 dark:text-gray-200" />
                 <button
                   type="button"
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-brand-700 hover:bg-white/60 dark:text-brand-300 dark:hover:bg-white/5"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(createdInvite).then(
-                      () => toast.success('Invite link copied'),
-                      () => toast.error('Could not copy'),
-                    )
-                  }}
+                  className="shrink-0 rounded-md px-2 py-1 text-xs font-medium text-brand-700 hover:bg-white/60 dark:text-brand-300 dark:hover:bg-white/5"
+                  onClick={() => setCreatedInvite(null)}
                 >
-                  <Copy className="h-3.5 w-3.5" />
-                  Copy
+                  Dismiss
                 </button>
               </div>
             ) : null}

@@ -201,6 +201,10 @@ export function ServiceDetailPage() {
   useEffect(() => {
     setShowCompose(false)
     setShowDetails(false)
+    setName('')
+    setDescription('')
+    setComposeDraft('')
+    setDeleteOpen(false)
     setFqdn('')
     setDeployLines([])
     setDeployError('')
@@ -1069,7 +1073,7 @@ function ServiceLiveLogs({
   }, [options, container])
 
   const streamUrl = container
-    ? `/api/v1/services/${svcId}/logs/stream?${new URLSearchParams({ tail: String(tail), container })}`
+    ? `/api/v1/services/${encodeURIComponent(svcId)}/logs/stream?${new URLSearchParams({ tail: String(tail), container })}`
     : null
   const { lines, status, error, reconnect } = useLogStream(streamUrl)
 

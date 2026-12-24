@@ -20,7 +20,7 @@ services:
       - 'WORLDNAME=${WORLDNAME:-world1}'
       - 'DIFFICULTY=${DIFFICULTY:-1}'
       - 'MAXPLAYERS=${MAXPLAYERS:-8}'
-      - 'PASSWORD=${PASSWORD:-mypassword}'
+      - 'PASSWORD=$SERVICE_PASSWORD_TERRARIA'
       - 'MOTD=${MOTD:-Welcome to the server!}'
       - 'LANGUAGE=${LANGUAGE:-en/US}'
       - 'SECURE=${SECURE:-1}'

@@ -8,6 +8,8 @@ docs
 *.md
 .env
 .env.*
+**/.env
+**/.env.*
 opt/
 data/
 bin/
@@ -24,3 +26,7 @@ tmp/
 *.key
 id_ed25519*
 id_rsa*
+**/*.pem
+**/*.key
+**/id_ed25519*
+**/id_rsa*

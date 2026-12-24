@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { api, ApiError, type Team, type User } from '../lib/api'
+import { useQueryClient } from '@tanstack/react-query'
+import { api, ApiError, LAST_ENV_KEY, LAST_TERM_SERVER_KEY, type Team, type User } from '../lib/api'
+import { storageRemove } from './storage'
 
 type AuthState = {
   user: User | null
@@ -18,6 +20,7 @@ type AuthState = {
 const AuthContext = createContext<AuthState | null>(null)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const qc = useQueryClient()
   const [user, setUser] = useState<User | null>(null)
   const [team, setTeam] = useState<Team | null>(null)
   const [teams, setTeams] = useState<Team[]>([])
@@ -26,21 +29,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Monotonic sequence so a slow earlier refresh cannot overwrite a newer
   // login/logout (e.g. refresh resolving after logout re-signing the UI in).
   const seqRef = useRef(0)
+  // Identity (user+team) the query cache currently belongs to. Query keys
+  // are not team/user scoped, so cached data (projects, env vars, secrets
+  // already revealed into a query) must never survive an identity change:
+  // logout -> login as someone else, or switching teams, used to render the
+  // previous identity's cached data until refetch (forever if it errored).
+  const identityRef = useRef<string | null>(null)
+  const dropIdentityState = useCallback(() => {
+    identityRef.current = null
+    qc.clear()
+    storageRemove(LAST_ENV_KEY)
+    storageRemove(LAST_TERM_SERVER_KEY)
+  }, [qc])
 
   const clear = useCallback(() => {
     seqRef.current++
+    dropIdentityState()
     setUser(null)
     setTeam(null)
     setTeams([])
     setIsInstanceAdmin(false)
     setLoading(false)
-  }, [])
+  }, [dropIdentityState])
 
   const refresh = useCallback(async () => {
     const seq = ++seqRef.current
     try {
       const me = await api.me()
       if (seq !== seqRef.current) return
+      const identity = `${me.user.id}:${me.team.id}`
+      if (identityRef.current !== null && identityRef.current !== identity) {
+        qc.clear()
+        storageRemove(LAST_ENV_KEY)
+        storageRemove(LAST_TERM_SERVER_KEY)
+      }
+      identityRef.current = identity
       setUser(me.user)
       setTeam(me.team)
       setTeams(me.teams || [])
@@ -50,6 +73,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Only a real 401 means "signed out". A 500/network blip must not
       // bounce a signed-in user to the login page and lose their place.
       if (e instanceof ApiError && e.status === 401) {
+        dropIdentityState()
         setUser(null)
         setTeam(null)
         setTeams([])
@@ -58,7 +82,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       if (seq === seqRef.current) setLoading(false)
     }
-  }, [])
+  }, [qc, dropIdentityState])
 
   useEffect(() => {
     void refresh()

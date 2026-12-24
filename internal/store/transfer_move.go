@@ -81,7 +81,7 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 	svcs, err := loadMoved(tx, ctx, `
 		SELECT sv.id, sv.environment_id, NULL::uuid, NULL::uuid, NULL::uuid
 		FROM services sv
-		WHERE sv.deleted_at IS NULL AND sv.team_id=$2
+		WHERE sv.team_id=$2
 		  AND (sv.server_id=$1 OR sv.destination_id IN (SELECT id FROM destinations WHERE server_id=$1))
 	`, serverID, sourceTeam)
 	if err != nil {
@@ -241,6 +241,52 @@ func (s *Store) transferServer(ctx context.Context, sourceTeam, targetTeam, serv
 	}
 	if _, err := tx.Exec(ctx, `UPDATE service_components SET team_id=$2 WHERE service_id = ANY($1::uuid[]) AND team_id=$3`, idsOf(svcs), targetTeam, sourceTeam); err != nil {
 		return nil, err
+	}
+	// Domain claims must follow the resource: left on the source team,
+	// deleting that team would cascade-delete the claims and free a
+	// still-serving domain for another tenant to claim.
+	for _, claim := range []struct {
+		kind string
+		ids  []uuid.UUID
+	}{{"application", idsOf(apps)}, {"service", idsOf(svcs)}} {
+		if _, err := tx.Exec(ctx, `
+			UPDATE domain_claims SET team_id=$2
+			WHERE resource_type=$4 AND resource_id = ANY($1::uuid[]) AND team_id=$3
+		`, claim.ids, targetTeam, sourceTeam, claim.kind); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE domain_claims SET team_id=$2 WHERE team_id=$3 AND (
+			(resource_type='preview' AND resource_id IN (SELECT id FROM application_previews WHERE application_id = ANY($1::uuid[])))
+			OR (resource_type='service_domain' AND resource_id IN (SELECT id FROM service_domains WHERE service_id = ANY($4::uuid[])))
+		)
+	`, idsOf(apps), targetTeam, sourceTeam, idsOf(svcs)); err != nil {
+		return nil, err
+	}
+	// Queued jobs for moved resources must execute as the target team.
+	if _, err := tx.Exec(ctx, `
+		UPDATE background_jobs SET team_id=$2
+		WHERE team_id=$3 AND status='queued'
+		  AND (payload->>'resource_id' = ANY($1::text[])
+		       OR payload->>'resource_id' IN (SELECT id::text FROM application_previews WHERE application_id = ANY($4::uuid[])))
+	`, uuidStrings(all), targetTeam, sourceTeam, idsOf(apps)); err != nil {
+		return nil, err
+	}
+	// Managed DNS records live under source-team cloud tokens; drop the
+	// refs so the target team re-syncs instead of the source team
+	// continuing to manage DNS for resources it no longer owns.
+	dnsRefs, err := tx.Exec(ctx, `
+		DELETE FROM managed_dns_refs
+		WHERE resource_id = ANY($1::uuid[])
+		   OR (resource_type='application_preview'
+		       AND resource_id IN (SELECT id FROM application_previews WHERE application_id = ANY($2::uuid[])))
+	`, all, idsOf(apps))
+	if err != nil {
+		return nil, err
+	}
+	if dnsRefs.RowsAffected() > 0 {
+		res.Warnings = append(res.Warnings, "Managed DNS records stay on the original team. Reconnect DNS on the target team so records are recreated there.")
 	}
 	// Secret-manager links point at source-team integration tokens; they
 	// must not follow the resource. Tag links point at source-team tags.
@@ -440,4 +486,12 @@ func retargetEnv(ctx context.Context, tx pgx.Tx, table string, rows []movedResou
 		}
 	}
 	return nil
+}
+
+func uuidStrings(ids []uuid.UUID) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = id.String()
+	}
+	return out
 }

@@ -24,8 +24,9 @@ Usage:
                                       # images that were pinned by an
                                       # earlier run (recorded in cache)
 
-Results are cached (default /tmp/dockfin-pin-cache.json, override with
---cache) so runs are resumable and registry rate limits are respected:
+Results are cached (default ~/.cache/dockfin-pin-cache.json,
+override with --cache; not /tmp, where a planted symlink could
+redirect the write) so runs are resumable and registry rate limits are respected:
 requests are throttled and 429/5xx responses retried with backoff.
 Only the Python standard library is used.
 """
@@ -281,7 +282,9 @@ MANIFEST_ACCEPT = ", ".join([
 def oci_token(http, host, repo, challenge):
     params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
     realm = params.get("realm")
-    if not realm:
+    if not realm or not realm.startswith("https://"):
+        # The challenge comes from the registry; never follow it to a
+        # plaintext or non-HTTP token endpoint.
         return None
     qs = urllib.parse.urlencode({
         "service": params.get("service", host),
@@ -368,7 +371,7 @@ def main():
     ap.add_argument("--inventory", action="store_true", help="counts only")
     ap.add_argument("--update", action="store_true",
                     help="re-resolve pins recorded in the cache to newer tags")
-    ap.add_argument("--cache", default="/tmp/dockfin-pin-cache.json")
+    ap.add_argument("--cache", default=str(Path.home() / ".cache" / "dockfin-pin-cache.json"))
     ap.add_argument("--limit", type=int, default=0,
                     help="resolve at most N new repos (for testing)")
     args = ap.parse_args()
@@ -394,6 +397,7 @@ def main():
         return 1 if bad or stale else 0
 
     cache_path = Path(args.cache)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
     http = Http()
 

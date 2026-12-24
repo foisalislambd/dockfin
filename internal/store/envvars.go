@@ -46,11 +46,19 @@ type SharedEnvVar struct {
 // envVarAAD binds an environment variable ciphertext to its resource,
 // key, and preview/production slot so rows cannot be swapped. Team is
 // deliberately excluded: team transfer moves rows to another team with
-// the resource identity unchanged (transfer_move.go). Shared env vars
-// and the application webhook secret are NOT AAD-bound: transfer copies
-// shared ciphertexts to a new scope/team and bundle export/import
-// re-encrypts webhook secrets outside this file, so binding either
-// here alone would break those paths.
+// the resource identity unchanged (transfer_move.go).
+// sharedEnvAAD binds a shared var to scope type + key. Scope id/team are
+// excluded because transfer copies ciphertexts to a new scope/team
+// (transfer_move.go); cross-key and cross-scope-type swaps still fail.
+func sharedEnvAAD(scopeType, key string) string {
+	return "shared-env:" + scopeType + ":" + key
+}
+
+// webhookSecretAAD binds an app/service webhook secret to its resource.
+func webhookSecretAAD(kind string, id uuid.UUID) string {
+	return "webhook-secret:" + kind + ":" + id.String()
+}
+
 func envVarAAD(resourceType string, resourceID uuid.UUID, key string, isPreview bool) string {
 	slot := "production"
 	if isPreview {
@@ -349,7 +357,7 @@ func (s *Store) sharedScopes(ctx context.Context, teamID uuid.UUID, projectID, e
 			if err := rows.Scan(&key, &enc); err != nil {
 				return err
 			}
-			plain, err := s.decryptString(enc)
+			plain, err := s.decryptStringAAD(enc, sharedEnvAAD(scopeType, key))
 			if err != nil {
 				return err
 			}
@@ -441,7 +449,7 @@ func (s *Store) UpsertSharedEnv(ctx context.Context, teamID uuid.UUID, scopeType
 	default:
 		return nil, ErrNotFound
 	}
-	enc, err := s.encryptString(value)
+	enc, err := s.encryptStringAAD(value, sharedEnvAAD(scopeType, key))
 	if err != nil {
 		return nil, err
 	}
@@ -509,7 +517,7 @@ func (s *Store) ListSharedEnv(ctx context.Context, teamID uuid.UUID, scopeType s
 		if err := rows.Scan(&v.ID, &v.TeamID, &v.ScopeType, &v.ScopeID, &v.Key, &enc, &v.IsLiteral, &v.CreatedAt); err != nil {
 			return nil, err
 		}
-		plain, err := s.decryptString(enc)
+		plain, err := s.decryptStringAAD(enc, sharedEnvAAD(v.ScopeType, v.Key))
 		if err != nil {
 			return nil, err
 		}
@@ -537,7 +545,7 @@ func (s *Store) GetSharedEnvVar(ctx context.Context, teamID, id uuid.UUID) (*Sha
 	if err != nil {
 		return nil, err
 	}
-	plain, err := s.decryptString(enc)
+	plain, err := s.decryptStringAAD(enc, sharedEnvAAD(v.ScopeType, v.Key))
 	if err != nil {
 		return nil, err
 	}
@@ -548,22 +556,22 @@ func (s *Store) GetSharedEnvVar(ctx context.Context, teamID, id uuid.UUID) (*Sha
 
 func (s *Store) GetWebhookSecret(ctx context.Context, appID uuid.UUID) (string, error) {
 	var enc string
-	err := s.Pool.QueryRow(ctx, `SELECT COALESCE(webhook_secret_enc,'') FROM applications WHERE id=$1`, appID).Scan(&enc)
+	err := s.Pool.QueryRow(ctx, `SELECT COALESCE(webhook_secret_enc,'') FROM applications WHERE id=$1 AND deleted_at IS NULL`, appID).Scan(&enc)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
 	}
 	if err != nil || enc == "" {
 		return "", err
 	}
-	return s.decryptString(enc)
+	return s.decryptStringAAD(enc, webhookSecretAAD("application", appID))
 }
 
 func (s *Store) SetWebhookSecret(ctx context.Context, teamID, appID uuid.UUID, secret string) error {
-	enc, err := s.encryptString(secret)
+	enc, err := s.encryptStringAAD(secret, webhookSecretAAD("application", appID))
 	if err != nil {
 		return err
 	}
-	tag, err := s.Pool.Exec(ctx, `UPDATE applications SET webhook_secret_enc=$3, updated_at=NOW() WHERE id=$1 AND team_id=$2`, appID, teamID, enc)
+	tag, err := s.Pool.Exec(ctx, `UPDATE applications SET webhook_secret_enc=$3, updated_at=NOW() WHERE id=$1 AND team_id=$2 AND deleted_at IS NULL`, appID, teamID, enc)
 	if err != nil {
 		return err
 	}

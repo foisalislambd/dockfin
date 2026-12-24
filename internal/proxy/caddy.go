@@ -21,7 +21,7 @@ func StartCaddy(client *ssh.Client, image, network string) error {
 	if !validImageRef(image) {
 		return fmt.Errorf("invalid caddy image %q", image)
 	}
-	if !validDockerNetworkName(network) {
+	if !ValidDestinationNetwork(network) {
 		return fmt.Errorf("invalid docker network %q", network)
 	}
 	if err := sshx.EnsureNetwork(client, network); err != nil {

@@ -38,7 +38,21 @@ func ValidRemotePath(p string) bool {
 // WriteFile writes data to an absolute remote path without shell heredocs.
 // Content is base64-encoded on stdin so large payloads do not hit ARG_MAX
 // (the previous printf-in-command form broke multi‑MB backup imports).
+// The mode of an existing file is preserved; a new file gets the remote
+// umask default. Use WriteFilePrivate for anything secret-bearing.
 func WriteFile(client *ssh.Client, remotePath string, data []byte) error {
+	return writeFile(client, remotePath, data, "")
+}
+
+// WriteFilePrivate is WriteFile with mode 0600 enforced from creation:
+// the temp file is created under umask 077 and chmodded before the rename,
+// so secret content is never world-readable, not even briefly between a
+// default-mode write and a follow-up chmod by the caller.
+func WriteFilePrivate(client *ssh.Client, remotePath string, data []byte) error {
+	return writeFile(client, remotePath, data, "600")
+}
+
+func writeFile(client *ssh.Client, remotePath string, data []byte, forceMode string) error {
 	if client == nil {
 		return fmt.Errorf("nil ssh client")
 	}
@@ -67,9 +81,19 @@ func WriteFile(client *ssh.Client, remotePath string, data []byte) error {
 		return err
 	}
 	tmpPath := remotePath + ".dockfin-tmp-" + hex.EncodeToString(suffix[:])
-	cmd := fmt.Sprintf("base64 -d > %s && { chmod --reference=%s %s 2>/dev/null || true; } && mv -f %s %s",
-		shellQuote(tmpPath), shellQuote(remotePath), shellQuote(tmpPath),
-		shellQuote(tmpPath), shellQuote(remotePath))
+	var cmd string
+	if forceMode != "" {
+		// umask 077 so the temp file is 0600 from the first byte, then an
+		// explicit chmod before rename (a pre-existing wider mode on the
+		// target must not be inherited by secret content).
+		cmd = fmt.Sprintf("umask 077; base64 -d > %s && chmod %s %s && mv -f %s %s",
+			shellQuote(tmpPath), forceMode, shellQuote(tmpPath),
+			shellQuote(tmpPath), shellQuote(remotePath))
+	} else {
+		cmd = fmt.Sprintf("base64 -d > %s && { chmod --reference=%s %s 2>/dev/null || true; } && mv -f %s %s",
+			shellQuote(tmpPath), shellQuote(remotePath), shellQuote(tmpPath),
+			shellQuote(tmpPath), shellQuote(remotePath))
+	}
 	if err := session.Start(cmd); err != nil {
 		_ = stdin.Close()
 		return fmt.Errorf("write remote file: %v", err)

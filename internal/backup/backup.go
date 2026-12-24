@@ -50,15 +50,22 @@ func dumpRedisCmd(container, password, outPath string) string {
 	if password != "" {
 		auth = fmt.Sprintf("-e REDISCLI_AUTH=%s ", shellQuote(password))
 	}
-	cli := "redis-cli"
-	cmd := fmt.Sprintf(
-		`umask 077 && mkdir -p /data/dockfin/backups && { docker exec %s%s %s BGSAVE >/dev/null 2>&1 || docker exec %s%s keydb-cli BGSAVE >/dev/null 2>&1 || true; sleep 1; `+
-			`if docker exec %s test -f /data/dump.rdb; then docker cp %s:/data/dump.rdb %s; `+
-			`elif docker exec %s test -f /data/appendonly.aof; then docker cp %s:/data/appendonly.aof %s; `+
-			`else echo 'no redis dump file found' >&2; exit 1; fi; } && chmod 600 %s`,
-		auth, c, cli, auth, c, c, c, out, c, c, out, out,
+	// BGSAVE must actually start and finish: ignoring its result and
+	// sleeping 1s copies whatever stale dump.rdb was already there and
+	// reports it as a fresh backup. Poll INFO persistence until the
+	// save completes successfully (bounded), then copy the RDB.
+	return fmt.Sprintf(
+		`umask 077 && mkdir -p /data/dockfin/backups && `+
+			`cli=$(docker exec %s sh -c 'command -v redis-cli || command -v keydb-cli') && test -n "$cli" && `+
+			`docker exec %s%s $cli BGSAVE | grep -Eq 'Background saving started|OK' && `+
+			`for i in $(seq 1 120); do `+
+			`info=$(docker exec %s%s $cli INFO persistence) || exit 1; `+
+			`echo "$info" | grep -q 'rdb_bgsave_in_progress:0' && break; sleep 1; done; `+
+			`echo "$info" | grep -q 'rdb_bgsave_in_progress:0' && `+
+			`echo "$info" | grep -q 'rdb_last_bgsave_status:ok' && `+
+			`docker exec %s test -f /data/dump.rdb && docker cp %s:/data/dump.rdb %s && chmod 600 %s`,
+		c, auth, c, auth, c, c, c, out, out,
 	)
-	return cmd
 }
 
 // DumpRedis copies the Redis RDB (or AOF) from the container data dir via docker cp.
@@ -393,8 +400,9 @@ func restoreContainerDirCmd(container, dumpPath, innerDir string) (string, error
 	// (a plain `rm -rf dir/*` leaves dotfiles from the old data behind).
 	inner := fmt.Sprintf(
 		"tar tzf /backup/%s >/dev/null && ! tar tzf /backup/%s | grep -Eq '(^/|(^|/)\\.\\.(/|$))' && "+
+			"! tar tzvf /backup/%s | grep -Eq '^[lhcbp]' && "+
 			"rm -rf %s/* %s/.[!.]* %s/..?* && tar xzf /backup/%s -C %s",
-		base, base, innerDir, innerDir, innerDir, base, innerDir)
+		base, base, base, innerDir, innerDir, innerDir, base, innerDir)
 	return fmt.Sprintf(
 		`if [ ! -f %s ]; then echo 'dump not found' >&2; exit 1; fi; `+
 			`docker stop %s >/dev/null; rc=$?; `+

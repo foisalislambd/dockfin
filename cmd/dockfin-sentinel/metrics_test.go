@@ -52,6 +52,7 @@ func TestValidateBaseURL(t *testing.T) {
 	for _, bad := range []string{
 		"http://203.0.113.9:8000", "http://panel.example.com",
 		"https://user:pass@panel.example.com", "ftp://panel.example.com", "://nope",
+		"https://panel.example.com/?x=1", "https://panel.example.com/#frag",
 	} {
 		if err := validateBaseURL(bad); err == nil {
 			t.Fatalf("%s accepted", bad)

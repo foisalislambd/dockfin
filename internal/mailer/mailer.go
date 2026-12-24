@@ -14,6 +14,8 @@ import (
 	"net/smtp"
 	"strings"
 	"time"
+
+	"github.com/dockfin/dockfin/internal/netsafe"
 )
 
 type Message struct {
@@ -81,7 +83,6 @@ func SendSMTP(ctx context.Context, cfg SMTPConfig, msg Message) error {
 	if cfg.TimeoutSec <= 0 || cfg.TimeoutSec > 300 {
 		timeout = 30 * time.Second
 	}
-	addr := net.JoinHostPort(cfg.Host, fmt.Sprint(cfg.Port))
 	subject := mime.QEncoding.Encode("utf-8", msg.Subject)
 	payload := []byte(fmt.Sprintf(
 		"From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s",
@@ -89,8 +90,7 @@ func SendSMTP(ctx context.Context, cfg SMTPConfig, msg Message) error {
 		time.Now().UTC().Format(time.RFC1123Z), msg.Body,
 	))
 
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	conn, err := dialSMTP(ctx, cfg.Host, cfg.Port, timeout)
 	if err != nil {
 		return err
 	}
@@ -146,6 +146,51 @@ func SendSMTP(ctx context.Context, cfg SMTPConfig, msg Message) error {
 		return err
 	}
 	return client.Quit()
+}
+
+// dialSMTP resolves the SMTP host and dials a checked address, so a
+// team-admin-supplied host cannot be used to probe cloud metadata or
+// link-local services from the control plane. Loopback/private/CGNAT
+// stay allowed: self-hosted SMTP (Mailpit, an internal relay) is a
+// legitimate configuration. The checked IP is dialed directly so a
+// rebinding resolver cannot swap in a metadata address after the check;
+// TLS ServerName and PlainAuth still use the configured host name.
+func dialSMTP(ctx context.Context, host string, port int, timeout time.Duration) (net.Conn, error) {
+	h := strings.TrimSuffix(strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]"), ".")
+	if netsafe.BlockedMetadataHost(h) {
+		return nil, fmt.Errorf("smtp host is not allowed")
+	}
+	var ips []net.IP
+	if ip := netsafe.ParseIPLoose(h); ip != nil {
+		ips = []net.IP{ip}
+	} else if netsafe.LooksLikeIP(h) {
+		return nil, fmt.Errorf("smtp host is not allowed")
+	} else {
+		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, h)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range resolved {
+			ips = append(ips, a.IP)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("smtp host did not resolve")
+	}
+	dialer := &net.Dialer{Timeout: timeout}
+	var lastErr error
+	for _, ip := range ips {
+		if netsafe.AlwaysBlockedIP(ip) {
+			lastErr = fmt.Errorf("smtp host is not allowed")
+			continue
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), fmt.Sprint(port)))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 func SendResend(ctx context.Context, apiKey string, msg Message) error {

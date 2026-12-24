@@ -159,6 +159,8 @@ func isSensitiveAPIPath(path string) bool {
 		strings.Contains(p, "/s3-storages"),
 		strings.Contains(p, "/docker-registries"),
 		strings.Contains(p, "/install-url"),
+		strings.Contains(p, "/logs"), // app/db/service/deployment/proxy/sentinel logs routinely carry secrets
+		strings.Contains(p, "/terminal"),
 		strings.HasSuffix(p, "/manifest"):
 		return true
 	default:

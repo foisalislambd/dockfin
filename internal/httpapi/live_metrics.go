@@ -18,8 +18,8 @@ import (
 const liveMetricsTTL = 28 * time.Second
 
 var (
-	liveFreshMu sync.Mutex
-	liveFreshAt = map[uuid.UUID]time.Time{}
+	liveFreshMu  sync.Mutex
+	liveFreshAt  = map[uuid.UUID]time.Time{}
 	liveSampleMu sync.Mutex
 	liveSampling = map[uuid.UUID]bool{}
 )

@@ -55,7 +55,7 @@ export function MoveResourcePanel({
               ? 'databases'
               : 'services'
         window.location.assign(
-          `/projects/${resolvedProjectId}/environments/${target}/${segment}/${resourceId}`,
+          `/projects/${encodeURIComponent(resolvedProjectId)}/environments/${encodeURIComponent(target)}/${segment}/${encodeURIComponent(resourceId)}`,
         )
       }
     },

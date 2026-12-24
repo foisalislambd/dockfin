@@ -81,6 +81,9 @@ func validateBaseURL(raw string) error {
 	if u.User != nil {
 		return fmt.Errorf("DOCKFIN_URL must not contain credentials")
 	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("DOCKFIN_URL must not contain a query string or fragment")
+	}
 	if u.Scheme == "https" {
 		return nil
 	}

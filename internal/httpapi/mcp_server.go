@@ -80,7 +80,11 @@ func (a *API) mcpOriginAllowed(r *http.Request, st *store.InstanceSettings) bool
 		return true
 	}
 	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
+	// An Origin header is exactly scheme://host[:port]. Anything else
+	// (userinfo, path, query, fragment, other schemes) is not a browser
+	// origin and must not be matched on host alone.
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		(u.Path != "" && u.Path != "/") || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
 	if strings.EqualFold(u.Host, r.Host) {
@@ -167,6 +171,59 @@ func mcpStripAdmin(scopes []string, instanceAdmin bool) []string {
 	return out
 }
 
+// mcpStripDestructive removes destructive unless team owner/admin or
+// instance admin right now (kept for authz tests; production paths use
+// the stricter mcpCapScopesForRole).
+func mcpStripDestructive(scopes []string, role string, instanceAdmin bool) []string {
+	if instanceAdmin || role == "owner" || role == "admin" {
+		return scopes
+	}
+	out := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		if s != string(scopeDestructive) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// mcpCapScopesForRole re-checks granted scopes against the caller's
+// CURRENT team role on every request. Mint-time checks are not enough:
+// a team admin who is demoted to member must not keep write/deploy/
+// destructive power through an old MCP token, and a plain member holding
+// a REST "root"/"write" API token (which the REST layer lets members
+// mint, with delete routes still gated by team-admin) must not gain
+// destructive MCP tools through the legacy /api/v1/mcp mapping.
+//   - dedicated MCP token (strict=true): non-admins keep only read,
+//     matching who may mint write/deploy/destructive tokens.
+//   - session / REST API token: non-admins keep read/write/deploy
+//     (what a member session already gets) but never destructive/admin.
+//
+// Instance admins are exempt (admin scope itself is stripped separately
+// when the flag is gone).
+func mcpCapScopesForRole(scopes []string, role string, instanceAdmin, strict bool) []string {
+	if instanceAdmin || role == "owner" || role == "admin" {
+		return scopes
+	}
+	out := make([]string, 0, len(scopes))
+	for _, sc := range scopes {
+		switch mcpScope(sc) {
+		case scopeRead:
+			out = append(out, sc)
+		case scopeWrite, scopeDeploy:
+			if !strict {
+				out = append(out, sc)
+			}
+		}
+	}
+	if len(out) == 0 && len(scopes) > 0 {
+		// A demoted admin's write-only token degrades to read instead of
+		// becoming a confusing always-401 credential.
+		out = append(out, string(scopeRead))
+	}
+	return out
+}
+
 // mcpInstanceAdmin is the strict flag check (users.is_instance_admin).
 // The legacy zero-admin heuristic in isInstanceAdmin deliberately does not
 // grant MCP admin scope.
@@ -192,9 +249,9 @@ func (a *API) mcpBackendForAPIRequest(r *http.Request) *mcpBackend {
 	}
 	if sess := currentSession(r); sess != nil && sess.ID == uuid.Nil {
 		abilities, _ := r.Context().Value(ctxAPIAbilities).([]string)
-		b.scopes = mcpStripAdmin(mcpScopesForAbilities(abilities), instanceAdmin)
+		b.scopes = mcpCapScopesForRole(mcpStripAdmin(mcpScopesForAbilities(abilities), instanceAdmin), role, instanceAdmin, false)
 	} else {
-		b.scopes = mcpScopesForSession(role, instanceAdmin)
+		b.scopes = mcpCapScopesForRole(mcpScopesForSession(role, instanceAdmin), role, instanceAdmin, false)
 	}
 	return b
 }
@@ -237,7 +294,7 @@ func (a *API) mcpAuthToken(w http.ResponseWriter, r *http.Request) (*mcpBackend,
 		return fail()
 	}
 	instanceAdmin := a.mcpInstanceAdmin(r.Context(), tok.UserID)
-	scopes := mcpStripAdmin(tok.Scopes, instanceAdmin)
+	scopes := mcpCapScopesForRole(mcpStripAdmin(tok.Scopes, instanceAdmin), role, instanceAdmin, true)
 	if len(scopes) == 0 {
 		return fail()
 	}
@@ -349,6 +406,16 @@ func mcpCallableTools(b *mcpBackend) []map[string]any {
 // serveMCP reads one JSON-RPC message or batch and writes the response.
 // Notifications answer 202 with no body.
 func (a *API) serveMCP(w http.ResponseWriter, r *http.Request, backend *mcpBackend) {
+	w.Header().Set("Cache-Control", "no-store")
+	// Reject simple-request content types: with cookie auth on
+	// /api/v1/mcp a cross-site form/fetch must not be able to smuggle a
+	// JSON-RPC body past the Origin check as text/plain.
+	if ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))); ct != "" &&
+		!strings.HasPrefix(ct, "application/json") &&
+		!strings.HasSuffix(strings.Split(ct, ";")[0], "+json") {
+		writeError(w, http.StatusUnsupportedMediaType, "content-type must be application/json")
+		return
+	}
 	defer r.Body.Close()
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, mcpMaxBodyBytes))
 	if err != nil {
@@ -430,11 +497,34 @@ func (a *API) mcpDispatch(ctx context.Context, b *mcpBackend, req mcp.Request, m
 		// A request without an id is a notification by definition.
 		return nil
 	}
+	// Fail closed on a backend with no authenticated identity: several
+	// ACL helpers treat a nil user as unrestricted for internal callers,
+	// so a nil-user backend must never reach a tool handler.
+	if b == nil || b.userID == uuid.Nil || b.teamID == uuid.Nil {
+		return &mcp.Response{JSONRPC: "2.0", ID: req.ID, Error: &mcp.RPCError{Code: mcp.CodeInternal, Message: "unauthenticated"}}
+	}
+	if len(req.Method) > 128 {
+		return &mcp.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &mcp.RPCError{Code: mcp.CodeInvalidRequest, Message: "invalid method"}}
+	}
+	// JSON-RPC ids are string, number or null — never object/array/bool.
+	if id := strings.TrimSpace(string(req.ID)); id != "null" && !strings.HasPrefix(id, "\"") {
+		var num json.Number
+		if err := json.Unmarshal(req.ID, &num); err != nil {
+			return &mcp.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &mcp.RPCError{Code: mcp.CodeInvalidRequest, Message: "invalid id"}}
+		}
+	}
 	reply := func(result any, rpcErr *mcp.RPCError) *mcp.Response {
 		return &mcp.Response{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rpcErr}
 	}
 	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
 		return reply(nil, &mcp.RPCError{Code: mcp.CodeInvalidRequest, Message: "jsonrpc must be 2.0"})
+	}
+	if req.Method != "tools/call" {
+		// initialize/ping/tools/list are cheap but not free (tools/list
+		// builds the catalog); bound them per credential too.
+		if ok, _ := a.requestLimiter().allow(b.mcpRateKey()+":meta", mcpRatePerMinute, time.Minute); !ok {
+			return reply(nil, &mcp.RPCError{Code: mcp.CodeInternal, Message: "rate limit exceeded"})
+		}
 	}
 	switch req.Method {
 	case "initialize":
@@ -470,7 +560,7 @@ func (a *API) mcpDispatch(ctx context.Context, b *mcpBackend, req mcp.Request, m
 		}
 		return reply(a.mcpCallTool(ctx, b, strings.TrimSpace(params.Name), args, meta), nil)
 	default:
-		return reply(nil, &mcp.RPCError{Code: mcp.CodeMethodNotFound, Message: "unknown method " + req.Method})
+		return reply(nil, &mcp.RPCError{Code: mcp.CodeMethodNotFound, Message: "unknown method"})
 	}
 }
 
@@ -478,6 +568,9 @@ func (a *API) mcpDispatch(ctx context.Context, b *mcpBackend, req mcp.Request, m
 // destructive confirm, handler (panic-safe), audit. Tool failures are
 // isError results, per MCP, so the agent can read and react.
 func (a *API) mcpCallTool(ctx context.Context, b *mcpBackend, name string, args map[string]any, meta mcpAuditMeta) (result map[string]any) {
+	if len(name) > 128 {
+		name = name[:128]
+	}
 	tool, known := mcpFindTool(name)
 	outcome := "error"
 	status := http.StatusInternalServerError
@@ -518,6 +611,14 @@ func (a *API) mcpCallTool(ctx context.Context, b *mcpBackend, name string, args 
 	if err != nil {
 		outcome, status = "error", http.StatusInternalServerError
 		return mcpToolError("internal error: encode result")
+	}
+	// Bound the response: the payload is sent twice (text +
+	// structuredContent), so an unbounded handler result is an easy
+	// memory/bandwidth amplifier for a read token.
+	const mcpMaxResultBytes = 256 << 10
+	if len(payload) > mcpMaxResultBytes {
+		outcome, status = "error", http.StatusInternalServerError
+		return mcpToolError("tool result too large; narrow the request (limit/tail)")
 	}
 	outcome, status = "success", http.StatusOK
 	structured, ok := value.(map[string]any)
@@ -585,6 +686,19 @@ func mcpAuditResourceID(args map[string]any) string {
 	return ""
 }
 
+func mcpAuditSafe(s string, max int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	if len(s) > max {
+		s = s[:max]
+	}
+	return s
+}
+
 // mcpAudit records every tools/call. Summary carries tool, required scope,
 // granted scopes and outcome only — never argument values except the
 // UUID resource id.
@@ -593,8 +707,12 @@ func (a *API) mcpAudit(ctx context.Context, b *mcpBackend, name string, tool mcp
 		return
 	}
 	uid := b.userID
+	// The tool name is attacker-controlled for unknown tools: keep only
+	// a short, control-character-free form in the audit row so a call
+	// cannot bloat the log or forge summary fields.
+	safeName := mcpAuditSafe(name, 128)
 	summary := fmt.Sprintf("mcp tool %s scope=%s scopes=%s result=%s",
-		name, string(tool.Scope), strings.Join(b.scopes, ","), outcome)
+		safeName, string(tool.Scope), strings.Join(b.scopes, ","), outcome)
 	if b.tokenID != uuid.Nil {
 		summary += " token=" + b.tokenID.String()
 	}
@@ -606,20 +724,36 @@ func (a *API) mcpAudit(ctx context.Context, b *mcpBackend, name string, tool mcp
 		ActorEmail:   b.userEmail,
 		Method:       http.MethodPost,
 		Path:         meta.path,
-		Action:       name,
+		Action:       safeName,
 		Category:     "mcp",
 		Summary:      summary,
 		ResourceType: tool.Group,
 		ResourceID:   mcpAuditResourceID(args),
 		StatusCode:   status,
 		IP:           meta.ip,
-		UserAgent:    meta.userAgent,
+		UserAgent:    mcpAuditSafe(meta.userAgent, 256),
 	})
 }
 
 // --- token CRUD + catalog + activity (session only, wired in api.go) -------
 
 func (a *API) handleListMCPTokens(w http.ResponseWriter, r *http.Request) {
+	// ?scope=team (team admins only) lists every token on the team so a
+	// leaked token can be found and revoked even if its owner is away.
+	// Metadata only — hashes never serialise.
+	if r.URL.Query().Get("scope") == "team" {
+		if !isTeamAdmin(r) {
+			writeError(w, http.StatusForbidden, "admin or owner role required")
+			return
+		}
+		list, err := a.Store.ListMCPTokensForTeam(r.Context(), currentTeamID(r))
+		if err != nil {
+			mapStoreErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tokens": list, "mcp_tokens": list})
+		return
+	}
 	list, err := a.Store.ListMCPTokens(r.Context(), currentTeamID(r), currentUser(r).ID)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -662,7 +796,7 @@ func (a *API) handleCreateMCPToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(body.Name)
-	if name == "" || len(name) > 120 {
+	if name == "" || len(name) > 120 || strings.ContainsAny(name, "\r\n\x00") {
 		writeError(w, http.StatusBadRequest, "name required (max 120 characters)")
 		return
 	}
@@ -701,7 +835,8 @@ func (a *API) handleCreateMCPToken(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	// Plaintext is returned exactly once, here.
+	// Plaintext is returned exactly once, here; never cache it.
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusCreated, map[string]any{"token": tok, "plaintext": plain, "mcp_token": tok})
 }
 
@@ -773,19 +908,30 @@ func (a *API) handleMCPActivity(w http.ResponseWriter, r *http.Request) {
 	admin := isTeamAdmin(r)
 	me := currentUser(r).ID
 	activity := make([]map[string]any, 0, len(page.Logs))
+	// audit_logs must be filtered exactly like activity: returning the raw
+	// page leaked every team member's MCP rows (IP, user agent, summaries)
+	// to any member, and total disclosed the unfiltered count.
+	logs := make([]store.AuditLog, 0, len(page.Logs))
 	for _, row := range page.Logs {
 		if !admin && (row.UserID == nil || *row.UserID != me) {
 			continue
 		}
+		logs = append(logs, row)
 		activity = append(activity, map[string]any{
 			"id": row.ID, "created_at": row.CreatedAt, "tool": row.Action,
 			"success": row.StatusCode < 400, "resource_id": row.ResourceID,
 			"user_name": row.ActorEmail,
 		})
 	}
+	// Never return the raw audit rows here: they carry every team
+	// member's IP, user agent and summary, and the member filter above
+	// must apply to everything in the response, not just "activity".
+	total := len(activity)
+	if admin {
+		total = int(page.Total)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"activity":   activity,
-		"audit_logs": page.Logs,
-		"total":      page.Total,
+		"activity": activity,
+		"total":    total,
 	})
 }

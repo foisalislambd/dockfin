@@ -54,12 +54,13 @@ func TestDetectPostgresContainerPrefersRunning(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	got, err := DetectPostgresContainer("definitely-not-a-real-container-xyz")
-	if err != nil {
-		t.Fatal(err)
+	// A configured-but-not-running container must fail closed, never
+	// fall through to some other (possibly tenant) postgres container.
+	if _, err := DetectPostgresContainer("definitely-not-a-real-container-xyz"); err == nil {
+		t.Fatal("expected error for non-running configured container")
 	}
-	out, err := DetectPostgresContainer(got)
-	if err != nil || out != got {
-		t.Fatalf("fallback not running: got=%q running=%q err=%v", got, running, err)
+	out, err := DetectPostgresContainer(running)
+	if err != nil || out != running {
+		t.Fatalf("preferred running container: got=%q running=%q err=%v", out, running, err)
 	}
 }

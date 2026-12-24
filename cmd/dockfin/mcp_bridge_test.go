@@ -60,4 +60,31 @@ func TestMCPBridgeRequiresToken(t *testing.T) {
 	if err := runMCPBridge(); err == nil || !strings.Contains(err.Error(), "DOCKFIN_MCP_URL") {
 		t.Fatalf("%v", err)
 	}
+	t.Setenv("DOCKFIN_MCP_URL", "https://user:pass@panel.example.com/mcp")
+	if err := runMCPBridge(); err == nil || !strings.Contains(err.Error(), "credentials") {
+		t.Fatalf("userinfo URL accepted: %v", err)
+	}
+	if !isLoopbackHost("127.0.0.1") || !isLoopbackHost("localhost") || isLoopbackHost("203.0.113.9") {
+		t.Fatal("isLoopbackHost wrong")
+	}
+}
+
+func TestMCPBridgeRejectsPlaintextRemoteAndWrongToken(t *testing.T) {
+	t.Setenv("DOCKFIN_MCP_TOKEN", "dfmcp_x")
+	t.Setenv("DOCKFIN_MCP_URL", "http://panel.example.com/mcp")
+	if err := runMCPBridge(); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("plaintext remote URL must be rejected: %v", err)
+	}
+	t.Setenv("DOCKFIN_MCP_URL", "https://user:pass@panel.example.com/mcp")
+	if err := runMCPBridge(); err == nil || !strings.Contains(err.Error(), "DOCKFIN_MCP_URL") {
+		t.Fatalf("userinfo URL must be rejected: %v", err)
+	}
+	t.Setenv("DOCKFIN_MCP_TOKEN", "dfin_resttoken")
+	t.Setenv("DOCKFIN_MCP_URL", "https://panel.example.com/mcp")
+	if err := runMCPBridge(); err == nil || !strings.Contains(err.Error(), "dfmcp_") {
+		t.Fatalf("REST token must be rejected: %v", err)
+	}
+	if !isLoopbackHost("127.0.0.1") || !isLoopbackHost("localhost") || isLoopbackHost("panel.example.com") {
+		t.Fatal("isLoopbackHost")
+	}
 }

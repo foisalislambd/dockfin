@@ -63,6 +63,7 @@ import { useLogStream } from '../lib/useLogStream'
 import { Btn } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
 import { downloadText } from '../lib/download'
+import { MaskedSecret } from '../components/SecretValue'
 
 /** URL buckets. Configuration sections live in ?side=; the rest are ?tab=. */
 const TOP_TABS = [
@@ -1075,8 +1076,8 @@ export function ApplicationDetailPage() {
   const httpsRedirectApplies = domainsWantAutoHttps(a.fqdn || '')
   const webhookUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}/api/v1/webhooks/git/${appId}`
-      : `/api/v1/webhooks/git/${appId}`
+      ? `${window.location.origin}/api/v1/webhooks/git/${encodeURIComponent(appId)}`
+      : `/api/v1/webhooks/git/${encodeURIComponent(appId)}`
 
   const openDeployment = (deploymentId: string) => {
     if (nested && projectId && envId) {
@@ -2944,7 +2945,7 @@ export function ApplicationDetailPage() {
                       <p className="text-xs font-medium text-amber-800 dark:text-amber-200">
                         Copy now — shown once
                       </p>
-                      <code className="mt-1 block break-all font-mono text-sm">{webhookSecret}</code>
+                      <MaskedSecret value={webhookSecret} label="webhook secret" className="mt-1 w-full" />
                       <Btn type="button" onClick={() => setWebhookSecret(null)}>
                         Hide secret
                       </Btn>
@@ -3737,7 +3738,7 @@ function LiveContainerLogs({
   const tail = Math.min(Math.max(lineLimit || 200, 50), 5000)
   const streamUrl =
     name && (!isCompose || Boolean(container))
-      ? `/api/v1/applications/${appId}/logs/stream?${new URLSearchParams({ tail: String(tail), container: name })}`
+      ? `/api/v1/applications/${encodeURIComponent(appId)}/logs/stream?${new URLSearchParams({ tail: String(tail), container: name })}`
       : null
   const { lines, status, error, reconnect } = useLogStream(streamUrl)
 

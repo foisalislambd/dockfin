@@ -221,12 +221,20 @@ func (r *Runner) runAutoUpdate(ctx context.Context, minute time.Time) {
 		return
 	}
 	image := updateImageRef(st.DockerRegistryURL, st.UpdateChannel)
-	// Claim the minute before the (slow) pull so a later tick cannot double-run.
-	if err := r.Store.SetAutoUpdateStatus(ctx, "running", "updating to "+image); err != nil {
+	// CAS + atomic minute claim: manual update racing this tick, or another replica, must not both start.
+	if !autoUpdateInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	claimed, err := r.Store.ClaimAutoUpdateMinute(ctx, minute, "updating to "+image)
+	if err != nil {
+		autoUpdateInFlight.Store(false)
 		r.Logger.Error("auto-update claim", "err", err)
 		return
 	}
-	autoUpdateInFlight.Store(true)
+	if !claimed {
+		autoUpdateInFlight.Store(false)
+		return
+	}
 	go func() {
 		defer autoUpdateInFlight.Store(false)
 		defer func() {

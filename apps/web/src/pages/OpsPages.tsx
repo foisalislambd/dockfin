@@ -266,7 +266,7 @@ export function SharedVariablesPage({
                   <tr key={v.id}>
                     <td className="font-mono text-xs text-gray-900 dark:text-gray-100">{v.key}</td>
                     <td>
-                      <EnvSecretCell envKey={v.key} value={v.value} hasValue={v.has_value} onReveal={() => api.sharedEnvVarValue(v.id).then((r) => r.value)} />
+                      <EnvSecretCell identityKey={v.id} envKey={v.key} value={v.value} hasValue={v.has_value} onReveal={() => api.sharedEnvVarValue(v.id).then((r) => r.value)} />
                     </td>
                   </tr>
                 ))}

@@ -83,9 +83,29 @@ type Runner func(ctx context.Context, dir string, args ...string) (string, error
 func defaultRunner(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	// Cap retained output: a chatty pull must not OOM the helper.
+	buf := &tailBuffer{max: 256 << 10}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+	err := cmd.Run()
+	return buf.String(), err
 }
+
+// tailBuffer keeps only the last max bytes written.
+type tailBuffer struct {
+	max int
+	buf []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.buf = append([]byte{}, t.buf[len(t.buf)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string { return string(t.buf) }
 
 var tagPattern = regexp.MustCompile(`^(?:latest|next|nightly|v?\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?)$`)
 
@@ -371,14 +391,27 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// the recreate goroutine; every other path unlocks before returning.
 	image := req.Image
 
-	if err := s.rewriteCompose(image); err != nil {
+	prevCompose, err := s.rewriteCompose(image)
+	if err != nil {
 		s.fail(w, image, "", err)
 		return
+	}
+	// Until the pull succeeds the compose file must not keep pointing
+	// at the new image: a host reboot / manual `compose up` after a
+	// failed pull would try to start an unavailable or broken image
+	// and the panel would not come back. Restore on every fail path.
+	restoreCompose := func() {
+		if prevCompose != nil {
+			if rerr := writeFileAtomic(filepath.Join(s.dir, ComposeFileName), prevCompose, 0o644); rerr != nil {
+				s.logger.Error("updater restore compose failed", "err", rerr)
+			}
+		}
 	}
 	// Persist before pulling: if the status file is unwritable the update
 	// record would be lost when the stack recreates, so fail visibly now
 	// instead of recreating with no trace.
 	if err := s.persist(Status{Status: StatusPulling, Image: image}); err != nil {
+		restoreCompose()
 		s.fail(w, image, "", err)
 		return
 	}
@@ -389,6 +422,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	out, err := s.runner(pullCtx, s.dir, "compose", "pull")
 	cancel()
 	if err != nil {
+		restoreCompose()
 		s.fail(w, image, out, fmt.Errorf("docker compose pull: %w", err))
 		return
 	}
@@ -396,6 +430,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// recreates the panel and this helper, so this record (plus the 202)
 	// is what the restarted panel reconciles from.
 	if err := s.persist(Status{Status: StatusRecreating, Image: image, Log: out}); err != nil {
+		restoreCompose()
 		s.fail(w, image, out, err)
 		return
 	}
@@ -454,21 +489,26 @@ func (s *Server) recreate(image, pullLog string) {
 }
 
 // rewriteCompose points the compose file's dockfin image lines at image.
-// No change (already on that image) leaves the file untouched.
-func (s *Server) rewriteCompose(image string) error {
+// No change (already on that image) leaves the file untouched. Returns
+// the previous content (nil when unchanged) so the caller can roll back
+// if the pull fails.
+func (s *Server) rewriteCompose(image string) ([]byte, error) {
 	path := filepath.Join(s.dir, ComposeFileName)
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", ComposeFileName, err)
+		return nil, fmt.Errorf("read %s: %w", ComposeFileName, err)
 	}
 	if !composeHasDockfinImage(string(content)) {
-		return fmt.Errorf("no dockfin image line found in %s — refusing to update", ComposeFileName)
+		return nil, fmt.Errorf("no dockfin image line found in %s — refusing to update", ComposeFileName)
 	}
 	next, changed := RewriteComposeImage(string(content), image)
 	if !changed {
-		return nil
+		return nil, nil
 	}
-	return writeFileAtomic(path, []byte(next), 0o644)
+	if err := writeFileAtomic(path, []byte(next), 0o644); err != nil {
+		return nil, err
+	}
+	return content, nil
 }
 
 // writeFileAtomic writes via a temp file in the same directory + rename,

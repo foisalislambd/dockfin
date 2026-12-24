@@ -22,7 +22,7 @@ type containerResource struct {
 // reservedContainer names are the control plane and edge, not a user's workload.
 func reservedContainer(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "dockfin", "dockfin-proxy", "dockfin-sentinel", "dockfin-maintenance", "dockfin-cloudflared", "dockfin-db", "dockfin-buildkit":
+	case "dockfin", "dockfin-proxy", "dockfin-sentinel", "dockfin-maintenance", "dockfin-cloudflared", "dockfin-db", "dockfin-buildkit", "dockfin-updater", "dockfin-dockfin", "dockfin-postgres", "dockfin-redis":
 		return true
 	default:
 		return false
@@ -131,7 +131,10 @@ func aliasCollidesWithManagedName(name string) bool {
 	if _, err := uuid.Parse(rest); err == nil {
 		return true
 	}
-	if strings.HasPrefix(rest, "db-") || strings.HasPrefix(rest, "svc-") {
+	if strings.HasPrefix(rest, "db-") || strings.HasPrefix(rest, "svc-") || strings.HasPrefix(rest, "env-") || strings.HasPrefix(rest, "bk-") {
+		return true
+	}
+	if rest == "dockfin" || rest == "updater" || rest == "postgres" || rest == "redis" || rest == "sentinel" || rest == "cloudflared" {
 		return true
 	}
 	if len(rest) >= 9 && rest[8] == '-' {

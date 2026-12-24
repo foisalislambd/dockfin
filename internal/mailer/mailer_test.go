@@ -267,3 +267,16 @@ func TestSendSMTPRejectsHeaderInjection(t *testing.T) {
 		t.Fatal("accepted unknown encryption (would silently send plaintext)")
 	}
 }
+
+func TestSendSMTPRejectsMetadataHosts(t *testing.T) {
+	msg := Message{From: "a@b.c", To: []string{"d@e.f"}, Subject: "s", Body: "b"}
+	for _, host := range []string{
+		"169.254.169.254", "metadata.google.internal", "metadata",
+		"2852039166", "0xa9fea9fe", "169.254.43518", "fe80::1", "0.0.0.0",
+	} {
+		err := SendSMTP(context.Background(), SMTPConfig{Host: host, Port: 25, TimeoutSec: 2}, msg)
+		if err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Fatalf("host %s: expected not-allowed, got %v", host, err)
+		}
+	}
+}

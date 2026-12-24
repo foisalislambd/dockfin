@@ -22,8 +22,14 @@ function httpErrorMessage(status: number, body: string): string {
   }
 }
 
+const MAX_SSE_BUFFER = 262144
+
 function consumeSse(buffer: string, onEvent: (event: string, data: string) => void): string {
   let rest = buffer.replace(/\r\n/g, '\n')
+  // A stream that never sends an event separator must not grow without bound.
+  if (rest.length > MAX_SSE_BUFFER && !rest.includes('\n\n')) {
+    rest = rest.slice(-MAX_SSE_BUFFER)
+  }
   for (;;) {
     const split = rest.indexOf('\n\n')
     if (split < 0) return rest

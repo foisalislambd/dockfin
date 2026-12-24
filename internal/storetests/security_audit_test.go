@@ -327,7 +327,26 @@ func TestInstanceAdminAndDomainClaims(t *testing.T) {
 		t.Fatalf("revoking last instance admin: %v", err)
 	}
 
-	appID, rivalID := uuid.New(), uuid.New()
+	// Claims require a real, live resource owned by the claiming team.
+	appID := w.app(t, "claimed", "dockerfile").ID
+	_, rivalEnv, err := st.CreateProject(ctx, otherTeamRow.ID, "rival", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rival, err := st.CreateApplication(ctx, &store.Application{
+		TeamID: otherTeamRow.ID, EnvironmentID: rivalEnv.ID, Name: "rival", BuildPack: "dockerfile",
+		Dockerfile: "FROM nginx:alpine\n", GitBranch: "main", PortsExposes: "80", BaseDirectory: "/",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rivalID := rival.ID
+	if err := st.ClaimDomains(ctx, otherTeamRow.ID, "application", appID, []string{"stolen.example.com"}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("foreign team claimed for another team's app: %v", err)
+	}
+	if err := st.ClaimDomains(ctx, w.team.ID, "application", uuid.New(), []string{"ghost.example.com"}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("claim for nonexistent app accepted: %v", err)
+	}
 	if err := st.ClaimDomains(ctx, w.team.ID, "application", appID, []string{"App.Example.com"}); err != nil {
 		t.Fatal(err)
 	}

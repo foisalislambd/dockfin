@@ -42,11 +42,17 @@ type ServerOpsSettings struct {
 // they are re-encrypted on the next SetServerOpsSettings.
 const storedSecretPrefix = "enc:v1:"
 
-func (s *Store) encryptStoredSecret(plain string) (string, error) {
+// serverSecretAAD binds a server_settings secret to its server + column,
+// so a ciphertext cannot be swapped between servers or fields.
+func serverSecretAAD(serverID uuid.UUID, field string) string {
+	return "server-secret:" + serverID.String() + ":" + field
+}
+
+func (s *Store) encryptStoredSecret(serverID uuid.UUID, field, plain string) (string, error) {
 	if plain == "" {
 		return "", nil
 	}
-	enc, err := s.encryptString(plain)
+	enc, err := s.encryptStringAAD(plain, serverSecretAAD(serverID, field))
 	if err != nil {
 		return "", err
 	}
@@ -62,6 +68,16 @@ func (s *Store) DecryptStoredServerToken(stored string) (string, error) {
 		return stored, nil
 	}
 	return s.decryptString(strings.TrimPrefix(stored, storedSecretPrefix))
+}
+
+// DecryptStoredServerSecret is DecryptStoredServerToken bound to the
+// server + column the value was read from. Pre-AAD rows still open via
+// the transitional empty-AAD fallback in decryptStringAAD.
+func (s *Store) DecryptStoredServerSecret(serverID uuid.UUID, field, stored string) (string, error) {
+	if !strings.HasPrefix(stored, storedSecretPrefix) {
+		return stored, nil
+	}
+	return s.decryptStringAAD(strings.TrimPrefix(stored, storedSecretPrefix), serverSecretAAD(serverID, field))
 }
 
 type DockerCleanupExecution struct {
@@ -136,12 +152,19 @@ func (s *Store) GetServerOpsSettings(ctx context.Context, teamID, serverID uuid.
 	if err != nil {
 		return nil, err
 	}
-	for _, field := range []*string{&out.SentinelToken, &out.CloudflareTunnelToken, &out.LogDrainConfig} {
-		plain, err := s.DecryptStoredServerToken(*field)
+	for _, field := range []struct {
+		name string
+		dst  *string
+	}{
+		{"sentinel_token", &out.SentinelToken},
+		{"cloudflare_tunnel_token", &out.CloudflareTunnelToken},
+		{"log_drain_config", &out.LogDrainConfig},
+	} {
+		plain, err := s.DecryptStoredServerSecret(serverID, field.name, *field.dst)
 		if err != nil {
 			return nil, err
 		}
-		*field = plain
+		*field.dst = plain
 	}
 	_ = json.Unmarshal(acl, &out.TerminalACLUserIDs)
 	if out.TerminalACLUserIDs == nil {
@@ -235,15 +258,15 @@ func (s *Store) SetServerOpsSettings(ctx context.Context, teamID, serverID uuid.
 		}
 		acl, _ = json.Marshal(allowed)
 	}
-	sentinelEnc, err := s.encryptStoredSecret(in.SentinelToken)
+	sentinelEnc, err := s.encryptStoredSecret(serverID, "sentinel_token", in.SentinelToken)
 	if err != nil {
 		return err
 	}
-	cloudflareEnc, err := s.encryptStoredSecret(in.CloudflareTunnelToken)
+	cloudflareEnc, err := s.encryptStoredSecret(serverID, "cloudflare_tunnel_token", in.CloudflareTunnelToken)
 	if err != nil {
 		return err
 	}
-	logDrainEnc, err := s.encryptStoredSecret(in.LogDrainConfig)
+	logDrainEnc, err := s.encryptStoredSecret(serverID, "log_drain_config", in.LogDrainConfig)
 	if err != nil {
 		return err
 	}

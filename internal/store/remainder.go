@@ -204,11 +204,11 @@ func (s *Store) ProjectIDForResource(ctx context.Context, teamID uuid.UUID, kind
 		}
 		return projectID, err == nil, err
 	case "application":
-		q = `SELECT e.project_id FROM applications a JOIN environments e ON e.id=a.environment_id AND e.team_id=a.team_id WHERE a.team_id=$1 AND a.id=$2`
+		q = `SELECT e.project_id FROM applications a JOIN environments e ON e.id=a.environment_id AND e.team_id=a.team_id WHERE a.team_id=$1 AND a.id=$2 AND a.deleted_at IS NULL`
 	case "service":
 		q = `SELECT e.project_id FROM services sv JOIN environments e ON e.id=sv.environment_id AND e.team_id=sv.team_id WHERE sv.team_id=$1 AND sv.id=$2 AND sv.deleted_at IS NULL`
 	case "database":
-		q = `SELECT e.project_id FROM databases d JOIN environments e ON e.id=d.environment_id AND e.team_id=d.team_id WHERE d.team_id=$1 AND d.id=$2`
+		q = `SELECT e.project_id FROM databases d JOIN environments e ON e.id=d.environment_id AND e.team_id=d.team_id WHERE d.team_id=$1 AND d.id=$2 AND d.deleted_at IS NULL`
 	case "environment":
 		q = `SELECT project_id FROM environments WHERE team_id=$1 AND id=$2`
 	case "deployment":

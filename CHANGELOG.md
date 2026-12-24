@@ -8,6 +8,22 @@ Versioning: `X.Y.Z` in [VERSION.md](VERSION.md).
 A push to `main` creates a GitHub Release and Docker tags only when that version is higher than the latest `vX.Y.Z` tag.
 The same version, or a lower one, does not create a release. Git tag, GitHub Release, and Docker image tags share that `X.Y.Z`.
 
+## [2.6.1] - 2026-12-24
+
+### Security
+
+- **Deep audit round (MCP, auth, deploy, store, services, dashboard,
+  installer).** Fixed member-to-destructive MCP privilege escalation and
+  demoted-admin token scopes, MCP activity audit leak, password reset not
+  revoking MCP tokens, CSRF origin checks, step-up for secret export/reveal,
+  custom docker-option and destination-network escapes, compose host-file
+  reads (`env_file`/`label_file`/config/secret `file:`), secrets in process
+  argv, GitHub installation-token host leak, prepared compose secrets in
+  list/get responses, known default credentials in templates, instance
+  backup/restore wrong-container and tar symlink escapes, scheduler/job
+  double-run races, dashboard cross-identity cache leak, and installer
+  self-update permissions. See SECURITY_AUDIT.md.
+
 ## [2.6.0] - 2026-12-24
 
 ### Added

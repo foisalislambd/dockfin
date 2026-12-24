@@ -122,9 +122,13 @@ func (q *Queue) reclaim(ctx context.Context) {
 		return
 	}
 	for _, row := range rows {
-		// Stale in_progress from a crashed process → re-queue
+		// Stale in_progress from a crashed process → re-queue. Fresh
+		// in_progress rows may belong to another replica; leave them.
 		if row.Status == "in_progress" {
-			_ = q.markStatus(ctx, row.ID, "queued", "reclaimed after restart")
+			reclaimed, err := q.Store.ReclaimStaleDeployment(ctx, row.ID)
+			if err != nil || !reclaimed {
+				continue
+			}
 		}
 		job := DeployJob{DeploymentID: row.ID, TeamID: row.TeamID}
 		if err := q.enqueue(job, false); err != nil {

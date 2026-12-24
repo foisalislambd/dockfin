@@ -85,12 +85,15 @@ func NormalizeDomainHost(raw string) string {
 	if h == "" || strings.ContainsAny(h, " \t\r\n_") || strings.HasPrefix(h, ".") || strings.Contains(h, "..") {
 		return ""
 	}
+	if len(strings.TrimPrefix(h, "*.")) > 253 {
+		return ""
+	}
 	labels := strings.Split(strings.TrimPrefix(h, "*."), ".")
 	if len(labels) < 2 {
 		return ""
 	}
 	for _, l := range labels {
-		if l == "" || strings.HasPrefix(l, "-") || strings.HasSuffix(l, "-") {
+		if l == "" || len(l) > 63 || strings.HasPrefix(l, "-") || strings.HasSuffix(l, "-") {
 			return ""
 		}
 		for _, r := range l {
@@ -128,6 +131,13 @@ func (s *Store) ClaimDomains(ctx context.Context, teamID uuid.UUID, resourceType
 	}
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(727003)`); err != nil {
+		return err
+	}
+	// The claiming resource must exist, belong to teamID, and not be a
+	// delete tombstone. Without this a buggy/future caller could delete
+	// another team's claims (the DELETE below is keyed only by resource)
+	// or resurrect claims for a deleted resource.
+	if err := verifyClaimResource(ctx, tx, teamID, resourceType, resourceID); err != nil {
 		return err
 	}
 	for _, h := range normalized {
@@ -186,4 +196,30 @@ func (s *Store) ClaimFQDN(ctx context.Context, teamID uuid.UUID, resourceType st
 		}
 	}
 	return s.ClaimDomains(ctx, teamID, resourceType, resourceID, hosts)
+}
+
+// verifyClaimResource checks the domain-claim owner row exists for teamID
+// and is not tombstoned. service_domain rows have no deleted_at; their
+// parent service must also be live.
+func verifyClaimResource(ctx context.Context, tx pgx.Tx, teamID uuid.UUID, resourceType string, resourceID uuid.UUID) error {
+	var q string
+	switch resourceType {
+	case "application":
+		q = `SELECT 1 FROM applications WHERE id=$1 AND team_id=$2 AND deleted_at IS NULL`
+	case "service":
+		q = `SELECT 1 FROM services WHERE id=$1 AND team_id=$2 AND deleted_at IS NULL`
+	case "preview":
+		q = `SELECT 1 FROM application_previews WHERE id=$1 AND team_id=$2 AND deleted_at IS NULL`
+	case "service_domain":
+		q = `SELECT 1 FROM service_domains sd JOIN services sv ON sv.id = sd.service_id
+		     WHERE sd.id=$1 AND sd.team_id=$2 AND sv.team_id=$2 AND sv.deleted_at IS NULL`
+	default:
+		return ErrNotFound
+	}
+	var one int
+	err := tx.QueryRow(ctx, q, resourceID, teamID).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
 }

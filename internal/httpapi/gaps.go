@@ -264,6 +264,9 @@ func (a *API) scanImageForDeployment(ctx context.Context, teamID, serverID uuid.
 }
 
 func (a *API) handleExportBundle(w http.ResponseWriter, r *http.Request) {
+	if !requireStepUpForSession(w, r) {
+		return
+	}
 	if !isTeamAdmin(r) {
 		writeError(w, http.StatusForbidden, "admin or owner role required")
 		return
@@ -289,6 +292,9 @@ func (a *API) handleExportBundle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) handleImportBundle(w http.ResponseWriter, r *http.Request) {
+	if !requireStepUpForSession(w, r) {
+		return
+	}
 	if !isTeamAdmin(r) {
 		writeError(w, http.StatusForbidden, "admin or owner role required")
 		return

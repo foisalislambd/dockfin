@@ -26,7 +26,7 @@ func StartTraefik(client *ssh.Client, image, network, acmeEmail string) error {
 	if !validImageRef(image) {
 		return fmt.Errorf("invalid traefik image %q", image)
 	}
-	if !validDockerNetworkName(network) {
+	if !ValidDestinationNetwork(network) {
 		return fmt.Errorf("invalid docker network %q", network)
 	}
 	if !validACMEEmail(acmeEmail) {
@@ -374,7 +374,17 @@ func isReservedProxyLabel(label string) bool {
 	key, _, _ := strings.Cut(label, "=")
 	key = strings.ToLower(strings.TrimSpace(key))
 	switch {
-	case key == "caddy" || strings.HasPrefix(key, "caddy."):
+	// caddy, caddy.*, and the indexed caddy_0 / caddy_0.reverse_proxy
+	// site groups caddy-docker-proxy also honours.
+	case key == "caddy" || strings.HasPrefix(key, "caddy.") || strings.HasPrefix(key, "caddy_"):
+		return true
+	// Ownership labels other subsystems trust for scoping (logs,
+	// terminal, prune, compose project lookup): a tenant label must
+	// not be able to claim another resource's identity.
+	case strings.HasPrefix(key, "dockfin."), strings.HasPrefix(key, "com.docker.compose."),
+		strings.HasPrefix(key, "coolify."):
+		return true
+	case key == "traefik.docker.network":
 		return true
 	case strings.HasPrefix(key, "traefik.http.routers."):
 		return true
@@ -382,7 +392,7 @@ func isReservedProxyLabel(label string) bool {
 		return true
 	case strings.HasPrefix(key, "traefik.http.middlewares."):
 		return true
-	case strings.HasPrefix(key, "traefik.tcp.routers."), strings.HasPrefix(key, "traefik.udp.routers."):
+	case strings.HasPrefix(key, "traefik.tcp."), strings.HasPrefix(key, "traefik.udp."):
 		return true
 	}
 	return false

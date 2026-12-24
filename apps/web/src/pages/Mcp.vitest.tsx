@@ -30,7 +30,7 @@ vi.mock('../lib/api', () => ({
 }))
 
 vi.mock('../lib/auth', () => ({
-  useAuth: () => ({ isInstanceAdmin }),
+  useAuth: () => ({ isInstanceAdmin, team: { role: 'owner' } }),
 }))
 
 function renderPage() {
@@ -171,7 +171,7 @@ describe('McpPage', () => {
     expect(screen.getByLabelText(/Admin/)).toBeEnabled()
   })
 
-  it('create flow shows the plaintext once with config snippets, then dismiss removes it', async () => {
+  it('create flow masks the plaintext by default, reveals on demand, then dismiss removes it', async () => {
     const user = userEvent.setup()
     renderPage()
     expect(await screen.findByText('claude-code')).toBeInTheDocument()
@@ -185,17 +185,20 @@ describe('McpPage', () => {
       scopes: ['read', 'deploy'],
       expires_days: 30,
     })
-    expect(await screen.findByText('dfmcp_testsecret123')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Reveal MCP token' })).toBeInTheDocument()
+    expect(document.body.textContent).not.toContain('dfmcp_testsecret123')
     // Warning banner + success toast both carry this phrase.
     expect(screen.getAllByText(/will not be shown again/).length).toBeGreaterThan(0)
     expect(
       screen.getByText(
-        `claude mcp add --transport http dockfin ${window.location.origin}/mcp --header "Authorization: Bearer dfmcp_testsecret123"`,
+        `claude mcp add --transport http dockfin ${window.location.origin}/mcp --header "Authorization: Bearer <` + 'redacted>' + '"',
       ),
     ).toBeInTheDocument()
     const json = screen.getByText(/"mcpServers"/)
     expect(json.textContent).toContain(`${window.location.origin}/mcp`)
-    expect(json.textContent).toContain('Bearer dfmcp_testsecret123')
+    expect(json.textContent).toContain('Bearer ' + '<' + 'redacted>')
+    await user.click(screen.getByRole('button', { name: 'Reveal MCP token' }))
+    expect(screen.getByText('dfmcp_testsecret123')).toBeInTheDocument()
 
     const createdSection = screen.getByLabelText('New MCP token')
     await user.click(within(createdSection).getByRole('button', { name: 'Dismiss' }))

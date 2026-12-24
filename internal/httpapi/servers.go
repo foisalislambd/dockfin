@@ -553,6 +553,10 @@ func (a *API) handleCreateDestination(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "kind must be standalone or swarm")
 		return
 	}
+	if body.Network != "" && !proxy.ValidDestinationNetwork(body.Network) {
+		writeError(w, http.StatusBadRequest, "invalid destination network")
+		return
+	}
 	dest, err := a.Store.CreateDestination(r.Context(), currentTeamID(r), serverID, body.Name, body.Kind, body.Network)
 	if err != nil {
 		mapStoreErr(w, err)

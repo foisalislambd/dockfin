@@ -10,7 +10,7 @@ const title = "Dockfin — self-hosted open-source alternative to Heroku and Ver
 const description =
   "Self-hosted, MIT-licensed alternative to Heroku and Vercel. One Docker image deploys apps, databases, and one-click services to your own servers over SSH.";
 const installCommand =
-  "curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.0/scripts/install.sh | sudo bash";
+  "curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.6.1/scripts/install.sh | sudo bash";
 const updateCommand = "cd /data/dockfin && sudo docker compose pull && sudo docker compose up -d";
 
 const jsonLd = {
@@ -55,7 +55,7 @@ const h2 = "text-3xl font-semibold tracking-tight text-balance sm:text-4xl";
         </p>
         <div class="max-w-3xl">
           <Terminal title="ubuntu / debian" command={installCommand} label="Copy install command">
-            <span class="text-white/45">$ </span>curl -fsSL https://raw.githubusercontent.com/<wbr />foisalislambd/<wbr />dockfin/<wbr />v2.6.0/<wbr />scripts/<wbr />install.sh | sudo bash
+            <span class="text-white/45">$ </span>curl -fsSL https://raw.githubusercontent.com/<wbr />foisalislambd/<wbr />dockfin/<wbr />v2.6.1/<wbr />scripts/<wbr />install.sh | sudo bash
           </Terminal>
         </div>
         <div class="mt-6 flex flex-col gap-3 sm:flex-row">
@@ -283,7 +283,7 @@ const h2 = "text-3xl font-semibold tracking-tight text-balance sm:text-4xl";
           <p class="mt-4 max-w-2xl text-lg text-muted">Ubuntu or Debian, a public IP, and one command. The script pulls the image from GitHub Container Registry, installs Docker if you do not have it, and leaves 80 and 443 alone for the proxy.</p>
           <div class="max-w-3xl">
             <Terminal title="install.sh" command={installCommand} label="Copy install command">
-              <span class="text-white/45">$ </span>curl -fsSL https://raw.githubusercontent.com/<wbr />foisalislambd/<wbr />dockfin/<wbr />v2.6.0/<wbr />scripts/<wbr />install.sh | sudo bash
+              <span class="text-white/45">$ </span>curl -fsSL https://raw.githubusercontent.com/<wbr />foisalislambd/<wbr />dockfin/<wbr />v2.6.1/<wbr />scripts/<wbr />install.sh | sudo bash
             </Terminal>
           </div>
           <div class="mt-6 flex flex-col gap-3 sm:flex-row">

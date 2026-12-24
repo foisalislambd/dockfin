@@ -80,13 +80,27 @@ func scanGitSource(scan func(dest ...any) error) (*GitSource, error) {
 // source. Webhook routing looks sources up by app_id alone, so a duplicate
 // (e.g. an attacker registering a victim's app_id with their own key) would
 // misroute or DoS the victim's webhooks.
-func (s *Store) checkAppIDUnique(ctx context.Context, appID string, excludeID uuid.UUID) error {
+// lockAppID serializes app_id registration inside tx. Without it the
+// uniqueness check is check-then-insert: two teams concurrently
+// registering the same GitHub App ID both pass and webhook routing by
+// app_id becomes ambiguous. (A unique index would be stronger but would
+// fail the migration on any pre-existing duplicates.)
+func lockAppID(ctx context.Context, tx pgx.Tx, appID string) error {
+	appID = strings.TrimSpace(appID)
+	if appID == "" || appID == "0" {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "dockfin-git-app:"+appID)
+	return err
+}
+
+func checkAppIDUniqueTx(ctx context.Context, q rowQuerier, appID string, excludeID uuid.UUID) error {
 	appID = strings.TrimSpace(appID)
 	if appID == "" || appID == "0" {
 		return nil
 	}
 	var n int
-	err := s.Pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT COUNT(*) FROM git_sources
 		WHERE app_id=$1 AND is_public=FALSE AND id <> $2
 	`, appID, excludeID).Scan(&n)
@@ -118,11 +132,19 @@ func (s *Store) CreateGitSource(ctx context.Context, teamID uuid.UUID, provider,
 	if customPort < 1 || customPort > 65535 {
 		return nil, errors.New("custom_port out of range")
 	}
-	if err := s.checkAppIDUnique(ctx, appID, uuid.Nil); err != nil {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if err := lockAppID(ctx, tx, appID); err != nil {
+		return nil, err
+	}
+	if err := checkAppIDUniqueTx(ctx, tx, appID, uuid.Nil); err != nil {
 		return nil, err
 	}
 	var id uuid.UUID
-	err := s.Pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		INSERT INTO git_sources (
 			team_id, provider, name, organization, app_id, client_id, client_secret_enc, private_key_enc,
 			webhook_secret_enc, html_url, api_url, custom_user, custom_port
@@ -130,6 +152,9 @@ func (s *Store) CreateGitSource(ctx context.Context, teamID uuid.UUID, provider,
 		RETURNING id
 	`, teamID, provider, name, organization, appID, clientID, clientSecretEnc, privateKeyEnc, webhookSecretEnc, htmlURL, apiURL, customUser, customPort).Scan(&id)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return s.GetGitSource(ctx, teamID, id)
@@ -262,11 +287,19 @@ func (s *Store) UpdateGitSource(ctx context.Context, teamID, id uuid.UUID, in Up
 	if customPort < 1 || customPort > 65535 {
 		return nil, errors.New("custom_port out of range")
 	}
-	if err := s.checkAppIDUnique(ctx, appID, id); err != nil {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if err := lockAppID(ctx, tx, appID); err != nil {
+		return nil, err
+	}
+	if err := checkAppIDUniqueTx(ctx, tx, appID, id); err != nil {
 		return nil, err
 	}
 
-	tag, err := s.Pool.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		UPDATE git_sources SET
 			name=$3, organization=$4, app_id=$5, installation_id=$6, client_id=$7,
 			client_secret_enc=$8, private_key_enc=$9, webhook_secret_enc=$10,
@@ -279,6 +312,9 @@ func (s *Store) UpdateGitSource(ctx context.Context, teamID, id uuid.UUID, in Up
 	}
 	if tag.RowsAffected() == 0 {
 		return nil, ErrNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return s.GetGitSource(ctx, teamID, id)
 }
@@ -321,10 +357,18 @@ func (s *Store) UpdateGitSourceInstallation(ctx context.Context, teamID, id uuid
 }
 
 func (s *Store) ApplyManifestCredentials(ctx context.Context, teamID, id uuid.UUID, appID, slug, clientID, clientSecretEnc, privateKeyEnc, webhookSecretEnc string) error {
-	if err := s.checkAppIDUnique(ctx, appID, id); err != nil {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
 		return err
 	}
-	tag, err := s.Pool.Exec(ctx, `
+	defer tx.Rollback(ctx)
+	if err := lockAppID(ctx, tx, appID); err != nil {
+		return err
+	}
+	if err := checkAppIDUniqueTx(ctx, tx, appID, id); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE git_sources SET
 			app_id=$3, name=COALESCE(NULLIF($4,''), name), client_id=$5,
 			client_secret_enc=$6, private_key_enc=$7, webhook_secret_enc=$8,
@@ -337,7 +381,7 @@ func (s *Store) ApplyManifestCredentials(ctx context.Context, teamID, id uuid.UU
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (s *Store) CountAppsUsingGitSource(ctx context.Context, teamID, id uuid.UUID) (int, error) {

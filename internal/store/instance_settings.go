@@ -431,6 +431,25 @@ func (s *Store) SetAutoUpdateStatus(ctx context.Context, status, message string)
 	return err
 }
 
+// ClaimAutoUpdateMinute atomically claims the auto-update minute:
+// exactly one replica/tick transitions the status to running for a given
+// minute. Returns false when the minute was already claimed.
+func (s *Store) ClaimAutoUpdateMinute(ctx context.Context, minute time.Time, message string) (bool, error) {
+	tag, err := s.Pool.Exec(ctx, `
+		UPDATE instance_settings
+		SET auto_update_last_at = NOW(), auto_update_last_status = 'running',
+		    auto_update_last_message = $2
+		WHERE id = 1
+		  AND (auto_update_last_at IS NULL
+		       OR auto_update_last_at < $1
+		       OR auto_update_last_at >= $1 + INTERVAL '1 minute')
+	`, minute, redactTruncate(message, 4000))
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // AutoUpdateRanThisMinute reports whether an auto-update already started in the given minute.
 func (s *Store) AutoUpdateRanThisMinute(ctx context.Context, minute time.Time) (bool, error) {
 	var last *time.Time

@@ -1,0 +1,78 @@
+
+> web@2.6.1 build
+> tsc -b && vite build
+
+vite v8.4.4 building client environment for production...
+transforming...
+✓ 3748 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                                   2.36 kB │ gzip:     0.69 kB
+dist/assets/codicon-MIjLT6Vj.ttf                154.52 kB
+dist/assets/editor.worker-665jy1n2.js           341.08 kB
+dist/assets/json.worker-CSJbk2vQ.js             469.94 kB
+dist/assets/html.worker-B9jltwAP.js             780.18 kB
+dist/assets/css.worker-EDKYm3Ks.js            1,114.92 kB
+dist/assets/ts.worker-C39tFd8X.js             6,956.76 kB
+dist/assets/xterm-BrP-ENHg.css                    3.93 kB │ gzip:     1.01 kB
+dist/assets/index-Cf6trivO.css                   79.37 kB │ gzip:    14.19 kB
+dist/assets/monaco-O69KHunI.css                 190.74 kB │ gzip:    27.95 kB
+dist/assets/logs-CQ3q4uzt.js                      0.45 kB │ gzip:     0.29 kB
+dist/assets/new-resource-catalog-D3xacdN-.js      0.45 kB │ gzip:     0.27 kB
+dist/assets/Header-BzOws_BN.js                    0.52 kB │ gzip:     0.31 kB
+dist/assets/Input-CIZSxrMk.js                     0.58 kB │ gzip:     0.37 kB
+dist/assets/DeployFreezeNotice-BzrLvZbd.js        0.70 kB │ gzip:     0.43 kB
+dist/assets/rolldown-runtime-BLXQ4ufn.js          0.77 kB │ gzip:     0.44 kB
+dist/assets/BackLink-CjezWklx.js                  0.98 kB │ gzip:     0.50 kB
+dist/assets/tabs-CCOxHrX-.js                      1.05 kB │ gzip:     0.52 kB
+dist/assets/use-catalog-window-B72r3ma5.js        1.39 kB │ gzip:     0.74 kB
+dist/assets/DeployLogPanel-DUARwqbN.js            1.47 kB │ gzip:     0.75 kB
+dist/assets/StepUpPrompt-iEWeU3rB.js              1.74 kB │ gzip:     0.90 kB
+dist/assets/CodeEditor-CuTU97NU.js                2.25 kB │ gzip:     1.14 kB
+dist/assets/Fleet-B0B1pPBa.js                     2.82 kB │ gzip:     1.23 kB
+dist/assets/ServiceLogo-C-Msq8z8.js               3.45 kB │ gzip:     1.71 kB
+dist/assets/TerminalPage-DMmfqXeE.js              3.79 kB │ gzip:     1.46 kB
+dist/assets/CreateDatabase-qQ8txDMv.js            4.76 kB │ gzip:     1.95 kB
+dist/assets/DeploymentShow-CMJquT7g.js            4.79 kB │ gzip:     2.10 kB
+dist/assets/SecretValue-Czuh6UHD.js               4.79 kB │ gzip:     1.88 kB
+dist/assets/DangerConfirmModal-BJJKkJy9.js        4.94 kB │ gzip:     1.88 kB
+dist/assets/ProjectShow-BhXc8Oov.js               5.00 kB │ gzip:     1.93 kB
+dist/assets/Terminal-D0saDvZe.js                  5.15 kB │ gzip:     2.11 kB
+dist/assets/Resources-9w3PJht5.js                 5.45 kB │ gzip:     2.05 kB
+dist/assets/forms-BtvSCAg_.js                     6.72 kB │ gzip:     2.25 kB
+dist/assets/CreateService-vi5Y2pj3.js             7.41 kB │ gzip:     2.85 kB
+dist/assets/Vulnerabilities-DpDiv9uq.js           8.56 kB │ gzip:     2.57 kB
+dist/assets/OpsPages-D3lcPGH9.js                  8.65 kB │ gzip:     2.63 kB
+dist/assets/ProjectEdit-PjxS4PHS.js               9.01 kB │ gzip:     2.41 kB
+dist/assets/NavSurfaces-DJGW-kg6.js              10.21 kB │ gzip:     2.89 kB
+dist/assets/DomainsPanel-uENL9tNP.js             12.53 kB │ gzip:     4.18 kB
+dist/assets/NewResource-V4iy8_6s.js              12.60 kB │ gzip:     4.12 kB
+dist/assets/EnvironmentResources-BeNRNj0u.js     13.03 kB │ gzip:     4.03 kB
+dist/assets/TeamPage-6LnDtny-.js                 14.02 kB │ gzip:     3.92 kB
+dist/assets/Dashboard-2qmNH2hG.js                14.15 kB │ gzip:     3.57 kB
+dist/assets/Notifications-BgadvwlP.js            14.47 kB │ gzip:     4.30 kB
+dist/assets/Mcp-CT6PnTK5.js                      15.40 kB │ gzip:     4.58 kB
+dist/assets/Servers-BS0ZSeKx.js                  15.96 kB │ gzip:     4.90 kB
+dist/assets/GitSources-Ca89ZjW9.js               19.05 kB │ gzip:     5.49 kB
+dist/assets/CreateApplication-hww27ftq.js        19.62 kB │ gzip:     5.88 kB
+dist/assets/Security-DksktmR5.js                 30.77 kB │ gzip:     7.17 kB
+dist/assets/vendor-DKRFYGX6.js                   32.99 kB │ gzip:    10.65 kB
+dist/assets/icons-B7bRSeIU.js                    36.16 kB │ gzip:    12.77 kB
+dist/assets/ServiceDetail-C8ueY5_3.js            44.78 kB │ gzip:    12.16 kB
+dist/assets/Settings-DoejaRt-.js                 48.65 kB │ gzip:    12.67 kB
+dist/assets/MaintenancePanel-C3XUbXGa.js         50.36 kB │ gzip:    12.91 kB
+dist/assets/download-BStAzrDQ.js                 56.24 kB │ gzip:    14.29 kB
+dist/assets/ResourceDetails-Bc2CwjQ3.js          79.21 kB │ gzip:    17.61 kB
+dist/assets/ApplicationDetail-dAs-GfSB.js        93.85 kB │ gzip:    19.18 kB
+dist/assets/tanstack-Gmh5aMx_.js                112.81 kB │ gzip:    36.86 kB
+dist/assets/index-B1Rf-akD.js                   117.37 kB │ gzip:    26.95 kB
+dist/assets/react-vendor-DXAHMMKd.js            210.02 kB │ gzip:    65.46 kB
+dist/assets/xterm-DxTtefOL.js                   331.52 kB │ gzip:    83.00 kB
+dist/assets/monaco-XQuANNvw.js                4,594.21 kB │ gzip: 1,175.51 kB
+
+[plugin builtin:vite-reporter] 
+(!) Some chunks are larger than 700 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 19.21s

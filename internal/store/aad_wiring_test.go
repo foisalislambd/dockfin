@@ -110,3 +110,43 @@ func TestAADHelpersNilBoxFailClosed(t *testing.T) {
 		t.Fatal("decrypt with nil box accepted")
 	}
 }
+
+// Webhook, shared-env, and server-setting secrets are bound to their
+// resource/scope/field; swapping ciphertexts between rows must fail.
+func TestSecretAADSwapRejected(t *testing.T) {
+	s := aadTestStore(t)
+	app, other := uuid.New(), uuid.New()
+	enc, err := s.encryptStringAAD("hook", webhookSecretAAD("application", app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.decryptStringAAD(enc, webhookSecretAAD("application", other)); err == nil {
+		t.Fatal("webhook ciphertext opened for another app")
+	}
+	if _, err := s.decryptStringAAD(enc, webhookSecretAAD("service", app)); err == nil {
+		t.Fatal("app webhook ciphertext opened as service webhook")
+	}
+	shared, err := s.encryptStringAAD("v", sharedEnvAAD("team", "API_KEY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.decryptStringAAD(shared, sharedEnvAAD("team", "OTHER")); err == nil {
+		t.Fatal("shared-env ciphertext opened under another key")
+	}
+	if _, err := s.decryptStringAAD(shared, sharedEnvAAD("server", "API_KEY")); err == nil {
+		t.Fatal("shared-env ciphertext opened under another scope type")
+	}
+	stored, err := s.encryptStoredSecret(app, "sentinel_token", "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain, err := s.DecryptStoredServerSecret(app, "sentinel_token", stored); err != nil || plain != "tok" {
+		t.Fatalf("server secret round trip: %q %v", plain, err)
+	}
+	if _, err := s.DecryptStoredServerSecret(other, "sentinel_token", stored); err == nil {
+		t.Fatal("sentinel ciphertext opened for another server")
+	}
+	if _, err := s.DecryptStoredServerSecret(app, "cloudflare_tunnel_token", stored); err == nil {
+		t.Fatal("sentinel ciphertext opened as cloudflare token")
+	}
+}
