@@ -283,6 +283,12 @@ jobs:
             echo
             echo "Dashboard and API share port 8000 (map host \`80:8000\` if desired)."
             echo
+            echo "### Files attached to this release"
+            echo
+            echo "- \`dockfin-${VER}-install.sh\` — production installer, pinned to ${VER}: \`sudo bash dockfin-${VER}-install.sh\`"
+            echo "- \`dockfin-${VER}-docker-compose.yml\` — the production compose stack the installer writes (reference/manual installs; the installer also generates the .env secrets)"
+            echo "- \`checksums.txt\` — SHA-256 of the two files above: \`sha256sum -c checksums.txt\`"
+            echo
             if [[ -f CHANGELOG.md ]]; then
               awk -v ver="${VER}" '
                 $0 ~ "^## \\[" ver "\\]" {p=1; next}
@@ -291,11 +297,21 @@ jobs:
               ' CHANGELOG.md
             fi
           } > /tmp/notes.md
-      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+      - name: Build release assets
+        run: |
+          bash scripts/release-assets.sh "${{ needs.prepare.outputs.version }}" /tmp/release-assets
+          ls -l /tmp/release-assets
+          (cd /tmp/release-assets && sha256sum -c checksums.txt)
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: ${{ needs.prepare.outputs.version }}
           body_path: /tmp/notes.md
           generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            /tmp/release-assets/dockfin-${{ needs.prepare.outputs.version }}-install.sh
+            /tmp/release-assets/dockfin-${{ needs.prepare.outputs.version }}-docker-compose.yml
+            /tmp/release-assets/checksums.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
