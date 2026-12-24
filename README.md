@@ -38,7 +38,7 @@ Dockfin is a central control plane. The browser talks to a Go API; the API keeps
 </p>
 
 <p align="center">
-  <a href="docs/screenshots/demo.mp4">Watch the MP4</a> (about 56 seconds)
+  <a href="docs/screenshots/demo.mp4">Watch the MP4</a> (about 28 seconds)
 </p>
 
 The clip is a real v2.7.6 panel: the one-command install with HTTPS on the server IP, sign-in, the dashboard, a project with a running application, database, and service, a live redeploy with streaming logs, domains, `.env` import, the one-click catalog, the MCP page for AI agents, and panel HTTPS with self-update in Settings.
