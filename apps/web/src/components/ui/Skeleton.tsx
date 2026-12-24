@@ -512,8 +512,8 @@ export function DashboardSkeleton({ labelled = true }: { labelled?: boolean }) {
   return (
     <div className="space-y-6" {...loadingRegion(labelled, 'Loading page')}>
       <Skeleton className="h-7 w-56 max-w-full" />
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {Array.from({ length: 4 }).map((_, i) => (
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+        {Array.from({ length: 5 }).map((_, i) => (
           <div key={i} className="panel-card p-4">
             <Skeleton className="h-3 w-16" />
             <Skeleton className="mt-2 h-6 w-12" />

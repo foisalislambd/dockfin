@@ -142,15 +142,18 @@ func (s *Store) ClaimDomains(ctx context.Context, teamID uuid.UUID, resourceType
 	}
 	for _, h := range normalized {
 		// Conflict if another resource holds this host, a wildcard covering
-		// it (*.example.com covers a.example.com), or -- when claiming a
-		// wildcard -- any concrete host under it.
+		// it at any depth (*.example.com covers a.b.example.com), or --
+		// when claiming a wildcard -- any concrete or wildcard host under
+		// it. Normalized hosts contain no LIKE wildcards (% or _).
 		var holder string
 		err := tx.QueryRow(ctx, `
 			SELECT host FROM domain_claims
 			WHERE NOT (resource_type=$2 AND resource_id=$3)
 			  AND (host=$1
-			       OR host = '*.' || substr($1, position('.' in $1) + 1)
-			       OR ($1 LIKE '*.%' AND host LIKE '%.' || substr($1, 3) AND host NOT LIKE '*.%'))
+			       OR (host LIKE '*.%' AND $1 LIKE '%.' || substr(host, 3)
+			           AND $1 <> substr(host, 3))
+			       OR ($1 LIKE '*.%' AND host LIKE '%.' || substr($1, 3)
+			           AND host <> substr($1, 3)))
 			LIMIT 1
 		`, h, resourceType, resourceID).Scan(&holder)
 		if err == nil {

@@ -33,6 +33,10 @@ case "${DATA_DIR}" in
   *) echo "dockfin-entrypoint: ERROR DOCKFIN_DATA_DIR must be absolute: ${DATA_DIR}" >&2; exit 1 ;;
 esac
 case "${DATA_DIR}" in
+  */../*|*/..)
+    echo "dockfin-entrypoint: ERROR DOCKFIN_DATA_DIR must not contain '..': ${DATA_DIR}" >&2; exit 1 ;;
+esac
+case "${DATA_DIR}" in
   /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/root|/root/*|/host|/host/*)
     echo "dockfin-entrypoint: ERROR refusing system DOCKFIN_DATA_DIR: ${DATA_DIR}" >&2; exit 1 ;;
 esac

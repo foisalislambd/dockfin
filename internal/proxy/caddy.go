@@ -128,6 +128,45 @@ func CaddyLabels(appName, fqdn, port string, forceHTTPS bool) []string {
 	return out
 }
 
+// CaddyDirectiveLabels renders one caddy-docker-proxy directive
+// ("basicauth=user hash", "header.X-Robots-Tag=noindex", "redir=...")
+// in the label group(s) that siteLabels (from CaddyLabels) use.
+// Multi-host sites use indexed groups (caddy_0=..., caddy_1=...);
+// a bare "caddy.basicauth=..." next to them belongs to no site and
+// caddy-docker-proxy silently drops it — the route would serve
+// without basic auth. With all=true the directive is replicated to
+// every site group (auth, headers); with all=false it lands only on
+// the first group (www redirect, whose source is the primary host).
+func CaddyDirectiveLabels(siteLabels []string, directive string, all bool) []string {
+	directive = strings.TrimSpace(directive)
+	if directive == "" || len(siteLabels) == 0 {
+		return nil
+	}
+	var groups []string
+	for _, l := range siteLabels {
+		key, _, ok := strings.Cut(l, "=")
+		if !ok {
+			continue
+		}
+		if key == "caddy" {
+			groups = append(groups, "caddy")
+		} else if strings.HasPrefix(key, "caddy_") && !strings.Contains(key, ".") {
+			groups = append(groups, key)
+		}
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	if !all {
+		groups = groups[:1]
+	}
+	out := make([]string, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, g+"."+directive)
+	}
+	return out
+}
+
 // CaddyWWWRedirectLabels builds Coolify-style caddy.redir labels for www ↔ non-www.
 // mode is "www" or "non-www". permanent appends a 301 status. Callers should skip magic domains.
 func CaddyWWWRedirectLabels(appName, host, mode string, permanent bool) []string {

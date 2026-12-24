@@ -1,6 +1,6 @@
 # name: Apache APISIX
 # documentation: https://apisix.apache.org/docs/apisix/installation-guide/
-# slogan: Cloud-native API gateway. Default admin API key is in the template config — rotate it after deploy.
+# slogan: Cloud-native API gateway. Admin API key is generated per deploy (SERVICE_PASSWORD_APISIX in Environment Variables).
 # category: network
 # tags: apisix,api,gateway,proxy,microservices
 # logo: svgs/apisix.svg
@@ -19,7 +19,7 @@ services:
       etcd:
         condition: service_started
     healthcheck:
-      test: ["CMD", "curl", "-f", "-H", "X-API-KEY: edd1c9f034335f136f87ad84b625c8f1", "http://127.0.0.1:9180/apisix/admin/routes"]
+      test: ["CMD", "curl", "-f", "-H", "X-API-KEY: ${SERVICE_PASSWORD_APISIX}", "http://127.0.0.1:9180/apisix/admin/routes"]
       interval: 20s
       timeout: 10s
       retries: 10
@@ -46,7 +46,7 @@ configs:
             - 0.0.0.0/0
           admin_key:
             - name: admin
-              key: edd1c9f034335f136f87ad84b625c8f1
+              key: ${SERVICE_PASSWORD_APISIX}
               role: admin
         etcd:
           host:

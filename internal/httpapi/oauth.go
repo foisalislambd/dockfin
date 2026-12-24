@@ -218,13 +218,12 @@ func (a *API) handleOauthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Provider-controlled strings land in users/audit rows; bound them.
-	if len(profile.Email) > 254 || !strings.Contains(profile.Email, "@") ||
-		strings.ContainsAny(profile.Email, " \t\r\n") {
+	if !validEmailAddress(profile.Email) {
 		writeError(w, http.StatusBadGateway, "provider returned an invalid email address")
 		return
 	}
-	if len(profile.Name) > 200 {
-		profile.Name = profile.Name[:200]
+	if runes := []rune(profile.Name); len(runes) > 200 {
+		profile.Name = string(runes[:200])
 	}
 
 	user, err := a.Store.FindOauthAccountUser(r.Context(), provider, profile.ID)

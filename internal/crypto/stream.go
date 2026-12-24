@@ -98,6 +98,11 @@ func (b *Box) EncryptStream(dst io.Writer, src io.Reader, aad string) error {
 		last := readErr != nil
 		if !last {
 			if _, err := br.Peek(1); err != nil {
+				if err != io.EOF && err != bufio.ErrBufferFull {
+					// A read error here must not seal a truncated
+					// backup as if it were complete.
+					return err
+				}
 				last = true
 			}
 		}

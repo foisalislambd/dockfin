@@ -110,6 +110,12 @@ func EnsureKeyPair(dataDir string) (privatePEM, publicAuthorized string, err err
 	if fi, err := os.Lstat(privPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return "", "", fmt.Errorf("bootstrap key path is a symbolic link")
 	}
+	if fi, err := os.Stat(privPath); err == nil && fi.Size() == 0 {
+		// An empty key file (interrupted first write) must fail
+		// closed: falling through to O_EXCL create + recursive load
+		// recursed forever on the same empty file.
+		return "", "", fmt.Errorf("bootstrap key file %s is empty; remove it and restart to generate a new key", privPath)
+	}
 	if b, err := os.ReadFile(privPath); err == nil && len(b) > 0 {
 		signer, err := ssh.ParsePrivateKey(b)
 		if err != nil {
@@ -149,6 +155,9 @@ func EnsureKeyPair(dataDir string) (privatePEM, publicAuthorized string, err err
 	}
 	if err := f.Close(); err != nil {
 		return "", "", err
+	}
+	if fi, err := os.Lstat(pubPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("bootstrap public key path is a symbolic link")
 	}
 	if err := os.WriteFile(pubPath, []byte(pub), 0o644); err != nil {
 		return "", "", err

@@ -86,11 +86,12 @@ jobs:
           file: deploy/docker/Dockerfile.api
           push: true
           platforms: linux/amd64,linux/arm64
+          # No :latest here: a manual rebuild of an old version must
+          # not move production latest backwards. The release
+          # workflow owns latest.
           tags: |
             ${{ steps.meta_name.outputs.ghcr }}:${{ steps.ver.outputs.version }}
-            ${{ steps.meta_name.outputs.ghcr }}:latest
             ${{ steps.meta_name.outputs.hub }}:${{ steps.ver.outputs.version }}
-            ${{ steps.meta_name.outputs.hub }}:latest
           build-args: |
             VERSION=${{ steps.ver.outputs.version }}
           cache-from: type=gha,scope=manual-dockfin

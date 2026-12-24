@@ -243,16 +243,30 @@ func New(token, dir string, runner Runner) (*Server, error) {
 func (s *Server) statusPath() string { return filepath.Join(s.dir, StatusFileName) }
 
 func (s *Server) loadStatus() error {
-	data, err := os.ReadFile(s.statusPath())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	// Capped read: a planted huge status file in the mounted install
+	// dir must not OOM the helper at startup.
+	f, err := os.Open(s.statusPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read updater status: %w", err)
 	}
+	data, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	f.Close()
 	if err != nil {
 		return fmt.Errorf("read updater status: %w", err)
 	}
 	var st Status
 	if err := json.Unmarshal(data, &st); err != nil {
-		return fmt.Errorf("parse updater status %s: %w", s.statusPath(), err)
+		// A corrupt/truncated status record must not brick the helper
+		// forever (it is the only update path): start idle and let the
+		// next persist overwrite it.
+		if s.logger != nil {
+			s.logger.Warn("updater status unreadable; starting idle", "err", err)
+		}
+		s.status = Status{Status: StatusIdle}
+		return nil
 	}
 	if st.Status == "" {
 		st.Status = StatusIdle
@@ -494,7 +508,12 @@ func (s *Server) recreate(image, pullLog string) {
 // if the pull fails.
 func (s *Server) rewriteCompose(image string) ([]byte, error) {
 	path := filepath.Join(s.dir, ComposeFileName)
-	content, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", ComposeFileName, err)
+	}
+	content, err := io.ReadAll(io.LimitReader(f, 4<<20))
+	f.Close()
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", ComposeFileName, err)
 	}
@@ -515,6 +534,11 @@ func (s *Server) rewriteCompose(image string) ([]byte, error) {
 // falling back to a direct write if the rename fails (e.g. the compose
 // file itself is bind-mounted, where rename cannot replace it).
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	// Preserve a stricter existing mode: an operator compose file at
+	// 0600 (inline secrets) must not be widened to 0644 by an update.
+	if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 == 0 {
+		perm = fi.Mode().Perm()
+	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".dockfin-compose-*.tmp")
 	if err != nil {
@@ -534,6 +558,11 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("write %s: %w", filepath.Base(path), err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
+		// Direct-write fallback must not follow a planted symlink
+		// out of the install dir.
+		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("write %s: refusing to follow symlink", filepath.Base(path))
+		}
 		if werr := os.WriteFile(path, data, perm); werr != nil {
 			return fmt.Errorf("write %s: %w", filepath.Base(path), werr)
 		}

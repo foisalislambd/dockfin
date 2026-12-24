@@ -50,10 +50,16 @@ const (
 func ValidDockerVolumeName(name string) bool { return validDockerVolumeName(name) }
 
 // ComposeVolumeCandidates returns the Docker volume names a compose
-// document may create for project: top-level volumes (explicit `name:`
-// wins, otherwise <project>_<key>) plus named service mounts. Names
-// containing interpolation ($) are skipped — the label-based discovery
-// in DiscoverNamedVolumes covers those once deployed.
+// document may create for project: top-level volumes (<project>_<key>)
+// plus named service mounts. An explicit top-level `name:` is honoured
+// only when it is already project-prefixed: callers pass the RAW,
+// unsanitized compose alongside the prepared one, and PrepareCompose
+// strips `name:`/`external:` precisely so a stack cannot mount another
+// tenant's volume by its host-global name. Trusting a raw explicit name
+// here would re-open that hole through backup (read the victim volume)
+// and restore (clear+overwrite it). Names containing interpolation ($)
+// are skipped — the label-based discovery in DiscoverNamedVolumes
+// covers those once deployed.
 func ComposeVolumeCandidates(project string, composeDocs ...string) []string {
 	seen := map[string]struct{}{}
 	var out []string
@@ -83,7 +89,7 @@ func ComposeVolumeCandidates(project string, composeDocs ...string) []string {
 				if m, ok := raw.(map[string]any); ok {
 					explicit, _ = m["name"].(string)
 				}
-				if explicit != "" {
+				if explicit != "" && project != "" && strings.HasPrefix(explicit, project+"_") {
 					add(explicit)
 				} else if project != "" {
 					add(project + "_" + key)

@@ -3,7 +3,11 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dockfin/dockfin/internal/notify"
 	"github.com/dockfin/dockfin/internal/store"
@@ -18,6 +22,10 @@ type notificationDTO struct {
 	Enabled bool            `json:"enabled"`
 	Events  []string        `json:"events"`
 	Config  json.RawMessage `json:"config"`
+	// SecretsConfigured names secret fields that hold a saved value
+	// (names only, never values) so the UI can say "saved — leave
+	// blank to keep" instead of showing a mysteriously blank field.
+	SecretsConfigured []string `json:"secrets_configured,omitempty"`
 }
 
 func (a *API) handleListNotifications(w http.ResponseWriter, r *http.Request) {
@@ -26,6 +34,8 @@ func (a *API) handleListNotifications(w http.ResponseWriter, r *http.Request) {
 	if !requireTeamAdmin(w, r) {
 		return
 	}
+	// Configs carry destinations/identities even with secrets blanked.
+	w.Header().Set("Cache-Control", "no-store")
 	teamID := currentTeamID(r)
 	existing, err := a.Store.ListNotificationSettings(r.Context(), teamID)
 	if err != nil {
@@ -55,6 +65,7 @@ func (a *API) handleListNotifications(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			dto.Config = json.RawMessage(redactNotificationConfig(ch, cfg))
+			dto.SecretsConfigured = notificationSecretsConfigured(ch, cfg)
 		}
 		out = append(out, dto)
 	}
@@ -89,6 +100,28 @@ func (a *API) handleUpsertNotification(w http.ResponseWriter, r *http.Request) {
 	if len(cfgBytes) == 0 {
 		cfgBytes = json.RawMessage(defaultNotificationConfig(channel))
 	}
+	// The config must be a JSON object: anything else (array, string,
+	// number) would be stored verbatim and echoed back by the list
+	// endpoint's redaction, which only understands objects.
+	var cfgObj map[string]any
+	if json.Unmarshal(cfgBytes, &cfgObj) != nil || cfgObj == nil {
+		writeError(w, http.StatusBadRequest, "config must be a JSON object")
+		return
+	}
+	if len(cfgBytes) > 32<<10 {
+		writeError(w, http.StatusBadRequest, "config is too large")
+		return
+	}
+	// Only known keys are stored: an arbitrary key (e.g. a secret under a
+	// name redaction does not know) would otherwise be echoed back by the
+	// list endpoint verbatim. Reject rather than silently drop, so an API
+	// client using a wrong key name (e.g. gotify "server" for
+	// "server_url") learns instead of believing it saved.
+	if unknown := unknownNotificationConfigKeys(channel, cfgObj); len(unknown) > 0 {
+		writeError(w, http.StatusBadRequest, "unknown config keys for "+channel+": "+strings.Join(unknown, ", "))
+		return
+	}
+	cfgBytes = filterNotificationConfig(channel, cfgObj)
 
 	// Merge secrets: empty password fields keep previous values.
 	cfgBytes = a.mergeNotificationSecrets(r, channel, cfgBytes)
@@ -110,14 +143,16 @@ func (a *API) handleUpsertNotification(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
 		"notification": notificationDTO{
-			ID:      n.ID.String(),
-			Channel: n.Channel,
-			Enabled: n.Enabled,
-			Events:  notify.NormalizeEvents(n.Events),
-			Config:  json.RawMessage(redactNotificationConfig(channel, string(cfgBytes))),
+			ID:                n.ID.String(),
+			Channel:           n.Channel,
+			Enabled:           n.Enabled,
+			Events:            notify.NormalizeEvents(n.Events),
+			Config:            json.RawMessage(redactNotificationConfig(channel, string(cfgBytes))),
+			SecretsConfigured: notificationSecretsConfigured(channel, string(cfgBytes)),
 		},
 	})
 }
@@ -129,6 +164,14 @@ func (a *API) handleTestNotification(w http.ResponseWriter, r *http.Request) {
 	channel := strings.ToLower(chi.URLParam(r, "channel"))
 	if !validNotificationChannel(channel) {
 		writeError(w, http.StatusBadRequest, "invalid channel")
+		return
+	}
+	// A test send is an outbound request/mail to a configured (or, for
+	// email, caller-chosen) destination: cap it per team+channel so it
+	// cannot be used as a spam/SSRF amplifier.
+	if ok, retry := a.requestLimiter().allow(
+		"notify-test:"+currentTeamID(r).String()+":"+channel, 10, time.Minute); !ok {
+		writeRateLimited(w, retry)
 		return
 	}
 	var body struct {
@@ -154,6 +197,13 @@ func (a *API) handleTestNotification(w http.ResponseWriter, r *http.Request) {
 		cfgJSON = "{}"
 	}
 	if channel == "email" && strings.TrimSpace(body.Email) != "" {
+		// Single bare address only (same rule as the MCP test tool):
+		// the override must not turn the panel SMTP identity into a
+		// multi-recipient mail relay.
+		if !validEmailAddress(strings.TrimSpace(body.Email)) {
+			writeError(w, http.StatusBadRequest, "email must be a single valid address")
+			return
+		}
 		var cfg notify.EmailConfig
 		_ = json.Unmarshal([]byte(cfgJSON), &cfg)
 		cfg.Recipients = strings.TrimSpace(body.Email)
@@ -192,11 +242,11 @@ func (a *API) mergeNotificationSecrets(r *http.Request, channel string, incoming
 		return incoming
 	}
 	for _, k := range notificationSecretKeys(channel) {
-		v, ok := nextMap[k].(string)
-		if !ok {
-			continue
-		}
-		if v == "" || v == "********" {
+		raw, present := nextMap[k]
+		v, isStr := raw.(string)
+		// Blank, masked, or omitted entirely (partial API update) all
+		// mean "keep the stored secret" — never wipe it by accident.
+		if !present || (isStr && (v == "" || v == "********")) {
 			if old, ok := prevMap[k]; ok {
 				nextMap[k] = old
 			}
@@ -225,6 +275,28 @@ func validNotificationChannel(ch string) bool {
 	return false
 }
 
+// serverURLKeys may embed credentials in userinfo/query; they are shown
+// to team admins only, but must not round-trip secrets to the browser.
+func redactServerURLs(m map[string]any) {
+	for _, k := range []string{"server_url"} {
+		v, ok := m[k].(string)
+		if !ok || v == "" {
+			continue
+		}
+		if i := strings.Index(v, "://"); i >= 0 {
+			rest := v[i+3:]
+			if j := strings.Index(rest, "@"); j >= 0 {
+				rest = rest[j+1:]
+				v = v[:i+3] + rest
+			}
+		}
+		if j := strings.IndexAny(v, "?#"); j >= 0 {
+			v = v[:j]
+		}
+		m[k] = v
+	}
+}
+
 func notificationSecretKeys(channel string) []string {
 	keys := []string{"smtp_password", "resend_api_key", "bot_token", "api_token", "user_key", "token", "password"}
 	// webhook_url is password-masked in the UI for Discord/Slack; keep previous if blanked.
@@ -242,13 +314,25 @@ func notificationSecretKeys(channel string) []string {
 // Empty values on save are merged back from the previous encrypted config.
 func redactNotificationConfig(channel, cfgJSON string) string {
 	var m map[string]any
-	if json.Unmarshal([]byte(cfgJSON), &m) != nil {
-		return cfgJSON
+	if json.Unmarshal([]byte(cfgJSON), &m) != nil || m == nil {
+		// Legacy/corrupt non-object config: never echo it verbatim.
+		return defaultNotificationConfig(channel)
+	}
+	// Drop unknown keys too: a secret stored under a name redaction
+	// does not know must not be echoed (pre-allowlist rows).
+	allowed := notificationConfigKeys(channel)
+	for k := range m {
+		if !allowed[k] {
+			delete(m, k)
+		}
 	}
 	for _, k := range notificationSecretKeys(channel) {
 		if v, ok := m[k].(string); ok && v != "" {
 			m[k] = ""
 		}
+	}
+	if channel == "gotify" || channel == "ntfy" {
+		redactServerURLs(m)
 	}
 	if channel == "webhook" {
 		// Headers commonly carry Authorization tokens.
@@ -286,19 +370,108 @@ func defaultNotificationConfig(channel string) string {
 	}
 }
 
+// notificationConfigKeys is the per-channel allowlist of stored keys.
+func notificationConfigKeys(channel string) map[string]bool {
+	var def map[string]any
+	_ = json.Unmarshal([]byte(defaultNotificationConfig(channel)), &def)
+	keys := make(map[string]bool, len(def)+2)
+	for k := range def {
+		keys[k] = true
+	}
+	// Keys the UI/API legitimately send that defaults omit.
+	switch channel {
+	case "email":
+		keys["include_commit_details"] = true
+	case "telegram":
+		keys["thread_ids"] = true
+	}
+	return keys
+}
+
+func unknownNotificationConfigKeys(channel string, cfg map[string]any) []string {
+	allowed := notificationConfigKeys(channel)
+	var out []string
+	for k := range cfg {
+		if !allowed[k] {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// notificationSecretsConfigured lists secret field names holding a
+// non-empty saved value (names only).
+func notificationSecretsConfigured(channel, cfgJSON string) []string {
+	var m map[string]any
+	if json.Unmarshal([]byte(cfgJSON), &m) != nil {
+		return nil
+	}
+	var out []string
+	for _, k := range notificationSecretKeys(channel) {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			out = append(out, k)
+		}
+	}
+	if channel == "webhook" {
+		if h, ok := m["headers"].(map[string]any); ok && len(h) > 0 {
+			out = append(out, "headers")
+		}
+	}
+	return out
+}
+
+func filterNotificationConfig(channel string, cfg map[string]any) json.RawMessage {
+	allowed := notificationConfigKeys(channel)
+	out := make(map[string]any, len(cfg))
+	for k, v := range cfg {
+		if allowed[k] {
+			out[k] = v
+		}
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return json.RawMessage(defaultNotificationConfig(channel))
+	}
+	return raw
+}
+
+// validNotifyURL checks a destination URL shape at save time (scheme/host,
+// and no userinfo/query/fragment for server-base URLs where the sender
+// appends a path). SSRF egress policy still applies at send time.
+func validNotifyURL(raw string, base bool) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n\\") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if base && (u.User != nil || u.RawQuery != "" || u.Fragment != "") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
 func validateNotificationConfig(channel string, cfg json.RawMessage) error {
 	switch channel {
 	case "discord":
 		var c notify.DiscordConfig
 		_ = json.Unmarshal(cfg, &c)
-		if strings.TrimSpace(c.WebhookURL) == "" {
-			return errStr("Discord Webhook URL is required.")
+		if !validNotifyURL(c.WebhookURL, false) {
+			return errStr("Discord Webhook URL must be an http(s) URL.")
 		}
 	case "slack":
 		var c notify.SlackConfig
 		_ = json.Unmarshal(cfg, &c)
-		if strings.TrimSpace(c.WebhookURL) == "" {
-			return errStr("Slack Webhook URL is required.")
+		if !validNotifyURL(c.WebhookURL, false) {
+			return errStr("Slack Webhook URL must be an http(s) URL.")
 		}
 	case "telegram":
 		var c notify.TelegramConfig
@@ -315,8 +488,11 @@ func validateNotificationConfig(channel string, cfg json.RawMessage) error {
 	case "webhook":
 		var c notify.WebhookConfig
 		_ = json.Unmarshal(cfg, &c)
-		if strings.TrimSpace(c.URL) == "" {
-			return errStr("Webhook URL is required.")
+		if !validNotifyURL(c.URL, false) {
+			return errStr("Webhook URL must be an http(s) URL.")
+		}
+		if len(c.Headers) > 32 {
+			return errStr("Too many webhook headers (max 32).")
 		}
 	case "gotify":
 		var c notify.GotifyConfig
@@ -324,8 +500,14 @@ func validateNotificationConfig(channel string, cfg json.RawMessage) error {
 		if strings.TrimSpace(c.ServerURL) == "" || strings.TrimSpace(c.Token) == "" {
 			return errStr("Gotify server URL and application token are required.")
 		}
-		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.ServerURL)), "http") {
-			return errStr("Gotify server URL must start with http:// or https://.")
+		if !validNotifyURL(c.ServerURL, true) {
+			return errStr("Gotify server URL must be an http(s) URL without credentials, query or fragment.")
+		}
+		if c.Priority < 0 || c.Priority > 10 {
+			return errStr("Gotify priority must be between 0 and 10.")
+		}
+		if err := validateNotifyServerURL(c.ServerURL); err != nil {
+			return err
 		}
 	case "ntfy":
 		var c notify.NtfyConfig
@@ -333,12 +515,50 @@ func validateNotificationConfig(channel string, cfg json.RawMessage) error {
 		if strings.TrimSpace(c.Topic) == "" {
 			return errStr("ntfy topic is required.")
 		}
+		if c.ServerURL != "" && !validNotifyURL(c.ServerURL, true) {
+			return errStr("ntfy server URL must be an http(s) URL without credentials, query or fragment.")
+		}
+		if strings.TrimSpace(c.ServerURL) != "" {
+			if err := validateNotifyServerURL(c.ServerURL); err != nil {
+				return err
+			}
+		}
 	case "email":
 		var c notify.EmailConfig
 		_ = json.Unmarshal(cfg, &c)
 		if !c.UseInstanceEmailSettings && !c.SMTPEnabled && !c.ResendEnabled {
 			return errStr("Enable SMTP, Resend, or use instance email settings.")
 		}
+		if c.SMTPPort < 0 || c.SMTPPort > 65535 || c.SMTPTimeout < 0 || c.SMTPTimeout > 300 {
+			return errStr("SMTP port/timeout out of range.")
+		}
+		recipients := strings.FieldsFunc(c.Recipients, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n'
+		})
+		if len(recipients) > 20 {
+			return errStr("At most 20 email recipients.")
+		}
+		for _, rcpt := range recipients {
+			if !validEmailAddress(strings.TrimSpace(rcpt)) {
+				return errStr("Invalid email recipient: " + strings.TrimSpace(rcpt))
+			}
+		}
+	}
+	return nil
+}
+
+// validateNotifyServerURL rejects server URLs that would smuggle
+// credentials or a different path into the fixed /message or /<topic>
+// suffix appended at send time. SSRF policy itself is enforced at send
+// time by notify.URLPolicy (instance allowlist aware).
+func validateNotifyServerURL(raw string) error {
+	u := strings.TrimSpace(raw)
+	lower := strings.ToLower(u)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return errStr("server URL must start with http:// or https://.")
+	}
+	if strings.ContainsAny(u, "@?# \t\r\n\\") {
+		return errStr("server URL must not include credentials, query or fragment.")
 	}
 	return nil
 }

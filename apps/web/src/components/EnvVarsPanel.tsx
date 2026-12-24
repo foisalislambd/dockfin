@@ -37,7 +37,7 @@ const emptyDraft = (): Draft => ({
   value: '',
   comment: '',
   is_runtime: true,
-  is_buildtime: true,
+  is_buildtime: false,
   is_multiline: false,
   is_literal: false,
   is_build_secret: false,

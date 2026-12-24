@@ -68,9 +68,12 @@ export function ServersPage() {
         }
       />
 
-      <div className="panel-card space-y-3 p-4">
-        <h2 className="text-sm font-semibold text-gray-900 dark:text-white">Import a secret bundle</h2>
-        <p className="text-sm text-gray-500 dark:text-gray-400">
+      <ServerList servers={servers.data?.servers || []} qc={qc} />
+
+      <details className="panel-card p-4">
+        <summary className="cursor-pointer text-sm font-semibold text-gray-900 dark:text-white">Import a secret bundle</summary>
+        <div className="mt-3 space-y-3">
+                <p className="text-sm text-gray-500 dark:text-gray-400">
           Paste a bundle exported from another Dockfin. The passphrase decrypts the private key, environment variables, and database credentials, then this instance stores them with its own master key.
         </p>
         <input
@@ -113,9 +116,9 @@ export function ServersPage() {
           {bundleBusy ? 'Importing…' : 'Import bundle'}
         </Btn>
         {bundleMsg ? <p className="text-sm text-gray-600 dark:text-gray-300">{bundleMsg}</p> : null}
-      </div>
+              </div>
+      </details>
 
-      <ServerList servers={servers.data?.servers || []} qc={qc} />
 
       {showKey && (
         <Modal title="Add SSH key" onClose={() => setShowKey(false)}>
@@ -223,6 +226,7 @@ function ServerList({
                   >
                     Validate
                   </button>
+                  {!(s.proxy_status || '').toLowerCase().includes('running') && (
                   <button
                     className="text-brand-600 hover:underline dark:text-brand-400 disabled:opacity-40"
                     type="button"
@@ -236,6 +240,7 @@ function ServerList({
                   >
                     Start proxy
                   </button>
+                  )}
                 </td>
               </tr>
             ))}

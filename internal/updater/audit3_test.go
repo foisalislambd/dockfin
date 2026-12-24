@@ -45,3 +45,35 @@ func TestTailBufferCaps(t *testing.T) {
 		t.Fatalf("tail = %q", b.String())
 	}
 }
+
+func TestWriteFileAtomicPreservesStricterMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(path, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode widened to %v", fi.Mode().Perm())
+	}
+}
+
+func TestLoadStatusCorruptStartsIdle(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{dir: dir}
+	if err := os.WriteFile(s.statusPath(), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.loadStatus(); err != nil {
+		t.Fatalf("corrupt status must not brick helper: %v", err)
+	}
+	if s.status.Status != StatusIdle {
+		t.Fatalf("status = %q", s.status.Status)
+	}
+}

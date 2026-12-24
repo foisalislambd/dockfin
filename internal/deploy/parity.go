@@ -189,6 +189,9 @@ func networkAliasArgs(app *store.Application, network string) []string {
 func validNetworkAlias(alias string) bool {
 	switch alias {
 	case "dockfin", "dockfin-proxy", "dockfin-maintenance", "dockfin-buildkit",
+		"dockfin-updater", "dockfin-postgres", "dockfin-redis",
+		"dockfin-sentinel", "dockfin-db", "dockfin-cloudflared",
+		"postgres", "redis", "sentinel",
 		"traefik", "caddy", "localhost":
 		return false
 	}
@@ -553,16 +556,20 @@ func (p *Pipeline) dockerBuildSecretArgs(ctx context.Context, req Request) (flag
 			literal[v.Key] = v.IsLiteral
 		}
 	}
-	apply(false)
-	if req.PullRequestID > 0 {
-		apply(true)
-	}
-	projectID, envID, serverID := p.envScopeIDs(ctx, req)
-	if err := p.Store.ApplySharedRefsErr(ctx, req.TeamID, projectID, envID, serverID, values, literal); err != nil {
-		return nil, nil, err
-	}
-	if err := p.Store.ApplyRemoteSecrets(ctx, req.TeamID, "application", req.App.ID, values, literal); err != nil {
-		return nil, nil, err
+	if publicPreview(req) {
+		apply(true) // preview-only build secrets, no shared/vault expansion
+	} else {
+		apply(false)
+		if req.PullRequestID > 0 {
+			apply(true)
+		}
+		projectID, envID, serverID := p.envScopeIDs(ctx, req)
+		if err := p.Store.ApplySharedRefsErr(ctx, req.TeamID, projectID, envID, serverID, values, literal); err != nil {
+			return nil, nil, err
+		}
+		if err := p.Store.ApplyRemoteSecrets(ctx, req.TeamID, "application", req.App.ID, values, literal); err != nil {
+			return nil, nil, err
+		}
 	}
 	keys := make([]string, 0, len(values))
 	for key := range values {
@@ -570,7 +577,9 @@ func (p *Pipeline) dockerBuildSecretArgs(ctx context.Context, req Request) (flag
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if !validEnvKey(key) {
+		if !validEnvKey(key) || strings.Contains(key, ".") {
+			// Dotted names cannot be exported as DOCKFIN_SECRET_<key>
+			// in the build script (invalid shell identifier).
 			return nil, nil, fmt.Errorf("invalid build secret name %q", key)
 		}
 		envName := "DOCKFIN_SECRET_" + key
@@ -591,6 +600,9 @@ func (p *Pipeline) runSwarmService(ctx context.Context, client *ssh.Client, req 
 	replicas := 1
 	if req.App != nil && req.App.SwarmReplicas > 0 {
 		replicas = req.App.SwarmReplicas
+	}
+	if replicas > 100 {
+		replicas = 100 // unbounded replicas is a host-exhaustion knob
 	}
 	p.log("run", fmt.Sprintf("Deploying swarm service %s (replicas=%d)", name, replicas))
 	// Environment overlay must exist before service create references it.

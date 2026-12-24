@@ -374,7 +374,7 @@ func (a *API) handleImportSecretManager(w http.ResponseWriter, r *http.Request) 
 			Key:       key,
 			Value:     "{{vault." + key + "}}",
 			Runtime:   true,
-			Buildtime: true,
+			Buildtime: false, // vault secret: never a build arg
 			Comment:   "Remote secret",
 		}); err != nil {
 			mapStoreErr(w, err)

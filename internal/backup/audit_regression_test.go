@@ -132,8 +132,11 @@ func TestTarBuildersRejectEscape(t *testing.T) {
 	if err := UntarHostPaths(nil, "/etc/passwd.tar.gz"); err == nil {
 		t.Fatal("untar archive outside backup dir accepted")
 	}
-	if cmd := untarHostPathsCmd("/data/dockfin/backups/x.tar.gz"); !strings.Contains(cmd, "tar tzf") {
-		t.Fatalf("untar does not validate entries: %s", cmd)
+	if err := UntarHostPaths(nil, "/data/dockfin/backups/x.tar.gz"); err == nil {
+		t.Fatal("unconfined UntarHostPaths must fail closed")
+	}
+	if err := TarHostPaths(nil, "/data/dockfin/backups/x.tar.gz", []string{"/etc"}); err == nil {
+		t.Fatal("tar source outside resource trees accepted")
 	}
 	if _, err := ListDockerImages(nil, "-q"); err == nil {
 		t.Fatal("image prefix flag injection accepted")
@@ -209,13 +212,6 @@ func TestDefaultFilenamesSafeAndUnique(t *testing.T) {
 func TestRestoreCommandsRejectLinkEntries(t *testing.T) {
 	// Symlink/hardlink/device/fifo entries must be rejected before
 	// extraction: name checks alone allow a -> /etc then a/passwd.
-	for name, cmd := range map[string]string{
-		"host": untarHostPathsCmd("/data/dockfin/backups/x.tar.gz"),
-	} {
-		if !strings.Contains(cmd, "tar tzvf") || !strings.Contains(cmd, "'^[lhcbp]'") {
-			t.Fatalf("%s untar does not reject link entries: %s", name, cmd)
-		}
-	}
 	cmd, err := restoreContainerDirCmd("dockfin-db-1", "/data/dockfin/backups/x.tar.gz", "/data")
 	if err != nil {
 		t.Fatal(err)

@@ -66,7 +66,14 @@ export function EnvImportExport({
       ) : null}
 
       {exportData ? (
-        <Modal title="Export environment variables" onClose={() => setExportData(null)} wide>
+        <Modal
+          title="Export environment variables"
+          onClose={() => {
+            setExportData(null)
+            setRevealed(false)
+          }}
+          wide
+        >
           <div className="space-y-3">
             <p className="text-sm text-gray-500 dark:text-gray-400">
               {exportData.count} variable{exportData.count === 1 ? '' : 's'}
@@ -90,8 +97,15 @@ export function EnvImportExport({
               <Btn
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(exportData.content)
-                  toast.success('Copied .env content.')
+                  void (async () => {
+                    try {
+                      if (!navigator.clipboard) throw new Error('clipboard unavailable')
+                      await navigator.clipboard.writeText(exportData.content)
+                      toast.success('Copied .env content.')
+                    } catch {
+                      toast.error('Could not copy — use Download instead.')
+                    }
+                  })()
                 }}
               >
                 Copy all
@@ -127,7 +141,7 @@ function ImportModal({
   const [content, setContent] = useState('')
   const [mode, setMode] = useState<'overwrite' | 'skip'>('overwrite')
   const [runtime, setRuntime] = useState(true)
-  const [buildtime, setBuildtime] = useState(true)
+  const [buildtime, setBuildtime] = useState(false)
   const [preview, setPreview] = useState<EnvImportResult | null>(null)
   const [busy, setBusy] = useState<'preview' | 'apply' | ''>('')
   const [error, setError] = useState('')
@@ -196,7 +210,11 @@ function ImportModal({
             accept=".env,text/plain"
             className="hidden"
             aria-label="Upload .env file"
-            onChange={(e) => void onFile(e.target.files?.[0])}
+            onChange={(e) => {
+              const f = e.target.files?.[0]
+              e.target.value = ''
+              void onFile(f)
+            }}
           />
           <Btn type="button" onClick={() => fileRef.current?.click()}>
             Upload file
@@ -242,7 +260,10 @@ function ImportModal({
               <input
                 type="checkbox"
                 checked={runtime}
-                onChange={(e) => setRuntime(e.target.checked)}
+                onChange={(e) => {
+                  setRuntime(e.target.checked)
+                  setPreview(null)
+                }}
               />
               Runtime
             </label>
@@ -250,7 +271,10 @@ function ImportModal({
               <input
                 type="checkbox"
                 checked={buildtime}
-                onChange={(e) => setBuildtime(e.target.checked)}
+                onChange={(e) => {
+                  setBuildtime(e.target.checked)
+                  setPreview(null)
+                }}
               />
               Build time (required for NEXT_PUBLIC_* / VITE_* frontend variables)
             </label>

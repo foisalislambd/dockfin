@@ -98,8 +98,8 @@ func (b alertRuleBody) toRule(teamID uuid.UUID) (*store.AlertRule, string) {
 		Channels:         []string{},
 		Enabled:          true, CooldownMinutes: 60,
 	}
-	if rule.Name == "" || len(rule.Name) > 120 {
-		return nil, "name required (max 120 characters)"
+	if rule.Name == "" || len(rule.Name) > 120 || strings.ContainsAny(rule.Name, "\r\n\x00") {
+		return nil, "name required (max 120 characters, single line)"
 	}
 	if !alertKinds[rule.Kind] {
 		return nil, "kind must be cpu, memory, container_down or container_unhealthy"
@@ -181,6 +181,10 @@ func (a *API) handleCreateAlertRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
+	if existing, err := a.Store.ListAlertRules(r.Context(), currentTeamID(r)); err == nil && len(existing) >= 100 {
+		writeError(w, http.StatusBadRequest, "at most 100 alert rules per team")
+		return
+	}
 	created, err := a.Store.CreateAlertRule(r.Context(), rule)
 	if err != nil {
 		mapStoreErr(w, err)
@@ -240,6 +244,7 @@ func (a *API) handleListNotificationDeliveries(w http.ResponseWriter, r *http.Re
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	w.Header().Set("Cache-Control", "no-store")
 	rows, err := a.Store.ListNotificationDeliveries(r.Context(), currentTeamID(r), limit)
 	if err != nil {
 		mapStoreErr(w, err)

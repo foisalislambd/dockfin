@@ -27,7 +27,11 @@ func (a *API) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		mapStoreErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"projects": a.scopedProjects(r, projects)})
+	scoped := a.scopedProjects(r, projects)
+	if scoped == nil {
+		scoped = []store.Project{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"projects": scoped})
 }
 
 func (a *API) handleCreateProject(w http.ResponseWriter, r *http.Request) {
@@ -513,7 +517,7 @@ func (a *API) handleCreateApplication(w http.ResponseWriter, r *http.Request) {
 			if key == "" {
 				continue
 			}
-			runtime, buildtime := true, true
+			runtime, buildtime := true, isPublicBuildEnvKey(key)
 			if ev.IsRuntime != nil {
 				runtime = *ev.IsRuntime
 			}
@@ -526,7 +530,7 @@ func (a *API) handleCreateApplication(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if created.Dockerfile != "" {
 		for k, v := range services.EnvFromDockerfile(created.Dockerfile) {
-			envSeed[k] = store.UpsertEnvVarInput{Key: k, Value: v, Runtime: true, Buildtime: true}
+			envSeed[k] = store.UpsertEnvVarInput{Key: k, Value: v, Runtime: true, Buildtime: isPublicBuildEnvKey(k)}
 		}
 	}
 	for _, in := range envSeed {

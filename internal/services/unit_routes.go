@@ -77,6 +77,33 @@ func resolveUnitRoutes(doc map[string]any, opts PrepareOpts) []resolvedRoute {
 		}}
 	}
 
+	// Split mixed magic/custom host lists: one router carrying both
+	// classes disables Let's Encrypt for the custom hosts
+	// (WantAutoHTTPS is all-or-nothing per router).
+	var split []UnitRoute
+	for _, r := range raw {
+		var magic, custom []string
+		for _, h := range r.Hosts {
+			for _, entry := range proxy.SplitDomainEntries(h) {
+				if proxy.IsMagicDomainHost(proxy.HostFromDomainEntry(entry)) {
+					magic = append(magic, entry)
+				} else {
+					custom = append(custom, entry)
+				}
+			}
+		}
+		if len(magic) == 0 || len(custom) == 0 {
+			split = append(split, r)
+			continue
+		}
+		rCustom := r
+		rCustom.Hosts = custom
+		rMagic := r
+		rMagic.Hosts = magic
+		split = append(split, rCustom, rMagic)
+	}
+	raw = split
+
 	seenHost := map[string]bool{}
 	var out []resolvedRoute
 	for _, r := range raw {
@@ -112,12 +139,27 @@ func resolveUnitRoutes(doc map[string]any, opts PrepareOpts) []resolvedRoute {
 		}
 		// Merge into an earlier route with identical unit+settings so one
 		// unit does not get two routers for the same target.
+		// An empty port means "infer from the unit": a domain saved
+		// without a port and the same unit saved with its inferred
+		// port are the same route and must merge into one router.
+		effPort := port
+		if effPort == "" {
+			effPort = inferUnitPort(services, unit)
+		}
 		merged := false
 		for i := range out {
 			o := &out[i]
-			if o.Unit == unit && o.Port == port && o.Redirect == redir &&
+			oEff := o.Port
+			if oEff == "" {
+				oEff = inferUnitPort(services, o.Unit)
+			}
+			if o.Unit == unit && oEff == effPort && o.Redirect == redir &&
 				o.RedirectPermanent == r.RedirectPermanent && o.NoIndex == r.NoIndex &&
-				o.ForceHTTPS == r.ForceHTTPS {
+				o.ForceHTTPS == r.ForceHTTPS &&
+				proxy.WantAutoHTTPS(strings.Join(o.hosts, ",")) == proxy.WantAutoHTTPS(strings.Join(hosts, ",")) {
+				if o.Port == "" {
+					o.Port = port
+				}
 				o.hosts = append(o.hosts, hosts...)
 				o.entries = append(o.entries, entries...)
 				merged = true
@@ -612,6 +654,13 @@ func ComposeHasUnitRoutes(prepared string, routes []UnitRoute, proxyType string)
 			if strings.HasPrefix(k, "traefik.http.routers.") && strings.HasSuffix(k, ".rule") {
 				all := true
 				for _, h := range r.hosts {
+					if strings.HasPrefix(h, "*.") {
+						// Wildcard routes are HostRegexp, not Host.
+						if !strings.Contains(v, "HostRegexp(") || !strings.Contains(v, strings.ReplaceAll(h[2:], ".", `\.`)) {
+							all = false
+						}
+						continue
+					}
 					if !strings.Contains(v, "Host(`"+h+"`)") {
 						all = false
 					}

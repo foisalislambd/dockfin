@@ -173,10 +173,15 @@ func SendDiscord(ctx context.Context, cfg DiscordConfig, event Event, policy URL
 		return fmt.Errorf("discord webhook blocked: %w", err)
 	}
 	content := fmt.Sprintf("**%s**\n%s", event.Title, event.Message)
+	// Resource/rule names ride in Title/Message: without allowed_mentions
+	// a name containing @everyone/@here/<@&role> pings the whole server.
+	// Only the operator-enabled ping may mention, and only @here.
+	mentions := map[string]any{"parse": []string{}}
 	if cfg.PingEnabled && (event.Critical || IsCritical(event.Type)) {
 		content = "@here\n" + content
+		mentions = map[string]any{"parse": []string{"everyone"}}
 	}
-	body, _ := json.Marshal(map[string]any{"content": content})
+	body, _ := json.Marshal(map[string]any{"content": content, "allowed_mentions": mentions})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.WebhookURL, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -192,9 +197,11 @@ func SendSlack(ctx context.Context, cfg SlackConfig, event Event, policy URLPoli
 	if err := policy.ValidateHTTPURL(cfg.WebhookURL); err != nil {
 		return fmt.Errorf("slack webhook blocked: %w", err)
 	}
-	body, _ := json.Marshal(map[string]any{
-		"text": fmt.Sprintf("*%s*\n%s", event.Title, event.Message),
-	})
+	// Neutralise Slack broadcast mentions (<!channel>, <!here>,
+	// <!everyone>, <@U...>) smuggled in via resource/rule names.
+	text := strings.NewReplacer("<!", "< !", "<@", "< @").Replace(
+		fmt.Sprintf("*%s*\n%s", event.Title, event.Message))
+	body, _ := json.Marshal(map[string]any{"text": text})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.WebhookURL, bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -330,6 +337,9 @@ type NtfyConfig struct {
 // leak through request logs or error strings.
 func SendGotify(ctx context.Context, cfg GotifyConfig, event Event, policy URLPolicy) error {
 	server := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	if u, err := url.Parse(server); err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("gotify server_url must not include credentials, query or fragment")
+	}
 	if server == "" || strings.TrimSpace(cfg.Token) == "" {
 		return fmt.Errorf("gotify server_url and token required")
 	}
@@ -376,6 +386,9 @@ func SendNtfy(ctx context.Context, cfg NtfyConfig, event Event, policy URLPolicy
 	server := strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	if server == "" {
 		server = "https://ntfy.sh"
+	}
+	if u, err := url.Parse(server); err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("ntfy server_url must not include credentials, query or fragment")
 	}
 	topic := strings.TrimSpace(cfg.Topic)
 	if !validNtfyTopic(topic) {

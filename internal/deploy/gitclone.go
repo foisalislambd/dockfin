@@ -306,6 +306,22 @@ func (p *Pipeline) gitClone(ctx context.Context, client *ssh.Client, req Request
 	return p.gitLFSPull(client, req, destDir)
 }
 
+// gitAskpassScript binds the credential to the exact scheme+host it
+// was issued for: the same askpass env is inherited by submodule
+// clones, and a malicious HTTPS submodule server prompting for
+// credentials must not receive this token. Git prompts look like
+// "Password for 'https://user@host':".
+func gitAskpassScript(scheme, host, user, tokenPath string) string {
+	return "#!/bin/sh\n" +
+		"scheme=" + shellSingleQuote(scheme) + "\n" +
+		"host=" + shellSingleQuote(host) + "\n" +
+		"case \"$1\" in\n" +
+		"*\"$scheme://$host'\"*|*\"$scheme://\"*\"@$host'\"*) ;;\n" +
+		"*) exit 1 ;;\n" +
+		"esac\n" +
+		"case \"$1\" in\nUsername*) printf '%s' " + shellSingleQuote(user) + " ;;\n*) cat " + shellSingleQuote(tokenPath) + " ;;\nesac\n"
+}
+
 // prepareGitCredential strips a password/token from an http(s) clone URL
 // and returns env args pointing git at an askpass script that reads the
 // secret from a private file. URLs without a password pass through.
@@ -333,7 +349,7 @@ func prepareGitCredential(client *ssh.Client, repo string) (string, []string, fu
 		cleanup()
 		return "", nil, noop, err
 	}
-	script := "#!/bin/sh\ncase \"$1\" in\nUsername*) printf '%s' " + shellSingleQuote(user) + " ;;\n*) cat " + shellSingleQuote(tokenPath) + " ;;\nesac\n"
+	script := gitAskpassScript(u.Scheme, u.Host, user, tokenPath)
 	scriptPath := dir + "/askpass.sh"
 	if err := sshx.WriteFilePrivate(client, scriptPath, []byte(script)); err != nil {
 		cleanup()

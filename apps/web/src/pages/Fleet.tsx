@@ -20,7 +20,7 @@ export function FleetPage() {
     : servers
   return (
     <div className="space-y-4">
-      <Header title="Fleet" subtitle="Latest CPU, memory, and disk sample from each server." />
+      <Header title="Fleet" subtitle="Latest Sentinel CPU, memory, and disk sample from each server." />
       {fleet.isLoading ? <PageSkeleton cards={2} /> : null}
       {fleet.error ? (
         <p className="text-sm text-error-500" role="alert">
@@ -76,7 +76,7 @@ export function FleetPage() {
                   <td>{pct(s.memory_used_bytes, s.memory_total_bytes)}</td>
                   <td className="hidden sm:table-cell">{pct(s.disk_used_bytes, s.disk_total_bytes)}</td>
                   <td className="hidden text-xs text-gray-500 lg:table-cell">
-                    {s.recorded_at ? new Date(s.recorded_at).toLocaleString() : 'No sample yet'}
+                    {s.recorded_at ? new Date(s.recorded_at).toLocaleString() : 'No Sentinel sample yet'}
                   </td>
                 </tr>
               ))}

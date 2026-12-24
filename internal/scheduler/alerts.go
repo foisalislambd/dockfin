@@ -52,7 +52,7 @@ func observeAlert(rule store.AlertRule, metrics []store.ServerMetricSnapshot, re
 				continue
 			}
 			// Stale sentinel data must not fire (or hold) an alert.
-			if now.Sub(m.RecordedAt) > 15*time.Minute {
+			if age := now.Sub(m.RecordedAt); age > 15*time.Minute || age < -5*time.Minute {
 				continue
 			}
 			pct := m.CPUPercent
@@ -171,6 +171,16 @@ func (r *Runner) runAlertRules(ctx context.Context) {
 			obs := observeAlert(rule, metrics, resources, now)
 			switch nextAlertAction(rule, obs, now) {
 			case alertFire:
+				// Claim before sending: replicas racing this tick must
+				// not each deliver the same alert.
+				claimed, cerr := r.Store.ClaimAlertFire(ctx, rule, now)
+				if cerr != nil {
+					r.Logger.Error("alert claim", "rule", rule.ID, "err", cerr)
+					continue
+				}
+				if !claimed {
+					continue
+				}
 				disp.SendToChannels(ctx, teamID, rule.Channels, notify.Event{
 					Type:        "alert_firing",
 					Title:       "Alert firing: " + rule.Name,
@@ -178,22 +188,24 @@ func (r *Runner) runAlertRules(ctx context.Context) {
 					Critical:    true,
 					AlertRuleID: rule.ID.String(),
 				})
-				if err := r.Store.SetAlertRuleState(ctx, rule.ID, true, true); err != nil {
-					r.Logger.Error("alert state", "rule", rule.ID, "err", err)
-				}
 			case alertResolve:
+				claimed, cerr := r.Store.ClaimAlertResolve(ctx, rule.ID)
+				if cerr != nil {
+					r.Logger.Error("alert claim", "rule", rule.ID, "err", cerr)
+					continue
+				}
+				if !claimed {
+					continue
+				}
 				disp.SendToChannels(ctx, teamID, rule.Channels, notify.Event{
 					Type:        "alert_resolved",
 					Title:       "Alert resolved: " + rule.Name,
 					Message:     "The condition has cleared. " + obs.Detail,
 					AlertRuleID: rule.ID.String(),
 				})
-				if err := r.Store.SetAlertRuleState(ctx, rule.ID, false, false); err != nil {
-					r.Logger.Error("alert state", "rule", rule.ID, "err", err)
-				}
 			default:
 				if obs.HasData {
-					_ = r.Store.SetAlertRuleState(ctx, rule.ID, rule.Firing, false)
+					_ = r.Store.TouchAlertRuleEvaluated(ctx, rule.ID, rule.Firing)
 				}
 			}
 		}

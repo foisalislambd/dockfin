@@ -127,6 +127,21 @@ func (s *Store) MarkDeleting(ctx context.Context, teamID uuid.UUID, kind string,
 		return nil, fmt.Errorf("unknown resource type")
 	}
 
+	// Polymorphic rows with no FK: a deleted resource must not leave a
+	// starred ghost or an alert rule evaluating a missing target.
+	if kind == "application" || kind == "database" || kind == "service" {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM user_favorites WHERE team_id=$1 AND resource_type=$2 AND resource_id=$3
+		`, teamID, kind, id); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM alert_rules WHERE team_id=$1 AND resource_type=$2 AND resource_id=$3
+		`, teamID, kind, id); err != nil {
+			return nil, err
+		}
+	}
+
 	var job BackgroundJob
 	err = tx.QueryRow(ctx, `
 		INSERT INTO background_jobs (team_id, kind, payload)

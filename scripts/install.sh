@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Dockfin — production install (Ubuntu/Debian)
 #
-#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.0/scripts/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.1/scripts/install.sh | sudo bash
 #
 # Pulls the published image from GitHub Container Registry (GHCR), then starts
 # Postgres + Dockfin via Docker Compose. No manual .env editing.
@@ -12,7 +12,7 @@ set -euo pipefail
 # first. If cosign is present, the image signature is verified before start.
 #
 # Optional:
-#   DOCKFIN_VERSION=2.7.0          # image tag (default: this release, pinned)
+#   DOCKFIN_VERSION=2.7.1          # image tag (default: this release, pinned)
 #   DOCKFIN_IMAGE=ghcr.io/...:...  # full override
 #   DOCKFIN_DIR=/data/dockfin      # install directory
 #   DOCKFIN_SKIP_COSIGN_VERIFY=1   # skip signature check (unsigned old tags)
@@ -23,7 +23,7 @@ ENV_FILE="${DOCKFIN_DIR}/.env"
 
 # Production default: GitHub Packages (GHCR)
 GHCR_IMAGE="ghcr.io/foisalislambd/dockfin"
-VERSION="${DOCKFIN_VERSION:-2.7.0}"
+VERSION="${DOCKFIN_VERSION:-2.7.1}"
 IMAGE="${DOCKFIN_IMAGE:-${GHCR_IMAGE}:${VERSION}}"
 
 # Reject values that would break out of the generated .env / compose YAML.
@@ -41,9 +41,16 @@ if ! [[ "${DOCKFIN_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "${DOCKFIN_DIR}" == *"/
   echo "DOCKFIN_DIR must be a plain absolute path (letters, digits, '.', '_', '-', '/'; no '..')" >&2; exit 1
 fi
 case "${DOCKFIN_DIR}" in
-  /|/root|/etc|/usr|/bin|/sbin|/proc|/sys|/dev|/boot|/home)
+  /|/root|/root/*|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/boot|/boot/*|/home|/home/*|/var|/var/lib|/var/lib/docker|/var/lib/docker/*|/data)
     echo "DOCKFIN_DIR must not be a system directory: ${DOCKFIN_DIR}" >&2; exit 1 ;;
 esac
+# A symlinked install dir (or .env/compose inside it) redirects root
+# writes and the updater bind mount to wherever the link points; the
+# updater owns this directory, so a planted link plus an installer
+# re-run must not become a write primitive outside it.
+if [[ -L "${DOCKFIN_DIR}" || -L "${DOCKFIN_DIR}/.env" || -L "${DOCKFIN_DIR}/docker-compose.yml" || -L "${DOCKFIN_DIR}/ssh" ]]; then
+  echo "DOCKFIN_DIR or its .env/docker-compose.yml/ssh is a symbolic link; refusing: ${DOCKFIN_DIR}" >&2; exit 1
+fi
 COMPOSE_FILE="${DOCKFIN_DIR}/docker-compose.yml"
 ENV_FILE="${DOCKFIN_DIR}/.env"
 if ! [[ "${IMAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; then
@@ -57,7 +64,7 @@ echo "    Registry:    GitHub Container Registry (ghcr.io)"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Please run as root:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.0/scripts/install.sh | sudo bash"
+  echo "  curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.1/scripts/install.sh | sudo bash"
   exit 1
 fi
 
@@ -166,25 +173,6 @@ else
     PUBLIC_IP="127.0.0.1"
   fi
 fi
-# Globally routable IPv4 only: a private/CGNAT/documentation address
-# (hostname -I fallback on a NAT VPS) cannot get a Let's Encrypt IP
-# certificate and must not become the https PUBLIC_URL/register link.
-is_public_ipv4() {
-  local a b c d
-  IFS=. read -r a b c d <<< "$1"
-  case "${a}" in 0|10|127) return 1 ;; esac
-  if (( a >= 224 )); then return 1; fi
-  if (( a == 169 && b == 254 )); then return 1; fi
-  if (( a == 172 && b >= 16 && b <= 31 )); then return 1; fi
-  if (( a == 192 && b == 168 )); then return 1; fi
-  if (( a == 100 && b >= 64 && b <= 127 )); then return 1; fi
-  if (( a == 192 && b == 0 && (c == 0 || c == 2) )); then return 1; fi
-  if (( a == 198 && b == 51 && c == 100 )); then return 1; fi
-  if (( a == 203 && b == 0 && c == 113 )); then return 1; fi
-  if (( a == 198 && (b == 18 || b == 19) )); then return 1; fi
-  return 0
-}
-
 # True only for a globally routable IPv4 (Let's Encrypt will not issue an
 # IP certificate for private/CGNAT/reserved/documentation addresses, and
 # https PUBLIC_URL + Secure cookies on such an address locks the panel
@@ -267,8 +255,8 @@ else
   # Tighten + back up BEFORE appending fresh secrets below: a
   # pre-existing world-readable .env must not briefly (or, on a
   # mid-script failure, permanently) expose the new tokens.
-  chmod 600 \"${ENV_FILE}\"
-  cp -a \"${ENV_FILE}\" \"${ENV_FILE}.bak\" 2>/dev/null && chmod 600 \"${ENV_FILE}.bak\" || true
+  chmod 600 "${ENV_FILE}"
+  cp -a "${ENV_FILE}" "${ENV_FILE}.bak" 2>/dev/null && chmod 600 "${ENV_FILE}.bak" || true
   if ! grep -qE '^POSTGRES_PASSWORD=.+' "${ENV_FILE}"; then
     DBURL=$(grep '^DOCKFIN_DATABASE_URL=' "${ENV_FILE}" | cut -d= -f2-)
     DBPASS=$(echo "$DBURL" | sed -n 's#.*dockfin:\([^@]*\)@.*#\1#p')
@@ -500,7 +488,7 @@ EOF
 
 echo "==> Pulling ${IMAGE}…"
 # Avoid host-exported DOCKFIN_* overriding compose/.env (breaks DB hostname).
-unset DOCKFIN_DATABASE_URL DOCKFIN_MASTER_KEY DOCKFIN_HTTP_ADDR DOCKFIN_PUBLIC_URL DOCKFIN_DOCKER_GID DOCKFIN_UPDATER_TOKEN DOCKFIN_UPDATER_URL 2>/dev/null || true
+unset DOCKFIN_DATABASE_URL DOCKFIN_MASTER_KEY DOCKFIN_HTTP_ADDR DOCKFIN_PUBLIC_URL DOCKFIN_DOCKER_GID DOCKFIN_UPDATER_TOKEN DOCKFIN_UPDATER_URL POSTGRES_PASSWORD COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES 2>/dev/null || true
 
 if ! docker compose pull; then
   echo ""
@@ -520,7 +508,15 @@ elif command -v cosign >/dev/null 2>&1; then
   case "${IMAGE}" in
     ghcr.io/foisalislambd/dockfin:*|ghcr.io/foisalislambd/dockfin@*|foisalislambd/dockfin:*|foisalislambd/dockfin@*|docker.io/foisalislambd/dockfin:*|docker.io/foisalislambd/dockfin@*)
       echo "==> Verifying image signature (cosign)…"
-      if ! cosign verify "${IMAGE}" \
+      # Verify the digest that was actually pulled, not the mutable
+      # tag: the tag could move between pull and verify, and compose
+      # (pull_policy: missing) runs the pulled digest.
+      VERIFY_REF="${IMAGE}"
+      PULLED_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "${IMAGE}" 2>/dev/null || true)"
+      case "${PULLED_DIGEST}" in
+        *@sha256:*) VERIFY_REF="${PULLED_DIGEST}" ;;
+      esac
+      if ! cosign verify "${VERIFY_REF}" \
           --certificate-identity-regexp 'https://github.com/foisalislambd/dockfin/\.github/workflows/(release|docker-publish)\.yml@refs/(heads/main|tags/v.*)' \
           --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null; then
         echo "cosign verification FAILED for ${IMAGE}; refusing to start it." >&2

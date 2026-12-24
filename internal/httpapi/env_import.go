@@ -190,7 +190,7 @@ func (a *API) importEnvVars(ctx context.Context, teamID uuid.UUID, resourceType 
 			continue
 		}
 		in := store.UpsertEnvVarInput{
-			Key: k, Value: value, Runtime: true, Buildtime: true,
+			Key: k, Value: value, Runtime: true, Buildtime: isPublicBuildEnvKey(k),
 			Literal: strings.Contains(value, "\n"), Multiline: strings.Contains(value, "\n"),
 			IsPreview: isPreview,
 		}
@@ -366,6 +366,11 @@ func (a *API) handleImportEnvVars(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "env content too large")
 		return
 	}
+	if body.DryRun && !requireStepUpForSession(w, r) {
+		// Preview distinguishes changed vs unchanged, i.e. it verifies
+		// guesses against stored secrets; gate it like reveal.
+		return
+	}
 	teamID := currentTeamID(r)
 	if err := a.assertEnvVarResource(r, teamID, body.ResourceType, rid); err != nil {
 		mapStoreErr(w, err)
@@ -455,6 +460,9 @@ func (a *API) handleImportSharedEnvVars(w http.ResponseWriter, r *http.Request) 
 	scopeType, scopeID, err := parseSharedScope(body.ScopeType, body.ScopeID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid scope_id")
+		return
+	}
+	if body.DryRun && !requireStepUpForSession(w, r) {
 		return
 	}
 	teamID := currentTeamID(r)

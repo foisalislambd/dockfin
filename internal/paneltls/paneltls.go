@@ -56,10 +56,14 @@ type Manager struct {
 	// identifier:443.
 	ProbeAddr string
 
-	enabled  atomic.Bool
-	initOnce sync.Once
-	status   atomic.Pointer[Status]
-	busy     atomic.Bool
+	enabled atomic.Bool
+	// removalPending: toggle is off but the HTTPS route may still be
+	// live (removal failed, or persisted-off across a restart). Run
+	// retries removal until it succeeds.
+	removalPending atomic.Bool
+	initOnce       sync.Once
+	status         atomic.Pointer[Status]
+	busy           atomic.Bool
 }
 
 var ErrBusy = errors.New("panel HTTPS sync already in progress")
@@ -103,14 +107,19 @@ func (m *Manager) SetEnabledPersist(ctx context.Context, v bool) error {
 		return err
 	}
 	m.SetEnabled(v)
+	if v {
+		m.removalPending.Store(false)
+	}
 	if !v && m.RemoveRoute != nil {
 		if err := m.RemoveRoute(ctx); err != nil {
+			m.removalPending.Store(true)
 			// The HTTPS redirect route is still live while the toggle
 			// says disabled; surface it so the admin can retry instead
 			// of being silently locked behind a broken cert.
 			m.setStatus(func(s *Status) { s.State = "failed"; s.LastError = err.Error() })
 			return err
 		}
+		m.removalPending.Store(false)
 		m.setStatus(func(s *Status) { s.State = "disabled"; s.URL = "" })
 	}
 	return nil
@@ -118,8 +127,25 @@ func (m *Manager) SetEnabledPersist(ctx context.Context, v bool) error {
 
 // Load applies the persisted toggle, if any.
 func (m *Manager) Load() {
-	if raw, err := os.ReadFile(filepath.Join(m.Dir, "tls", "enabled")); err == nil {
-		m.SetEnabled(strings.TrimSpace(string(raw)) == "1")
+	f, err := os.Open(filepath.Join(m.Dir, "tls", "enabled"))
+	if err != nil {
+		if !m.IsEnabled() {
+			// No persisted toggle and HTTPS defaults off: a route
+			// synced by a previous configuration may still exist.
+			// Removal is idempotent; retry it from Run.
+			m.removalPending.Store(true)
+		}
+		return
+	}
+	defer f.Close()
+	raw := make([]byte, 64)
+	n, _ := f.Read(raw)
+	enabled := strings.TrimSpace(string(raw[:n])) == "1"
+	m.SetEnabled(enabled)
+	if !enabled {
+		// A route synced before shutdown may still be live; removal
+		// is idempotent, so retry it from Run.
+		m.removalPending.Store(true)
 	}
 }
 
@@ -167,6 +193,20 @@ func (m *Manager) setStatus(mut func(*Status)) {
 
 func (m *Manager) Status() Status {
 	if !m.IsEnabled() {
+		// A failed route removal must stay visible: reporting plain
+		// "disabled" while the HTTPS redirect route is still live
+		// hides a lockout behind a broken cert.
+		if m.removalPending.Load() {
+			st := Status{Enabled: false, State: "disabled", Identifier: m.Identifier, IsIP: m.isIP(),
+				LastError: "panel HTTPS route removal is pending; the HTTPS route may still be live"}
+			if prev := m.status.Load(); prev != nil && prev.LastError != "" {
+				// An actual removal failure (not just a persisted-off
+				// retry armed at load) is a failed state.
+				st.State = "failed"
+				st.LastError = prev.LastError
+			}
+			return st
+		}
 		return Status{Enabled: false, State: "disabled", Identifier: m.Identifier, IsIP: m.isIP()}
 	}
 	if st := m.status.Load(); st != nil {
@@ -206,6 +246,16 @@ func (m *Manager) Run(ctx context.Context) {
 				m.log().Warn("panel HTTPS", "err", err)
 			}
 			delay = syncDelay(m.Status().State, err)
+		} else if m.removalPending.Load() && m.RemoveRoute != nil {
+			if err := m.RemoveRoute(ctx); err != nil {
+				if ctx.Err() == nil {
+					m.log().Warn("panel HTTPS route removal retry", "err", err)
+				}
+				delay = 2 * time.Minute
+			} else {
+				m.removalPending.Store(false)
+				m.setStatus(func(s *Status) { s.State = "disabled"; s.URL = ""; s.LastError = "" })
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -217,8 +267,11 @@ func (m *Manager) Run(ctx context.Context) {
 
 // Ensure syncs the Traefik route and probes the served certificate.
 // Traefik issues/renews the certificate itself once the route exists;
-// a probe that finds no matching cert yet reports "issuing".
-func (m *Manager) Ensure(ctx context.Context, force bool) error {
+// a probe that finds no matching cert yet reports "issuing". force is
+// the admin "renew now" action: it resyncs the route and reprobes
+// immediately instead of waiting for the Run cadence, but it cannot
+// force Traefik to reissue before its own renewal window.
+func (m *Manager) Ensure(ctx context.Context, _ bool) error {
 	if !m.IsEnabled() {
 		return errors.New("panel HTTPS is disabled")
 	}

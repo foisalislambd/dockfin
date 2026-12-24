@@ -186,7 +186,10 @@ func (a *API) handleListServiceDomains(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	unit := defaultServiceUnit(svc.DockerCompose, svc.DockerComposeRaw)
-	if len(list) == 0 && strings.TrimSpace(svc.FQDN) != "" {
+	// Backfilling domain rows is a write: a view-only grant reading
+	// this list must not mutate state from a GET.
+	canManage := a.requireManageAccess(r, "service", id) == nil
+	if canManage && len(list) == 0 && strings.TrimSpace(svc.FQDN) != "" {
 		for _, part := range proxy.SplitDomainEntries(svc.FQDN) {
 			host := proxy.HostFromDomainEntry(part)
 			if host == "" {
@@ -212,7 +215,7 @@ func (a *API) handleListServiceDomains(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if unit != "" {
+	if canManage && unit != "" {
 		for i := range list {
 			if strings.TrimSpace(list[i].UnitName) != "" {
 				continue

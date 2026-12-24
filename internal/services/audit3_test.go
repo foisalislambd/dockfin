@@ -1,6 +1,8 @@
 package services
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -57,5 +59,31 @@ func TestSanitizeComposeHostFileAndClaims(t *testing.T) {
 	ok := "services:\n  web:\n    image: nginx\n    env_file: .env\n    configs:\n      - source: c\n        target: /x\nconfigs:\n  c:\n    file: ./config.yml\n"
 	if _, _, err := PrepareCompose(ok, PrepareOpts{BaseURL: "http://127.0.0.1"}); err != nil {
 		t.Errorf("relative paths must pass: %v", err)
+	}
+}
+
+// The APISIX template must not ship the upstream default admin key:
+// its admin port is the routed port, so a known key is public admin.
+func TestApisixTemplateNoDefaultAdminKey(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "templates", "compose", "apisix.yaml"))
+	if err != nil {
+		t.Fatalf("template not present: %v", err)
+	}
+	if strings.Contains(string(raw), "edd1c9f034335f136f87ad84b625c8f1") {
+		t.Fatal("apisix template contains known default admin key")
+	}
+	out, env, err := PrepareCompose(string(raw), PrepareOpts{BaseURL: "http://apisix.example.com", FQDN: "apisix.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw := env["SERVICE_PASSWORD_APISIX"]
+	if len(pw) < 16 {
+		t.Fatalf("generated apisix password too short: %q", pw)
+	}
+	if strings.Count(out, pw) < 2 {
+		t.Fatal("generated key not substituted into config + healthcheck")
+	}
+	if strings.Contains(out, "${SERVICE_PASSWORD_APISIX}") {
+		t.Fatal("unexpanded magic key left in prepared compose")
 	}
 }

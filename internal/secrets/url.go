@@ -121,6 +121,11 @@ func blockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
+	// NAT64-embedded metadata/private-special addresses (64:ff9b::a9fe:a9fe)
+	// are invisible to the checks below; netsafe unwraps them.
+	if netsafe.AlwaysBlockedIP(ip) {
+		return true
+	}
 	if v4 := ip.To4(); v4 != nil {
 		ip = v4
 	}

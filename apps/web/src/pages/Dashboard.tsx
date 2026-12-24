@@ -365,7 +365,7 @@ export function DashboardPage() {
                     <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${statusClass(item.status || 'failed')}`} />
                     <div className="min-w-0">
                       <ResourceLink item={item}>{item.resource_name || item.resource_type}</ResourceLink>
-                      <p className="truncate text-gray-500 dark:text-gray-400">
+                      <p className="truncate text-gray-500 dark:text-gray-400" title={item.message || attentionLabel(item)}>
                         {attentionLabel(item)}
                         {item.message && item.message !== attentionLabel(item) ? ` — ${item.message}` : ''}
                         {item.at ? ` · ${ago(item.at)}` : ''}
@@ -465,7 +465,7 @@ export function DashboardPage() {
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-medium text-gray-900 dark:text-white">{p.name}</p>
                   {p.description ? (
-                    <p className="truncate text-sm text-gray-500 dark:text-gray-400">{p.description}</p>
+                    <p className="truncate text-sm text-gray-500 dark:text-gray-400" title={p.description}>{p.description}</p>
                   ) : null}
                 </div>
                 <FavoriteStar resourceType="project" resourceId={p.id} name={p.name} />

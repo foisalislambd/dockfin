@@ -107,11 +107,12 @@ volumes:
 			"traefik.http.routers.victim.rule=Host(`victim.example.com`)",
 			"traefik.enable=false",
 			"com.example.extra=1",
-			"traefik.http.middlewares.compress.compress=true",
+			"traefik.http.middlewares.mine-compress.compress=true",
+			"traefik.http.middlewares.victim-basicauth.basicauth.users=evil",
 		},
 	})
 	for _, banned := range []string{
-		"container_name", "victim-project", "victim.example.com",
+		"container_name", "victim-project", "victim.example.com", "victim-basicauth",
 		"other-tenant-data", "traefik.enable: \"false\"",
 	} {
 		if strings.Contains(out, banned) {
@@ -121,7 +122,7 @@ volumes:
 	if strings.Count(out, "external: true") != 1 {
 		t.Fatalf("only the managed dockfin network may stay external:\n%s", out)
 	}
-	for _, want := range []string{"com.example.keep", "com.example.extra", "Host(`app.example.com`)", "middlewares.compress"} {
+	for _, want := range []string{"com.example.keep", "com.example.extra", "Host(`app.example.com`)", "middlewares.mine-compress"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q kept:\n%s", want, out)
 		}
@@ -139,7 +140,7 @@ func TestPreparePreservesMosquittoTCPEntrypoints(t *testing.T) {
 	out, _ := mustPrepare(t, raw, PrepareOpts{
 		BaseURL: "http://mqtt.example.com", FQDN: "mqtt.example.com", Network: "dockfin",
 	})
-	if !strings.Contains(out, "traefik.tcp.routers.mqtt.entrypoints") {
+	if !strings.Contains(out, "traefik.tcp.routers.svc-mqtt.entrypoints") {
 		t.Fatalf("mosquitto tcp entrypoints label dropped:\n%s", out)
 	}
 	if strings.Contains(out, "victim.example.com") {

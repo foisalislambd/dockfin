@@ -57,18 +57,29 @@ func (a *API) auditMutations(next http.Handler) http.Handler {
 		}
 		action, rtype, rid := auditFromPath(r.Method, r.URL.Path)
 		category, summary := classifyAudit(r.Method, r.URL.Path, action, rtype)
+		if sw.code >= 400 {
+			summary += " (failed)"
+		}
 		email := ""
 		if u, ok := r.Context().Value(ctxUser).(*store.User); ok && u != nil {
 			email = u.Email
 		}
 		auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer auditCancel()
+		path := r.URL.Path
+		if len(path) > 512 {
+			path = path[:512]
+		}
+		ua := r.UserAgent()
+		if len(ua) > 512 {
+			ua = ua[:512]
+		}
 		_ = a.Store.InsertAuditLog(auditCtx, store.AuditLog{
 			TeamID:       teamID,
 			UserID:       uid,
 			ActorEmail:   email,
 			Method:       r.Method,
-			Path:         r.URL.Path,
+			Path:         path,
 			Action:       action,
 			Category:     category,
 			Summary:      summary,
@@ -76,7 +87,7 @@ func (a *API) auditMutations(next http.Handler) http.Handler {
 			ResourceID:   rid,
 			StatusCode:   sw.code,
 			IP:           a.rateLimitIP(r),
-			UserAgent:    r.UserAgent(),
+			UserAgent:    ua,
 		})
 	})
 }
@@ -191,6 +202,35 @@ func (a *API) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 
 func classifyAudit(method, path, action, resourceType string) (category, summary string) {
 	p := strings.ToLower(path)
+	human := map[string]string{
+		"applications": "application", "databases": "database", "services": "service",
+		"projects": "project", "servers": "server", "environments": "environment",
+		"domains": "domain", "backups": "backup", "deployments": "deployment",
+		"teams": "team", "team": "team", "settings": "settings", "storages": "storage",
+		"notifications": "notification settings", "keys": "SSH key",
+		"destinations": "destination", "tags": "tag", "tokens": "API token",
+		"mcp-tokens": "MCP token", "git-sources": "git source",
+		"shared-variables": "shared variables", "environment-variables": "environment variables",
+		"volumes": "volume", "tasks": "scheduled task", "webhooks": "webhook",
+	}[resourceType]
+	if human == "" {
+		human = strings.TrimSpace(strings.ReplaceAll(resourceType, "-", " "))
+	}
+	// Sub-resource actions read better than "Created applications".
+	sub := map[string]string{
+		"domains": "domain", "backups": "backup", "backup": "backup",
+		"environment-variables": "environment variables", "env": "environment variables",
+		"volumes": "volume", "tasks": "scheduled task", "webhooks": "webhook",
+		"tags": "tag", "start": "start", "stop": "stop", "restart": "restart",
+		"restore": "restore", "import": "import", "export": "export",
+	}
+	verb := map[string]string{
+		http.MethodPost: "Created", http.MethodPut: "Updated",
+		http.MethodPatch: "Updated", http.MethodDelete: "Deleted",
+	}[method]
+	if verb == "" {
+		verb = method
+	}
 	switch {
 	case strings.Contains(p, "/auth/"):
 		return "auth", "Authentication " + action
@@ -214,14 +254,13 @@ func classifyAudit(method, path, action, resourceType string) (category, summary
 		return "access", "Updated a team invitation"
 	case strings.Contains(p, "/settings"):
 		return "settings", "Updated instance settings"
-	case method == http.MethodDelete:
-		return "resource", "Deleted " + strings.TrimSpace(resourceType)
-	case method == http.MethodPost:
-		return "resource", "Created " + strings.TrimSpace(resourceType)
-	case method == http.MethodPut || method == http.MethodPatch:
-		return "resource", "Updated " + strings.TrimSpace(resourceType)
+	case sub[action] != "" && action != resourceType:
+		if action == "start" || action == "stop" || action == "restart" {
+			return "resource", verb + " " + human + " (" + action + ")"
+		}
+		return "resource", verb + " " + sub[action] + " on " + human
 	default:
-		return "mutation", strings.TrimSpace(method + " " + resourceType)
+		return "resource", strings.TrimSpace(verb + " " + human)
 	}
 }
 

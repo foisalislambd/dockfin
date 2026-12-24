@@ -676,7 +676,7 @@ export function DomainsPanel({
 
       <button
         type="button"
-        className="text-xs text-gray-500 hover:text-brand-600 dark:text-gray-400 dark:hover:text-brand-400"
+        className="mr-4 text-xs text-gray-500 hover:text-brand-600 dark:text-gray-400 dark:hover:text-brand-400"
         onClick={() => setAdvanced((v) => !v)}
       >
         {advanced ? 'Hide raw editor' : 'Edit as comma-separated list'}

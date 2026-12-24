@@ -629,7 +629,14 @@ func decodeJSON(r *http.Request, v any) error {
 	limited := http.MaxBytesReader(nil, r.Body, maxJSONBody)
 	dec := json.NewDecoder(limited)
 	dec.DisallowUnknownFields()
-	return dec.Decode(v)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	// Reject trailing data: "{} {}" must not be read as just "{}".
+	if dec.More() {
+		return errors.New("trailing data after json body")
+	}
+	return nil
 }
 
 // decodeJSONOptional treats an empty body as success; malformed JSON is still an error.

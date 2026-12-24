@@ -359,11 +359,20 @@ export function AuditLogPage() {
                       {row.actor_email || row.user_email ? ` · ${row.actor_email || row.user_email}` : ''}
                     </div>
                   </td>
-                  <td className="hidden font-mono text-xs lg:table-cell">
+                  <td className="hidden font-mono text-xs lg:table-cell" title={row.resource_id || undefined}>
                     {row.resource_type}
-                    {row.resource_id ? ` ${row.resource_id.slice(0, 8)}` : ''}
+                    {row.resource_id ? ` ${row.resource_id.slice(0, 8)}…` : ''}
                   </td>
-                  <td className="hidden text-xs md:table-cell">{row.status_code || '—'}</td>
+                  <td className="hidden text-xs md:table-cell">
+                    {row.status_code ? (
+                      <span className={row.status_code >= 400 ? 'font-medium text-error-500' : undefined}>
+                        {row.status_code}
+                        {row.status_code >= 400 ? ' failed' : ''}
+                      </span>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
                 </tr>
               ))}
               {!rows.length && (

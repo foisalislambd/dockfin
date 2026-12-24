@@ -28,7 +28,10 @@ func DefaultAppBackupFilename(appID string) string {
 	return fmt.Sprintf("app-%s-%s-%d.tar.gz", short, now.Format("20060102-150405"), now.UnixNano()%1_000_000)
 }
 
-// TarHostPaths creates a gzipped tar of one or more host directories/files on the remote server.
+// TarHostPaths creates a gzipped tar of host directories on the remote
+// server. Sources are confined to Dockfin's per-resource trees: an
+// arbitrary absolute path here would pack another tenant's (or the
+// host's) files into this backup.
 func TarHostPaths(client *ssh.Client, outPath string, paths []string) error {
 	if len(paths) == 0 {
 		return fmt.Errorf("no paths to archive")
@@ -43,18 +46,10 @@ func TarHostPaths(client *ssh.Client, outPath string, paths []string) error {
 		if p == "" {
 			continue
 		}
-		p = strings.TrimPrefix(p, "/")
-		if p == "" {
-			continue
+		if err := validArchiveHostPath(p); err != nil {
+			return err
 		}
-		// A ".." segment would let a volume name escape its own directory
-		// and pack another tenant's (or the host's) files into this backup.
-		for _, seg := range strings.Split(p, "/") {
-			if seg == ".." {
-				return fmt.Errorf("invalid archive source path")
-			}
-		}
-		rel = append(rel, shellQuote(p))
+		rel = append(rel, shellQuote(strings.TrimPrefix(p, "/")))
 	}
 	if len(rel) == 0 {
 		return fmt.Errorf("no paths to archive")
@@ -121,37 +116,13 @@ func TarNamedDockerVolume(client *ssh.Client, volumeName, outPath string) error 
 	return encryptRemoteInPlace(client, outPath, aadVolumeBackup)
 }
 
-func untarHostPathsCmd(archivePath string) string {
-	q := shellQuote(archivePath)
-	// Refuse absolute/".." entries and link/device/fifo entries before
-	// extracting onto the host root: a symlink entry (a -> /etc) followed
-	// by a file entry (a/passwd) would otherwise escape the volume paths
-	// even though every entry name looks safe.
-	return fmt.Sprintf(
-		`test -f %s && tar tzf %s >/dev/null && ! tar tzf %s | grep -Eq '(^/|(^|/)\.\.(/|$))' && ! tar tzvf %s | grep -Eq '^[lhcbp]' && tar xzf %s -C /`,
-		q, q, q, q, q)
-}
-
-// UntarHostPaths extracts a gzipped tar created by TarHostPaths onto the remote host (/).
+// UntarHostPaths is retained only to fail closed. Extracting an archive
+// onto the host root without a tenant-confined allowlist would let any
+// archive overwrite another tenant's tree (or /etc); restores must go
+// through RestoreVolumeArchive with AllowedHostPrefixes/AllowedVolumes
+// for the owning resource.
 func UntarHostPaths(client *ssh.Client, archivePath string) error {
-	archivePath = strings.TrimSpace(archivePath)
-	if archivePath == "" {
-		return fmt.Errorf("archive path required")
-	}
-	if !underBackupsDir(filepathDir(archivePath)) || !safeDumpLeaf(filepathBase(archivePath)) {
-		return fmt.Errorf("invalid archive path")
-	}
-	plainPath, cleanup, err := decryptRemoteForRestore(client, archivePath, aadVolumeBackup)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	cmd := untarHostPathsCmd(plainPath)
-	_, errOut, err := sshx.Run(client, cmd)
-	if err != nil {
-		return fmt.Errorf("untar: %v %s", err, errOut)
-	}
-	return nil
+	return fmt.Errorf("UntarHostPaths is disabled: use RestoreVolumeArchive with resource-confined options")
 }
 
 // ListDockerImages returns image refs matching prefix (e.g. dockfin/{uuid}).

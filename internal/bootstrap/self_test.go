@@ -161,3 +161,16 @@ func TestResolvePublicIPRejectsLinkLocal(t *testing.T) {
 		t.Fatal("link-local override accepted")
 	}
 }
+
+func TestEnsureKeyPairEmptyFileFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ssh", "id_ed25519"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := EnsureKeyPair(dir); err == nil {
+		t.Fatal("empty bootstrap key accepted (would recurse forever)")
+	}
+}

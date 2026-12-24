@@ -206,6 +206,8 @@ func TraefikLabelsHTTPS(appName, fqdn, port string, forceHTTPS bool) []string {
 			fmt.Sprintf("traefik.http.routers.%s.entrypoints=https", router),
 			fmt.Sprintf("traefik.http.routers.%s.tls=true", router),
 			fmt.Sprintf("traefik.http.routers.%s.tls.certresolver=letsencrypt", router),
+			fmt.Sprintf("traefik.http.routers.%s.service=%s", router, router),
+			fmt.Sprintf("traefik.http.routers.%s-http.service=%s", router, router),
 			fmt.Sprintf("traefik.http.routers.%s-http.rule=%s", router, rule),
 			fmt.Sprintf("traefik.http.routers.%s-http.entrypoints=http", router),
 		)
@@ -220,6 +222,7 @@ func TraefikLabelsHTTPS(appName, fqdn, port string, forceHTTPS bool) []string {
 		labels = append(labels,
 			fmt.Sprintf("traefik.http.routers.%s.rule=%s", router, rule),
 			fmt.Sprintf("traefik.http.routers.%s.entrypoints=http", router),
+			fmt.Sprintf("traefik.http.routers.%s.service=%s", router, router),
 		)
 	}
 	return labels

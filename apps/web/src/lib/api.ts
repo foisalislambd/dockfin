@@ -2462,6 +2462,7 @@ export type NotificationSetting = {
   enabled: boolean
   events: string[]
   config?: Record<string, unknown>
+  secrets_configured?: string[]
   created_at?: string
 }
 export type TeamMember = {
