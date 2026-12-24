@@ -635,7 +635,7 @@ func receiveMultipartUpload(r *http.Request, client *ssh.Client, destFor func(le
 		destPath = dest
 		res.Filename = leaf
 		head := &headCapture{limit: 64 << 10}
-		var src io.Reader = io.TeeReader(part, head)
+		src := io.TeeReader(part, head)
 		var pipeW *io.PipeWriter
 		archiveCh := make(chan error, 1)
 		if validateTar != nil && validateTar(leaf) {

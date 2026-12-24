@@ -608,7 +608,7 @@ func (a *API) handleImportDatabaseBackup(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusBadRequest, uerr.Error())
 			return
 		}
-		storedName, dumpPath, size = stored, destPath, upload.Size
+		storedName, dumpPath = stored, destPath
 		restore = upload.boolField("restore", true)
 		if ferr := backup.ValidateDumpFormat(db.Engine, upload.Filename, upload.Head); ferr != nil {
 			removeRemotePath(client, dumpPath)
@@ -665,7 +665,6 @@ func (a *API) handleImportDatabaseBackup(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		size = int64(len(data))
 	}
 
 	if err := backup.EncryptRemoteBackup(client, dumpPath, "database"); err != nil {

@@ -165,7 +165,7 @@ func WriteFileStreamPrivate(client *ssh.Client, remotePath string, r io.Reader, 
 		return 0, fmt.Errorf("write remote file: %v", err)
 	}
 	cleanup := func() { _, _, _ = RunArgs(client, "rm", "-f", tmpPath) }
-	var src io.Reader = r
+	src := r
 	if maxBytes > 0 {
 		src = io.LimitReader(r, maxBytes+1)
 	}

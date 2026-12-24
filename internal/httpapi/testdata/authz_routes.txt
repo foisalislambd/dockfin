@@ -212,7 +212,9 @@ POST /api/v1/api-tokens/{tokenID}/roll session
 POST /api/v1/applications/ session
 POST /api/v1/applications/detect-compose session
 POST /api/v1/applications/{appID}/backups session
+POST /api/v1/applications/{appID}/backups/import session
 POST /api/v1/applications/{appID}/backups/restore session
+POST /api/v1/applications/{appID}/backups/restore-from-s3 session
 POST /api/v1/applications/{appID}/clone session
 POST /api/v1/applications/{appID}/deploy session
 POST /api/v1/applications/{appID}/detect-compose session
@@ -254,6 +256,7 @@ POST /api/v1/databases/ session
 POST /api/v1/databases/{dbID}/backups session
 POST /api/v1/databases/{dbID}/backups/import session
 POST /api/v1/databases/{dbID}/backups/restore session
+POST /api/v1/databases/{dbID}/backups/restore-from-s3 session
 POST /api/v1/databases/{dbID}/connect-application session
 POST /api/v1/databases/{dbID}/files/mkdir session
 POST /api/v1/databases/{dbID}/flush-cache session
@@ -320,7 +323,9 @@ POST /api/v1/servers/{serverID}/transfer admin
 POST /api/v1/servers/{serverID}/validate admin
 POST /api/v1/services/ session
 POST /api/v1/services/{serviceID}/backups session
+POST /api/v1/services/{serviceID}/backups/import session
 POST /api/v1/services/{serviceID}/backups/restore session
+POST /api/v1/services/{serviceID}/backups/restore-from-s3 session
 POST /api/v1/services/{serviceID}/deploy session
 POST /api/v1/services/{serviceID}/domains session
 POST /api/v1/services/{serviceID}/files/mkdir session
