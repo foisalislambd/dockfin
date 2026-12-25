@@ -203,7 +203,8 @@ grep -q "\"version\": \"${VERSION}\"" website/package.json \
   || fail "website/package.json version does not match VERSION.md (${VERSION})"
 grep -q "dockfin/v${VERSION}/scripts/install.sh" README.md \
   || fail "README install command is not pinned to v${VERSION}"
-grep -q "dockfin/v${VERSION}/scripts/install.sh" website/src/pages/index.astro \
+grep -q "dockfin/v\${VERSION}/scripts/install.sh" website/src/data.ts \
+  && grep -q "VERSION = \"${VERSION}\"" website/src/data.ts \
   || fail "website install command is not pinned to v${VERSION}"
 grep -q "dockfin/v${VERSION}/scripts/install.sh" scripts/install.sh \
   || fail "install.sh self-reference is not pinned to v${VERSION}"
