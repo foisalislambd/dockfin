@@ -1,0 +1,44 @@
+---
+import { Image } from "astro:assets";
+import Base from "../layouts/Base.astro";
+import Install from "../components/Install.astro";
+import app from "../assets/shots/application.png";
+import env from "../assets/shots/env-import.png";
+import settings from "../assets/shots/settings-updates.png";
+import { features, docs } from "../data";
+const shell = "mx-auto w-[min(1120px,calc(100%-2.5rem))]";
+const groups = [
+  ["Deploy", ["Git, Dockerfile, Compose, image, Railpack or static site", "Git push auto-deploy with live logs", "Preview URL per pull request, isolated network", "One-click rollback, deploy freeze, scheduled tasks"]],
+  ["Domains & SSL", ["HTTPS on a bare IP — Let's Encrypt, auto-renew", "Per-service domains for Compose stacks", "Magic SERVICE_URL / SERVICE_PASSWORD vars", "Traefik or Caddy proxy, www redirects, basic auth"]],
+  ["Data", ["Postgres, MySQL, MariaDB, MongoDB, Redis and more", "Encrypted backups to disk or S3, restore in panel", "DB dump and volume import for migrations", ".env import/export, secrets encrypted at rest"]],
+  ["Operate", ["MCP server: 75 tools for Claude, Cursor and other agents", "Alerts for CPU, memory and container down", "Teams, roles, 2FA, passkeys, audit log", "Panel non-root, no docker.sock, self-update helper"]],
+];
+---
+<Base title="Features — Dockfin self-hosted PaaS" description="Dockfin features: HTTPS on a bare IP, MCP AI-agent control, per-service domains, 400+ templates, encrypted backups, preview deployments and more.">
+  <main id="content">
+    <section class="py-16 sm:py-20"><div class={shell}>
+      <p class="text-sm font-medium text-brand">Features</p>
+      <h1 class="mt-3 max-w-3xl text-4xl font-semibold tracking-tight sm:text-5xl">Everything a panel should do.</h1>
+      <p class="mt-4 max-w-2xl text-lg text-muted">Built for production on your own VPS. Nothing here is a roadmap item.</p>
+      <div class="mt-12 grid gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-2 lg:grid-cols-3">
+        {features.map(([t, d]) => <article class="bg-surface p-6"><h2 class="font-semibold">{t}</h2><p class="mt-2 text-sm leading-6 text-muted">{d}</p></article>)}
+      </div>
+    </div></section>
+    <section class="border-t border-line py-16"><div class={`${shell} grid gap-10 md:grid-cols-2`}>
+      {groups.map(([g, items]) => (
+        <article><h2 class="text-xl font-semibold tracking-tight">{g}</h2>
+        <ul class="mt-4 space-y-2 text-sm leading-6 text-muted">{(items as string[]).map((i) => <li class="border-b border-line pb-2">{i}</li>)}</ul></article>
+      ))}
+    </div></section>
+    <section class="border-t border-line py-16"><div class={shell}>
+      <h2 class="text-3xl font-semibold tracking-tight">In the panel</h2>
+      <div class="mt-8 grid gap-6 md:grid-cols-3">
+        {[[app, "Application page with deployments and logs", "Applications"], [env, "Bulk .env import with build-time marking", ".env import"], [settings, "Settings with updater health and panel HTTPS status", "Updates & panel HTTPS"]].map(([img, alt, cap]) => (
+          <figure><Image src={img as any} alt={alt as string} widths={[400, 800]} sizes="(min-width:768px) 360px, calc(100vw - 40px)" loading="lazy" class="h-auto w-full rounded-lg border border-line" /><figcaption class="mt-2 text-sm text-muted">{cap}</figcaption></figure>
+        ))}
+      </div>
+      <p class="mt-8 text-sm">Full checklist: <a href={docs("FEATURES.md")}>docs/FEATURES.md</a> · Parity matrix: <a href={docs("COOLIFY-PARITY.md")}>docs/COOLIFY-PARITY.md</a></p>
+      <div class="max-w-3xl"><Install /></div>
+    </div></section>
+  </main>
+</Base>

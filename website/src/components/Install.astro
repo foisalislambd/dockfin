@@ -1,0 +1,5 @@
+---
+import Terminal from "./Terminal.astro";
+import { INSTALL, VERSION } from "../data";
+---
+<Terminal title={`install · v${VERSION}`} command={INSTALL} label="Copy install command"><span class="text-white/40">$ </span>{INSTALL}</Terminal>

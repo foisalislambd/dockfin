@@ -41,11 +41,17 @@ jobs:
           set -eu
           grep -qx 'dockfin.foisal.org' dist/CNAME
           test -s dist/index.html
-          test -s dist/og.jpg
+          test -s dist/og.png
           test -s dist/robots.txt
           test -s dist/sitemap-index.xml
+          test -s dist/features/index.html
+          test -s dist/templates/index.html
+          test -s dist/docs/index.html
+          test -s dist/compare/index.html
+          test -s dist/faq/index.html
+          test -s dist/assets/demo.mp4
           grep -q 'rel="canonical" href="https://dockfin.foisal.org/"' dist/index.html
-          grep -q 'https://dockfin.foisal.org/og.jpg' dist/index.html
+          grep -q 'https://dockfin.foisal.org/og.png' dist/index.html
           grep -q 'SoftwareApplication' dist/index.html
           grep -q 'curl -fsSL https://raw.githubusercontent.com/foisalislambd/dockfin/v2.7.6/scripts/install.sh | sudo bash' dist/index.html
           grep -q 'Sitemap: https://dockfin.foisal.org/sitemap-index.xml' dist/robots.txt

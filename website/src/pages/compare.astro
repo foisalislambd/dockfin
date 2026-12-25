@@ -1,0 +1,44 @@
+---
+import Base from "../layouts/Base.astro";
+import Install from "../components/Install.astro";
+const shell = "mx-auto w-[min(1120px,calc(100%-2.5rem))]";
+const rows = [
+  ["Runs on your VPS", "Yes", "Yes", "Yes", "No — their cloud"],
+  ["Price", "Free, MIT", "Free, Apache-2.0", "Free, MIT", "Paid plans"],
+  ["HTTPS without a domain (bare IP)", "Yes", "No", "No", "N/A"],
+  ["AI-agent control (MCP)", "Built in, 75 tools", "No", "No", "No"],
+  ["Panel holds docker.sock", "No", "Yes", "No panel", "N/A"],
+  ["One-click templates", "400+", "280+", "Buildpacks", "Add-ons"],
+  ["Per-service Compose domains", "Yes", "Yes", "Limited", "Per app"],
+  ["Preview per pull request", "Yes, isolated", "Yes", "No", "Yes"],
+  ["Encrypted backups", "Yes, AES-256-GCM", "DB backups", "Plugins", "Paid"],
+  ["Maturity / community", "Young, growing", "Large, mature", "Mature", "Large"],
+];
+---
+<Base title="Dockfin vs Coolify, Dokploy, Heroku — honest comparison" description="Honest comparison of Dockfin with Coolify, Dokploy and Heroku: IP HTTPS, MCP AI control, docker.sock security, templates, price and maturity.">
+  <main id="content">
+    <section class="py-16 sm:py-20"><div class={shell}>
+      <p class="text-sm font-medium text-brand">Compare</p>
+      <h1 class="mt-3 max-w-3xl text-4xl font-semibold tracking-tight sm:text-5xl">Honest comparison.</h1>
+      <p class="mt-4 max-w-2xl text-lg text-muted">Coolify and Dokploy are good tools with bigger communities. Dockfin wins on IP HTTPS, AI-agent control and panel security — and says so plainly.</p>
+      <div class="mt-12 overflow-x-auto rounded-lg border border-line bg-surface">
+        <table class="w-full min-w-[720px] border-collapse text-left text-sm">
+          <caption class="sr-only">Feature comparison: Dockfin, Coolify, Dokploy and Heroku</caption>
+          <thead><tr class="border-b border-line bg-surface2">
+            <th scope="col" class="p-4 font-semibold">Feature</th><th scope="col" class="p-4 font-semibold text-brand">Dockfin</th>
+            <th scope="col" class="p-4 font-semibold">Coolify</th><th scope="col" class="p-4 font-semibold">Dokploy</th><th scope="col" class="p-4 font-semibold">Heroku</th>
+          </tr></thead>
+          <tbody>{rows.map(([f, a, b, c, d]) => (
+            <tr class="border-b border-line last:border-0"><th scope="row" class="p-4 font-medium">{f}</th><td class="p-4 font-medium">{a}</td><td class="p-4 text-muted">{b}</td><td class="p-4 text-muted">{c}</td><td class="p-4 text-muted">{d}</td></tr>
+          ))}</tbody>
+        </table>
+      </div>
+      <div class="mt-12 grid gap-6 md:grid-cols-3">
+        <article class="rounded-lg border border-line bg-surface p-6"><h2 class="font-semibold">Choose Dockfin</h2><p class="mt-2 text-sm leading-6 text-muted">No domain yet, AI agents in your workflow, or you want a panel that cannot take over the host.</p></article>
+        <article class="rounded-lg border border-line bg-surface p-6"><h2 class="font-semibold">Choose Coolify</h2><p class="mt-2 text-sm leading-6 text-muted">You want the largest community and the longest track record on strange servers.</p></article>
+        <article class="rounded-lg border border-line bg-surface p-6"><h2 class="font-semibold">Choose Dokploy</h2><p class="mt-2 text-sm leading-6 text-muted">You prefer its UI and Swarm clustering story.</p></article>
+      </div>
+      <div class="max-w-3xl"><Install /></div>
+    </div></section>
+  </main>
+</Base>
