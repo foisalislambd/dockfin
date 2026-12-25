@@ -1,0 +1,37 @@
+---
+import Base from "../layouts/Base.astro";
+import Install from "../components/Install.astro";
+import { docs } from "../data";
+const shell = "mx-auto w-[min(1120px,calc(100%-2.5rem))]";
+const guides = [
+  ["Getting started", "Install, first admin, first deploy.", "getting-started.md"],
+  ["Deploy any project", "Static, Next.js, Node, Go, Python, Docker.", "deploy.md"],
+  ["Docker Compose stacks", "Web + api + database, per-service domains.", "deploy-compose.md"],
+  ["WordPress", "One-click WordPress with SSL and backups.", "deploy-wordpress.md"],
+  ["Domains & SSL", "IP HTTPS, custom domains, magic vars.", "domains-and-ssl.md"],
+  ["Environment variables", "Magic vars, .env import, build-time vars.", "environment-variables.md"],
+  ["Database import & restore", "Bring a dump from your old server.", "database-import-restore.md"],
+  ["Volumes & uploads", "Move uploads and persistent files.", "volumes-and-uploads.md"],
+  ["Backups", "Encrypted backups, S3, restore.", "backups.md"],
+  ["Git auto-deploy", "Push to deploy, preview URLs.", "git-auto-deploy.md"],
+  ["AI agents / MCP", "Claude and Cursor operate the panel.", "ai-agents-mcp.md"],
+  ["Migrate to Dockfin", "From Coolify, nginx or a manual VPS.", "migrate-to-dockfin.md"],
+  ["Troubleshooting", "Common errors and fixes.", "troubleshooting.md"],
+  ["Production checklist", "Harden a real install.", "PRODUCTION.md"],
+];
+---
+<Base title="Docs & guides — Dockfin" description="Dockfin guides: getting started, deploy any project, Compose stacks, domains and SSL, backups, MCP for AI agents, and migration from Coolify or nginx.">
+  <main id="content">
+    <section class="py-16 sm:py-20"><div class={shell}>
+      <p class="text-sm font-medium text-brand">Docs</p>
+      <h1 class="mt-3 max-w-3xl text-4xl font-semibold tracking-tight sm:text-5xl">Guides for users and AI agents.</h1>
+      <p class="mt-4 max-w-2xl text-lg text-muted">Short, copyable, in English. Hand a guide to your AI agent and it can follow it too.</p>
+      <div class="max-w-3xl"><Install /></div>
+      <div class="mt-12 grid gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-2 lg:grid-cols-3">
+        {guides.map(([t, d, f]) => (
+          <a class="bg-bg p-6 no-underline hover:bg-surface" href={docs(f)}><h2 class="font-semibold text-ink">{t}</h2><p class="mt-2 text-sm leading-6 text-muted">{d}</p><p class="mt-3 text-sm font-medium text-brand">Read guide →</p></a>
+        ))}
+      </div>
+    </div></section>
+  </main>
+</Base>

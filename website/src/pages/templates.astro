@@ -1,0 +1,27 @@
+---
+import { Image } from "astro:assets";
+import Base from "../layouts/Base.astro";
+import catalog from "../assets/shots/service-catalog.png";
+import { GITHUB } from "../data";
+const shell = "mx-auto w-[min(1120px,calc(100%-2.5rem))]";
+const popular = ["WordPress", "n8n", "Vaultwarden", "Uptime Kuma", "Nextcloud", "Ghost", "Plausible", "Grafana", "Gitea", "MinIO", "Appwrite", "Chatwoot", "Outline", "Metabase", "Paperless-ngx", "Immich", "Jellyfin", "Keycloak", "Supabase", "Directus", "Strapi", "Umami", "Listmonk", "Cal.com"];
+---
+<Base title="400+ one-click templates — Dockfin" description="Deploy WordPress, n8n, Vaultwarden, Nextcloud and 400+ more services in one click on your own VPS with Dockfin.">
+  <main id="content">
+    <section class="py-16 sm:py-20"><div class={shell}>
+      <p class="text-sm font-medium text-brand">Templates</p>
+      <h1 class="mt-3 max-w-3xl text-4xl font-semibold tracking-tight sm:text-5xl">400+ services. One click each.</h1>
+      <p class="mt-4 max-w-2xl text-lg text-muted">Pick a template, Dockfin wires the domain, SSL, env vars and volumes. Or paste your own Compose file.</p>
+      <figure class="mt-12"><Image src={catalog} alt="Dockfin one-click service template catalog" widths={[480, 768, 1120]} sizes="(min-width:1160px) 1120px, calc(100vw - 40px)" loading="eager" fetchpriority="high" class="h-auto w-full rounded-lg border border-line" /></figure>
+      <h2 class="mt-14 text-2xl font-semibold tracking-tight">Popular</h2>
+      <ul class="mt-6 flex flex-wrap gap-2 p-0">
+        {popular.map((n) => <li class="list-none rounded-full border border-line bg-surface px-3.5 py-1.5 text-sm">{n}</li>)}
+      </ul>
+      <p class="mt-8 max-w-2xl text-sm leading-6 text-muted">Every template is a Compose file in the repo — read it before you deploy it. Generated passwords, no known defaults, pinned images.</p>
+      <div class="mt-6 flex flex-wrap gap-3">
+        <a class="inline-flex min-h-11 items-center rounded-md bg-brand px-5 text-sm font-medium text-brand-fg no-underline hover:opacity-90" href="/docs">Deploy your first service</a>
+        <a class="inline-flex min-h-11 items-center rounded-md border border-line bg-surface px-5 text-sm font-medium text-ink no-underline hover:border-brand" href={`${GITHUB}/tree/main/templates/compose`}>Browse template files</a>
+      </div>
+    </div></section>
+  </main>
+</Base>
