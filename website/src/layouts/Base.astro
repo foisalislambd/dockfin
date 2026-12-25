@@ -21,8 +21,8 @@ const navLink = (href: string) => `text-sm font-medium no-underline hover:text-i
     <title>{title}</title>
     <meta name="description" content={description} />
     <link rel="canonical" href={canonical.href} />
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#eef2f7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0f18" media="(prefers-color-scheme: dark)" />
     <meta name="robots" content={noindex ? "noindex" : "index, follow"} />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Dockfin" />
@@ -43,7 +43,7 @@ const navLink = (href: string) => `text-sm font-medium no-underline hover:text-i
   </head>
   <body>
     <a class="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-3 focus:z-50 focus:rounded-md focus:bg-brand focus:px-3 focus:py-2 focus:text-brand-fg" href="#content">Skip to content</a>
-    <header class="sticky top-0 z-30 border-b border-line bg-bg/90 backdrop-blur">
+    <header class="sticky top-0 z-30 border-b border-line bg-surface/95 backdrop-blur">
       <div class="mx-auto flex h-14 w-[min(1120px,calc(100%-2.5rem))] items-center gap-3">
         <a class="mr-auto inline-flex items-center gap-2 text-[15px] font-semibold tracking-tight text-ink no-underline" href="/">
           <Image src={mark} alt="" width={28} height={28} densities={[1,2]} class="h-7 w-7" /> Dockfin

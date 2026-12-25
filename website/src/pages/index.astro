@@ -40,7 +40,7 @@ const h2 = "text-3xl font-semibold tracking-tight text-balance sm:text-4xl";
     <section class="border-t border-line py-16" aria-label="Highlights">
       <div class={`${shell} grid gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-2 lg:grid-cols-4`}>
         {[["400+", "one-click templates"], ["75", "MCP tools for AI agents"], ["160h", "IP cert, auto-renewed"], ["$0", "forever, MIT license"]].map(([n, l]) => (
-          <div class="bg-bg p-6 text-center"><p class="text-3xl font-semibold tracking-tight">{n}</p><p class="mt-1 text-sm text-muted">{l}</p></div>
+          <div class="bg-surface p-6 text-center"><p class="text-3xl font-semibold tracking-tight">{n}</p><p class="mt-1 text-sm text-muted">{l}</p></div>
         ))}
       </div>
     </section>
@@ -51,7 +51,7 @@ const h2 = "text-3xl font-semibold tracking-tight text-balance sm:text-4xl";
         <p class="mt-3 max-w-2xl text-lg text-muted">Short list. Full list on the <a href="/features">features page</a>.</p>
         <div class="mt-10 grid gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-2 lg:grid-cols-3">
           {features.map(([t, d]) => (
-            <article class="bg-bg p-6"><h3 class="font-semibold">{t}</h3><p class="mt-2 text-sm leading-6 text-muted">{d}</p></article>
+            <article class="bg-surface p-6"><h3 class="font-semibold">{t}</h3><p class="mt-2 text-sm leading-6 text-muted">{d}</p></article>
           ))}
         </div>
       </div>
@@ -87,7 +87,7 @@ const h2 = "text-3xl font-semibold tracking-tight text-balance sm:text-4xl";
         <h2 class={h2}>Three steps.</h2>
         <ol class="mt-10 grid list-none gap-px overflow-hidden rounded-lg border border-line bg-line p-0 md:grid-cols-3">
           {[["01", "Run the install", "One command. Docker, Dockfin and Postgres start on your VPS."], ["02", "Register", "Open https://your-server-ip and create the first admin with the setup link."], ["03", "Deploy", "Connect a repo, pick a template, or paste Compose. Push to redeploy."]].map(([n, t, d]) => (
-            <li class="bg-bg p-6"><p class="font-mono text-sm text-brand">{n}</p><h3 class="mt-2 font-semibold">{t}</h3><p class="mt-2 text-sm leading-6 text-muted">{d}</p></li>
+            <li class="bg-surface p-6"><p class="font-mono text-sm text-brand">{n}</p><h3 class="mt-2 font-semibold">{t}</h3><p class="mt-2 text-sm leading-6 text-muted">{d}</p></li>
           ))}
         </ol>
       </div>
@@ -96,7 +96,7 @@ const h2 = "text-3xl font-semibold tracking-tight text-balance sm:text-4xl";
     <section class="border-t border-line py-16 sm:py-20">
       <div class={`${shell} max-w-3xl`}>
         <h2 class={h2}>Questions</h2>
-        <div class="mt-8 divide-y divide-line border-y border-line">
+        <div class="mt-8 ">
           {faqs.slice(0, 5).map(([q, a]) => (
             <details class="py-4"><summary class="cursor-pointer font-medium">{q}</summary><p class="mt-2 text-sm leading-6 text-muted">{a}</p></details>
           ))}
